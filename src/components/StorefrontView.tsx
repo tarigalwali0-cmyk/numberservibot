@@ -1,0 +1,773 @@
+import { useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  Copy,
+  CreditCard,
+  ExternalLink,
+  Headphones,
+  Package,
+  RefreshCw,
+  ShoppingBag,
+  Smartphone,
+  User,
+  Users,
+  Wallet,
+  XCircle,
+} from 'lucide-react';
+import { api } from '../api';
+import type { BootstrapData, ServiceRecord } from '../types';
+
+type UserSection = 'catalog' | 'deposit' | 'orders' | 'profile' | 'referral' | 'support';
+
+interface Props {
+  data: BootstrapData;
+  onRefresh: () => Promise<void>;
+  onSwitchUser: (telegramId: number) => void;
+  onNotify: (msg: string, type?: 'success' | 'error') => void;
+}
+
+export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify }: Props) {
+  const [section, setSection] = useState<UserSection>('catalog');
+  const [selectedCategoryId, setSelectedCategoryId] = useState<number | 'all'>('all');
+  const [activeService, setActiveService] = useState<ServiceRecord | null>(null);
+  const [targetLink, setTargetLink] = useState('');
+  const [quantity, setQuantity] = useState<number>(1);
+  const [submitting, setSubmitting] = useState(false);
+
+  // Deposit form state
+  const paymentKeys = Object.keys(data.paymentMethods);
+  const [selectedPayKey, setSelectedPayKey] = useState<string>(paymentKeys[0] || 'kuraimi');
+  const [depositAmount, setDepositAmount] = useState('10');
+  const [receiptNote, setReceiptNote] = useState('');
+
+  // Simulated referral test registration
+  const [newUserName, setNewUserName] = useState('');
+
+  const filteredServices = useMemo(() => {
+    if (selectedCategoryId === 'all') return data.services;
+    return data.services.filter((s) => s.category_id === selectedCategoryId);
+  }, [data.services, selectedCategoryId]);
+
+  const estimatedCost = useMemo(() => {
+    if (!activeService) return 0;
+    if (activeService.max_amount <= activeService.min_amount) return activeService.price;
+    const rate = activeService.price / activeService.min_amount;
+    return Math.max(0.01, Number((rate * quantity).toFixed(2)));
+  }, [activeService, quantity]);
+
+  const welcomePreview = useMemo(() => {
+    const raw = data.settings.welcome_text || '';
+    return raw
+      .replaceAll('{name}', data.currentUser.first_name)
+      .replaceAll('{id}', String(data.currentUser.account_id))
+      .replaceAll('{balance}', data.currentUser.balance.toFixed(2))
+      .replaceAll('{tg_id}', String(data.currentUser.telegram_id));
+  }, [data.settings.welcome_text, data.currentUser]);
+
+  const referralLink = `https://t.me/${data.bot.username}?start=ref_${data.currentUser.telegram_id}`;
+
+  const openOrderModal = (svc: ServiceRecord) => {
+    setActiveService(svc);
+    setTargetLink('');
+    setQuantity(svc.min_amount);
+  };
+
+  const handleOrderSubmit = async () => {
+    if (!activeService) return;
+    setSubmitting(true);
+    try {
+      const res = await api.createOrder({
+        userId: data.currentUser.telegram_id,
+        serviceId: activeService.id,
+        targetLink: activeService.api_type === 'sms' ? undefined : targetLink,
+        quantity,
+      });
+      setActiveService(null);
+      await onRefresh();
+      setSection('orders');
+      if (res.order.phone_number) {
+        onNotify(`تم حجز الرقم ${res.order.phone_number} بنجاح! يمكنك فحص الكود من قائمة طلباتي.`);
+      } else {
+        onNotify(`تم تأكيد الطلب #${res.order.id} وخصم $${res.order.cost.toFixed(2)} بنجاح.`);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'فشل إنشاء الطلب.', 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCheckSms = async (orderId: number) => {
+    try {
+      const res = await api.checkSmsCode(orderId);
+      await onRefresh();
+      if (res.status === 'ok' && res.code) {
+        onNotify(`وصل كود التفعيل بنجاح: ${res.code}`);
+      } else if (res.status === 'waiting') {
+        onNotify('لم يصل كود التفعيل بعد، يرجى المحاولة بعد لحظات.');
+      } else {
+        onNotify(res.message || 'تعذر قراءة حالة التفعيل.', 'error');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'خطأ أثناء فحص الكود.', 'error');
+    }
+  };
+
+  const handleCancelSms = async (orderId: number) => {
+    try {
+      const res = await api.cancelSmsOrder(orderId);
+      await onRefresh();
+      onNotify(`تم إلغاء الطلب واسترداد $${res.refundedAmount.toFixed(2)} إلى محفظتك.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر إلغاء الطلب.', 'error');
+    }
+  };
+
+  const handleSubmitDeposit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitting(true);
+    try {
+      const res = await api.createDeposit({
+        userId: data.currentUser.telegram_id,
+        methodKey: selectedPayKey,
+        amount: Number.parseFloat(depositAmount),
+        receiptNote: receiptNote || 'إيصال تحويل مرفق',
+      });
+      setReceiptNote('');
+      await onRefresh();
+      onNotify(`تم إرسال طلب الشحن #${res.deposit.id} وهو الآن بانتظار موافقة المشرف.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'فشل إرسال طلب الشحن.', 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleTestReferralRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newUserName.trim()) return;
+    try {
+      const res = await api.registerUser({
+        firstName: newUserName.trim(),
+        referrerId: data.currentUser.telegram_id,
+      });
+      setNewUserName('');
+      await onRefresh();
+      onNotify(
+        `تم تسجيل ${res.user.first_name} (ID: ${res.user.account_id}) عبر رابطك وإضافة $${data.referralReward.toFixed(2)} لمحفظتك!`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر تسجيل المستخدم.', 'error');
+    }
+  };
+
+  const copyText = (text: string) => {
+    void navigator.clipboard?.writeText(text);
+    onNotify('تم النسخ إلى الحافظة.');
+  };
+
+  const navItems: Array<{ id: UserSection; label: string; icon: typeof ShoppingBag }> = [
+    { id: 'catalog', label: 'الأقسام والخدمات', icon: ShoppingBag },
+    { id: 'deposit', label: 'شحن الرصيد', icon: CreditCard },
+    { id: 'orders', label: `طلباتي (${data.userOrders.length})`, icon: Package },
+    { id: 'profile', label: 'حسابي ومحفظتي', icon: User },
+    { id: 'referral', label: 'الإحالة والأرباح', icon: Users },
+    { id: 'support', label: 'الدعم والقنوات', icon: Headphones },
+  ];
+
+  const currentPayMethod = data.paymentMethods[selectedPayKey] || Object.values(data.paymentMethods)[0];
+
+  return (
+    <div className="space-y-6">
+      {/* Welcome & Wallet Banner */}
+      <div className="rounded-2xl border border-slate-800 bg-gradient-to-l from-slate-900 via-slate-900 to-sky-950/50 p-5 shadow-lg">
+        <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2 text-xs text-sky-400 font-semibold">
+              <span>معرّف الحساب (Account ID):</span>
+              <span className="font-mono rounded bg-sky-500/15 px-2 py-0.5 text-sky-300">
+                #{data.currentUser.account_id}
+              </span>
+              {data.currentUser.is_banned && (
+                <span className="rounded bg-rose-500/20 px-2 py-0.5 text-rose-300">محظور</span>
+              )}
+            </div>
+            <h2 className="text-xl font-bold text-white">
+              أهلاً بك يا {data.currentUser.first_name}
+            </h2>
+            <p className="max-w-2xl whitespace-pre-line text-sm text-slate-300 leading-relaxed">
+              {welcomePreview}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-5 py-3.5">
+            <Wallet className="h-7 w-7 text-emerald-400" />
+            <div>
+              <div className="text-xs text-emerald-300">الرصيد المتاح</div>
+              <div className="font-mono text-2xl font-bold text-white">
+                ${data.currentUser.balance.toFixed(2)}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Sub-navigation */}
+      <div className="flex flex-wrap gap-2">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = section === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setSection(item.id)}
+              className={`flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition ${
+                active
+                  ? 'bg-sky-500 text-slate-950 shadow-md shadow-sky-500/20'
+                  : 'border border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-700 hover:text-white'
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* SECTION: CATALOG */}
+      {section === 'catalog' && (
+        <div className="space-y-5">
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedCategoryId('all')}
+              className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+                selectedCategoryId === 'all'
+                  ? 'bg-slate-100 text-slate-950'
+                  : 'bg-slate-900 text-slate-300 border border-slate-800 hover:border-slate-700'
+              }`}
+            >
+              الكل ({data.services.length})
+            </button>
+            {data.categories.map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => setSelectedCategoryId(cat.id)}
+                className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+                  selectedCategoryId === cat.id
+                    ? 'bg-slate-100 text-slate-950'
+                    : 'bg-slate-900 text-slate-300 border border-slate-800 hover:border-slate-700'
+                }`}
+              >
+                {cat.icon} {cat.name}
+              </button>
+            ))}
+          </div>
+
+          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+            {filteredServices.map((svc) => {
+              const badge =
+                svc.api_type === 'sms'
+                  ? { label: 'Hero-SMS فوري', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' }
+                  : svc.api_type === 'smm'
+                    ? { label: 'JAP SMM تلقائي', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30' }
+                    : { label: 'تنفيذ مباشر', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' };
+
+              return (
+                <div
+                  key={svc.id}
+                  className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/90 p-5 transition hover:border-sky-500/40"
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-xs text-slate-400">
+                        {svc.category_icon} {svc.category_name}
+                      </span>
+                      <span className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${badge.cls}`}>
+                        {badge.label}
+                      </span>
+                    </div>
+                    <h3 className="text-base font-bold text-white leading-snug">{svc.name}</h3>
+                    <p className="text-xs text-slate-400 leading-relaxed">{svc.description}</p>
+                  </div>
+
+                  <div className="mt-5 space-y-3 border-t border-slate-800 pt-4">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-400">
+                        الحد: <span className="font-mono text-slate-200">{svc.min_amount}</span> —{' '}
+                        <span className="font-mono text-slate-200">{svc.max_amount}</span>
+                      </span>
+                      <span className="font-mono text-lg font-bold text-emerald-400">
+                        ${svc.price.toFixed(2)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openOrderModal(svc)}
+                      disabled={data.currentUser.is_banned}
+                      className="w-full rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-bold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      طلب الخدمة الآن
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* SECTION: DEPOSIT */}
+      {section === 'deposit' && (
+        <div className="grid gap-6 lg:grid-cols-2">
+          <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900 p-5">
+            <h3 className="text-lg font-bold text-white">بوابة شحن الرصيد</h3>
+            <p className="whitespace-pre-line text-sm text-slate-300">{data.settings.deposit_text}</p>
+
+            <div className="grid gap-2 sm:grid-cols-2">
+              {Object.entries(data.paymentMethods).map(([key, method]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setSelectedPayKey(key)}
+                  className={`rounded-xl border p-3 text-right text-sm font-semibold transition ${
+                    selectedPayKey === key
+                      ? 'border-sky-500 bg-sky-500/15 text-white'
+                      : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                  }`}
+                >
+                  {method.title}
+                </button>
+              ))}
+            </div>
+
+            {currentPayMethod && (
+              <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-2">
+                <div className="text-xs font-semibold text-sky-400">بيانات التحويل — {currentPayMethod.title}</div>
+                <pre className="whitespace-pre-wrap font-sans text-sm text-slate-200 leading-relaxed">
+                  {currentPayMethod.details}
+                </pre>
+              </div>
+            )}
+
+            <form onSubmit={handleSubmitDeposit} className="space-y-3 pt-2">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-300">المبلغ المحول ($ USD)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.1"
+                  required
+                  value={depositAmount}
+                  onChange={(e) => setDepositAmount(e.target.value)}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 font-mono text-sm text-white focus:border-sky-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-300">
+                  رقم الحوالة / ملاحظة الإيصال
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="مثال: رقم الإشعار 882190 - تم التحويل عبر الكريمي"
+                  value={receiptNote}
+                  onChange={(e) => setReceiptNote(e.target.value)}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+              >
+                {submitting ? 'جاري الإرسال...' : 'إرسال طلب تأكيد الإيداع'}
+              </button>
+            </form>
+          </div>
+
+          <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900 p-5">
+            <h3 className="text-lg font-bold text-white">سجل طلبات الشحن الخاصة بك</h3>
+            {data.userDeposits.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-slate-800 p-6 text-center text-sm text-slate-400">
+                لا توجد طلبات شحن مسجلة بعد. عند إرسال طلب، يمكن للمشرف قبوله مباشرة من لوحة الإدارة.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {data.userDeposits.map((dep) => (
+                  <div
+                    key={dep.id}
+                    className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono text-xs text-slate-400">طلب #{dep.id}</span>
+                      <span
+                        className={`rounded-md px-2 py-0.5 text-xs font-semibold ${
+                          dep.status === 'approved'
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : dep.status === 'rejected'
+                              ? 'bg-rose-500/15 text-rose-300'
+                              : 'bg-amber-500/15 text-amber-300'
+                        }`}
+                      >
+                        {dep.status === 'approved'
+                          ? 'مقبول ومضاف'
+                          : dep.status === 'rejected'
+                            ? 'مرفوض'
+                            : 'قيد المراجعة'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-sm">
+                      <span className="font-semibold text-white">{dep.method}</span>
+                      <span className="font-mono font-bold text-emerald-400">${dep.amount.toFixed(2)}</span>
+                    </div>
+                    <div className="text-xs text-slate-400">{dep.receipt_note}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SECTION: ORDERS */}
+      {section === 'orders' && (
+        <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900 p-5">
+          <h3 className="text-lg font-bold text-white">سجل طلباتي ({data.userOrders.length})</h3>
+          {data.userOrders.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-400">
+              ليس لديك أي طلبات بعد. تصفح الأقسام واطلب خدمتك الأولى الآن.
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {data.userOrders.map((order) => (
+                <div
+                  key={order.id}
+                  className="rounded-xl border border-slate-800 bg-slate-950/80 p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs text-slate-400">#{order.id}</span>
+                      <span className="font-bold text-white">{order.service_name}</span>
+                    </div>
+                    <span
+                      className={`rounded-md px-2.5 py-0.5 text-xs font-semibold ${
+                        order.status === 'completed'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : order.status === 'cancelled'
+                            ? 'bg-rose-500/15 text-rose-300'
+                            : 'bg-sky-500/15 text-sky-300'
+                      }`}
+                    >
+                      {order.status === 'completed'
+                        ? 'مكتمل'
+                        : order.status === 'cancelled'
+                          ? 'ملغي ومسترد'
+                          : 'قيد التنفيذ'}
+                    </span>
+                  </div>
+
+                  <div className="grid gap-2 text-xs text-slate-300 sm:grid-cols-3">
+                    <div>
+                      الهدف / الرقم:{' '}
+                      <span className="font-mono text-slate-100" dir="ltr">
+                        {order.phone_number || order.target_link}
+                      </span>
+                    </div>
+                    <div>
+                      الكمية: <span className="font-mono text-slate-100">{order.quantity}</span>
+                    </div>
+                    <div>
+                      التكلفة: <span className="font-mono font-bold text-emerald-400">${order.cost.toFixed(2)}</span>
+                    </div>
+                  </div>
+
+                  {order.sms_code && (
+                    <div className="flex items-center justify-between rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm">
+                      <span className="flex items-center gap-2 text-emerald-300 font-semibold">
+                        <CheckCircle2 className="h-4 w-4" /> كود التفعيل (OTP):
+                        <span className="font-mono text-base font-bold text-white">{order.sms_code}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => copyText(order.sms_code!)}
+                        className="flex items-center gap-1 rounded-md bg-emerald-500/20 px-2.5 py-1 text-xs text-emerald-200 hover:bg-emerald-500/30"
+                      >
+                        <Copy className="h-3.5 w-3.5" /> نسخ
+                      </button>
+                    </div>
+                  )}
+
+                  {order.api_type === 'sms' && order.status === 'processing' && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleCheckSms(order.id)}
+                        className="flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" /> فحص كود التفعيل الآن
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleCancelSms(order.id)}
+                        className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/20"
+                      >
+                        <XCircle className="h-3.5 w-3.5" /> إلغاء واسترداد الرصيد
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SECTION: PROFILE */}
+      {section === 'profile' && (
+        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4">
+          <h3 className="text-lg font-bold text-white">ملف الحساب والمحفظة</h3>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="rounded-xl border border-slate-800 bg-slate-950 p-4">
+              <div className="text-xs text-slate-400">معرّف البوت (Account ID)</div>
+              <div className="mt-1 font-mono text-xl font-bold text-sky-400">#{data.currentUser.account_id}</div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-950 p-4">
+              <div className="text-xs text-slate-400">معرّف تيليجرام (Telegram ID)</div>
+              <div className="mt-1 font-mono text-xl font-bold text-white">{data.currentUser.telegram_id}</div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-950 p-4">
+              <div className="text-xs text-slate-400">الرصيد المتاح</div>
+              <div className="mt-1 font-mono text-xl font-bold text-emerald-400">
+                ${data.currentUser.balance.toFixed(2)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-950 p-4">
+              <div className="text-xs text-slate-400">الاسم واليوزر</div>
+              <div className="mt-1 text-base font-bold text-white">
+                {data.currentUser.first_name} (@{data.currentUser.username})
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-950 p-4">
+              <div className="text-xs text-slate-400">الإحالات الناجحة</div>
+              <div className="mt-1 font-mono text-xl font-bold text-white">{data.referralStats.count}</div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-950 p-4">
+              <div className="text-xs text-slate-400">أرباح الإحالات</div>
+              <div className="mt-1 font-mono text-xl font-bold text-emerald-400">
+                ${data.referralStats.earnings.toFixed(2)}
+              </div>
+            </div>
+          </div>
+          <p className="text-xs text-slate-400">
+            يمكنك مشاركة معرّف حسابك <span className="font-mono text-sky-300">#{data.currentUser.account_id}</span> مع
+            الإدارة عند شحن الرصيد يدوياً.
+          </p>
+        </div>
+      )}
+
+      {/* SECTION: REFERRAL */}
+      {section === 'referral' && (
+        <div className="grid gap-6 lg:grid-cols-2">
+          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4">
+            <h3 className="text-lg font-bold text-white">نظام الإحالة ومكافآت الأصدقاء</h3>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              احصل على{' '}
+              <span className="font-mono font-bold text-emerald-400">${data.referralReward.toFixed(2)}</span> رصيد
+              تلقائي عن كل صديق ينضم عبر رابط الدعوة الخاص بك.
+            </p>
+            <div className="flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-950 p-3">
+              <code className="flex-1 truncate font-mono text-xs text-sky-300" dir="ltr">
+                {referralLink}
+              </code>
+              <button
+                type="button"
+                onClick={() => copyText(referralLink)}
+                className="flex shrink-0 items-center gap-1 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-sky-400"
+              >
+                <Copy className="h-3.5 w-3.5" /> نسخ
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="rounded-xl border border-slate-800 bg-slate-950 p-4">
+                <div className="text-xs text-slate-400">عدد المدعوين</div>
+                <div className="mt-1 font-mono text-2xl font-bold text-white">{data.referralStats.count}</div>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-slate-950 p-4">
+                <div className="text-xs text-slate-400">إجمالي الأرباح</div>
+                <div className="mt-1 font-mono text-2xl font-bold text-emerald-400">
+                  ${data.referralStats.earnings.toFixed(2)}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4">
+            <h3 className="text-base font-bold text-white">تجربة دعوة مستخدم جديد</h3>
+            <p className="text-xs text-slate-400">
+              جرّب تسجيل صديق جديد باستخدام رابط إحالتك لمشاهدة توليد Account ID تسلسلي وإضافة مكافأة الإحالة فوراً.
+            </p>
+            <form onSubmit={handleTestReferralRegister} className="space-y-3">
+              <input
+                type="text"
+                required
+                placeholder="اسم المستخدم الجديد (مثال: خالد علي)"
+                value={newUserName}
+                onChange={(e) => setNewUserName(e.target.value)}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="w-full rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-bold text-slate-950 hover:bg-sky-400"
+              >
+                تسجيل مستخدم عبر رابط الإحالة
+              </button>
+            </form>
+            <div className="border-t border-slate-800 pt-3">
+              <div className="mb-2 text-xs text-slate-400">الحسابات المسجلة (اضغط للتبديل):</div>
+              <div className="flex flex-wrap gap-2">
+                {data.users.map((u) => (
+                  <button
+                    key={u.telegram_id}
+                    type="button"
+                    onClick={() => onSwitchUser(u.telegram_id)}
+                    className={`rounded-lg border px-2.5 py-1 text-xs ${
+                      u.telegram_id === data.currentUser.telegram_id
+                        ? 'border-sky-500 bg-sky-500/20 text-sky-200'
+                        : 'border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    {u.first_name} (#{u.account_id})
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SECTION: SUPPORT & CHANNELS */}
+      {section === 'support' && (
+        <div className="grid gap-6 lg:grid-cols-2">
+          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-3">
+            <h3 className="text-lg font-bold text-white">الدعم الفني وخدمة العملاء</h3>
+            <p className="whitespace-pre-line text-sm text-slate-300 leading-relaxed">
+              {(data.settings.support_text || '').replaceAll('{admin_id}', String(data.adminId))}
+            </p>
+          </div>
+          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-3">
+            <h3 className="text-lg font-bold text-white">قنوات الاشتراك الإجباري</h3>
+            <p className="text-xs text-slate-400 whitespace-pre-line">{data.settings.channel_sub_text}</p>
+            <div className="space-y-2 pt-2">
+              {data.requiredChannels.map((ch) => (
+                <a
+                  key={ch.id}
+                  href={ch.invite_link}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950 px-4 py-3 text-sm text-sky-300 hover:border-sky-500/50"
+                >
+                  <span className="font-semibold">{ch.title}</span>
+                  <ExternalLink className="h-4 w-4" />
+                </a>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ORDER MODAL */}
+      {activeService && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-xs text-sky-400 font-semibold">تأكيد طلب الخدمة</div>
+                <h3 className="mt-1 text-lg font-bold text-white">{activeService.name}</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveService(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <XCircle className="h-5 w-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-400">{activeService.description}</p>
+
+            {activeService.api_type === 'sms' ? (
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-xs text-emerald-200 flex items-start gap-2.5">
+                <Smartphone className="h-4 w-4 shrink-0 mt-0.5 text-emerald-400" />
+                <span>
+                  سيتم حجز رقم افتراضي فوري وتخصيص طلب لتلقي كود التفعيل (OTP). يمكنك إلغاء الرقم واسترداد الرصيد قبل
+                  وصول الكود.
+                </span>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-slate-300">
+                    الرابط أو المعرف (Link / ID)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="https://... أو معرّف الحساب / ID اللعبة"
+                    value={targetLink}
+                    onChange={(e) => setTargetLink(e.target.value)}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
+                  />
+                </div>
+                {activeService.max_amount > activeService.min_amount && (
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-slate-300">
+                      الكمية ({activeService.min_amount} — {activeService.max_amount})
+                    </label>
+                    <input
+                      type="number"
+                      min={activeService.min_amount}
+                      max={activeService.max_amount}
+                      value={quantity}
+                      onChange={(e) => setQuantity(Number.parseInt(e.target.value, 10) || activeService.min_amount)}
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 font-mono text-sm text-white focus:border-sky-500 focus:outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950 px-4 py-3 text-sm">
+              <span className="text-slate-400">التكلفة الإجمالية:</span>
+              <span className="font-mono text-lg font-bold text-emerald-400">${estimatedCost.toFixed(2)}</span>
+            </div>
+
+            {data.currentUser.balance < estimatedCost && (
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
+                رصيدك الحالي (${data.currentUser.balance.toFixed(2)}) أقل من تكلفة الطلب. يرجى شحن الرصيد أولاً.
+              </div>
+            )}
+
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={handleOrderSubmit}
+                disabled={submitting || data.currentUser.balance < estimatedCost}
+                className="flex-1 rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+              >
+                {submitting ? 'جاري التنفيذ...' : 'تأكيد وتنفيذ الطلب'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveService(null)}
+                className="rounded-xl border border-slate-700 px-4 py-2.5 text-sm font-semibold text-slate-300 hover:bg-slate-800"
+              >
+                إلغاء
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

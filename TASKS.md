@@ -20,4 +20,5 @@
 - [x] Task 2.3: Implemented 2-step Service Ordering Flow: Target Link input + Custom Quantity input with dynamic price calculation and review card.
 - [x] Task 2.4: Implemented Full In-Bot Texts & Messages Manager for Admin (Welcome, Force Sub, Deposit, Support, Referral & Rewards).
 - [x] Task 2.5: Implemented Dynamic Multi-Channel and Group Subscription Manager for Admin (Add / Delete required channels & groups, multi-button join keyboard, verified member checks).
-- [ ] Task 2.6: Configure live Provider API credentials in `/admin` to begin real automated order fulfillment.
+- [x] Task 2.6: Initialized clean Git repo, secured credentials with `.env` / `.gitignore`, created `requirements.txt` & `README.md`, and pushed to GitHub repository (`tarigalwali0-cmyk/numberservibot`).
+- [ ] Task 2.7: Configure live Provider API credentials in `/admin` to begin real automated order fulfillment.

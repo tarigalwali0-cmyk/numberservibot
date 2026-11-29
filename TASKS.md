@@ -1,0 +1,23 @@
+# Active Backlog: numberservibot
+
+- [x] Task 0.1: Verify Telegram Bot API token & getMe response (`@numberservibot`).
+- [x] Task 0.2: Create project directory and initialize `ROADMAP.md`, `ARCHITECTURE.md`, `TASKS.md`.
+- [x] Task 1.1: Setup `config.py` with Bot Token, Admin ID, Channel ID, and Database settings.
+- [x] Task 1.2: Implement `database/db.py` with SQLite models and atomic transaction handling.
+- [x] Task 1.3: Implement Channel Subscription Verification Middleware (`middlewares/channel_check.py`).
+- [x] Task 1.4: Implement User Navigation & Profile UI Handlers (`handlers/user_handlers.py`).
+- [x] Task 1.5: Implement Manual Deposit & Receipt Submission Flow (`handlers/deposit_handlers.py`).
+- [x] Task 1.6: Implement In-Bot Admin Panel for Deposit Approval/Rejection (`handlers/admin_handlers.py`).
+- [x] Task 1.7: Implement Service Ordering & Balance Deduction Flow (`handlers/services_handlers.py`).
+- [x] Task 1.8: Implement Referral System (`/start ref_<id>`) with reward logic.
+- [x] Task 1.9: Implement Dynamic Welcome Message customization from In-Bot Admin Dashboard.
+- [x] Task 1.10: Implement Dynamic Category Management (Add / Delete categories) from In-Bot Admin Dashboard.
+- [x] Task 1.11: Implement Sequential Bot Account ID (starting 1001) for users, displayed in Welcome & Profile, and integrated into manual balance credits.
+- [x] Task 1.12: Optimize bot speed with Subscription TTL Caching and Global Error Suppression.
+- [x] Task 1.13: Implement Full In-Bot Manual Admin Control Suite (Services & Prices, Payment details, User Lookup & Banning).
+- [x] Task 2.1: Integrated hero-sms.com provider API for automated virtual number generation, OTP checking, and auto-refunds.
+- [x] Task 2.2: Integrated JustAnotherPanel (justanotherpanel.com) SMM API v2 for automated followers, likes, and views delivery.
+- [x] Task 2.3: Implemented 2-step Service Ordering Flow: Target Link input + Custom Quantity input with dynamic price calculation and review card.
+- [x] Task 2.4: Implemented Full In-Bot Texts & Messages Manager for Admin (Welcome, Force Sub, Deposit, Support, Referral & Rewards).
+- [x] Task 2.5: Implemented Dynamic Multi-Channel and Group Subscription Manager for Admin (Add / Delete required channels & groups, multi-button join keyboard, verified member checks).
+- [ ] Task 2.6: Configure live Provider API credentials in `/admin` to begin real automated order fulfillment.

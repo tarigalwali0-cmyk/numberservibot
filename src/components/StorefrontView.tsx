@@ -4,9 +4,11 @@ import {
   Copy,
   CreditCard,
   ExternalLink,
+  Globe,
   Headphones,
   Package,
   RefreshCw,
+  Repeat,
   ShoppingBag,
   Smartphone,
   User,
@@ -16,8 +18,9 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { BootstrapData, ServiceRecord } from '../types';
+import LiveProvidersCatalog from './LiveProvidersCatalog';
 
-type UserSection = 'catalog' | 'deposit' | 'orders' | 'profile' | 'referral' | 'support';
+type UserSection = 'catalog' | 'herosms' | 'jap' | 'deposit' | 'orders' | 'profile' | 'referral' | 'support';
 
 interface Props {
   data: BootstrapData;
@@ -33,6 +36,7 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
   const [targetLink, setTargetLink] = useState('');
   const [quantity, setQuantity] = useState<number>(1);
   const [submitting, setSubmitting] = useState(false);
+  const [busySmsOrderId, setBusySmsOrderId] = useState<number | null>(null);
 
   // Deposit form state
   const paymentKeys = Object.keys(data.paymentMethods);
@@ -114,12 +118,42 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
   };
 
   const handleCancelSms = async (orderId: number) => {
+    setBusySmsOrderId(orderId);
     try {
       const res = await api.cancelSmsOrder(orderId);
       await onRefresh();
-      onNotify(`تم إلغاء الطلب واسترداد $${res.refundedAmount.toFixed(2)} إلى محفظتك.`);
+      if (res.status === 'code_already_arrived' && res.code) {
+        onNotify(`وصل كود التفعيل بالفعل قبل الإلغاء: ${res.code}`);
+      } else {
+        onNotify(`تم إلغاء الطلب واسترداد $${res.refundedAmount.toFixed(2)} إلى محفظتك.`);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'تعذر إلغاء الطلب.', 'error');
+    } finally {
+      setBusySmsOrderId(null);
+    }
+  };
+
+  const handleReplaceSms = async (orderId: number) => {
+    setBusySmsOrderId(orderId);
+    try {
+      const res = await api.replaceSmsOrder(orderId);
+      await onRefresh();
+      if (res.status === 'replaced' && res.newPhone) {
+        onNotify(`تم إلغاء الرقم القديم وحجز رقم جديد فوراً: ${res.newPhone} بدون أي رسوم إضافية!`);
+      } else if (res.status === 'code_already_arrived' && res.code) {
+        onNotify(`وصل كود التفعيل على الرقم الحالي قبل الاستبدال: ${res.code}`);
+      } else if (res.status === 'cancelled_and_refunded') {
+        onNotify(
+          res.error ||
+            `تم إلغاء الرقم القديم واسترداد $${(res.refundedAmount ?? 0).toFixed(2)} لعدم توفر رقم بديل حالياً.`,
+          'error'
+        );
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر استبدال الرقم حالياً.', 'error');
+    } finally {
+      setBusySmsOrderId(null);
     }
   };
 
@@ -166,14 +200,28 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
     onNotify('تم النسخ إلى الحافظة.');
   };
 
+  const showHeroSection = data.settings.show_herosms_section !== '0';
+  const showJapSection = data.settings.show_jap_section !== '0';
+
   const navItems: Array<{ id: UserSection; label: string; icon: typeof ShoppingBag }> = [
     { id: 'catalog', label: 'الأقسام والخدمات', icon: ShoppingBag },
+    ...(showHeroSection
+      ? [{ id: 'herosms' as const, label: data.settings.herosms_section_label || 'برمجيات Hero-SMS', icon: Smartphone }]
+      : []),
+    ...(showJapSection
+      ? [{ id: 'jap' as const, label: data.settings.jap_section_label || 'خدمات JustAnotherPanel', icon: Globe }]
+      : []),
     { id: 'deposit', label: 'شحن الرصيد', icon: CreditCard },
     { id: 'orders', label: `طلباتي (${data.userOrders.length})`, icon: Package },
     { id: 'profile', label: 'حسابي ومحفظتي', icon: User },
     { id: 'referral', label: 'الإحالة والأرباح', icon: Users },
     { id: 'support', label: 'الدعم والقنوات', icon: Headphones },
   ];
+
+  const activeCategory = useMemo(
+    () => (selectedCategoryId === 'all' ? null : data.categories.find((c) => c.id === selectedCategoryId) ?? null),
+    [data.categories, selectedCategoryId]
+  );
 
   const currentPayMethod = data.paymentMethods[selectedPayKey] || Object.values(data.paymentMethods)[0];
 
@@ -265,6 +313,15 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
             ))}
           </div>
 
+          {activeCategory?.description && (
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-3 text-sm text-slate-300">
+              <span className="ml-2 font-bold text-white">
+                {activeCategory.icon} {activeCategory.name}:
+              </span>
+              <span className="whitespace-pre-line">{activeCategory.description}</span>
+            </div>
+          )}
+
           <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
             {filteredServices.map((svc) => {
               const badge =
@@ -316,6 +373,34 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
             })}
           </div>
         </div>
+      )}
+
+      {/* SECTION: LIVE HERO-SMS ALL APPS & COUNTRIES */}
+      {section === 'herosms' && (
+        <LiveProvidersCatalog
+          mode="herosms"
+          userId={data.currentUser.telegram_id}
+          userBalance={data.currentUser.balance}
+          onOrderSuccess={async () => {
+            await onRefresh();
+            setSection('orders');
+          }}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* SECTION: LIVE JUSTANOTHERPANEL ALL SERVICES */}
+      {section === 'jap' && (
+        <LiveProvidersCatalog
+          mode="jap"
+          userId={data.currentUser.telegram_id}
+          userBalance={data.currentUser.balance}
+          onOrderSuccess={async () => {
+            await onRefresh();
+            setSection('orders');
+          }}
+          onNotify={onNotify}
+        />
       )}
 
       {/* SECTION: DEPOSIT */}
@@ -503,15 +588,26 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                     <div className="flex flex-wrap gap-2 pt-1">
                       <button
                         type="button"
+                        disabled={busySmsOrderId === order.id}
                         onClick={() => handleCheckSms(order.id)}
-                        className="flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400"
+                        className="flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
                       >
                         <RefreshCw className="h-3.5 w-3.5" /> فحص كود التفعيل الآن
                       </button>
                       <button
                         type="button"
+                        disabled={busySmsOrderId === order.id}
+                        onClick={() => handleReplaceSms(order.id)}
+                        className="flex items-center gap-1.5 rounded-lg bg-amber-500/20 border border-amber-500/40 px-3.5 py-2 text-xs font-bold text-amber-300 hover:bg-amber-500/30 disabled:opacity-50"
+                      >
+                        <Repeat className="h-3.5 w-3.5" />
+                        {busySmsOrderId === order.id ? 'جاري استبدال الرقم...' : 'استبدال الرقم فوراً'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busySmsOrderId === order.id}
                         onClick={() => handleCancelSms(order.id)}
-                        className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/20"
+                        className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
                       >
                         <XCircle className="h-3.5 w-3.5" /> إلغاء واسترداد الرصيد
                       </button>

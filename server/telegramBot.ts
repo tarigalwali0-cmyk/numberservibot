@@ -1,8 +1,17 @@
 import { ADMIN_ID, BOT_TOKEN, CHANNEL_ID, isPlaceholderValue } from './config.ts';
-import { db, type OrderRecord, type RequiredChannelRecord } from './db.ts';
+import { db, type OrderRecord, type RequiredChannelRecord, type ServiceApiType } from './db.ts';
 import { formatPublicChannelPurchaseMessage } from './purchaseNotification.ts';
 import { smsClient } from './services/smsService.ts';
 import { smmClient } from './services/smmService.ts';
+import {
+  cancelHeroSmsOrder,
+  replaceHeroSmsOrderNumber,
+} from './services/smsOrderActions.ts';
+import {
+  calculateSmmTotalCost,
+  filterHeroApps,
+  filterJapServices,
+} from '../src/utils/providerCatalog.ts';
 
 export interface TelegramUser {
   id: number;
@@ -65,8 +74,24 @@ type ConversationState =
   | { type: 'adm_broadcast' }
   | { type: 'adm_balance_edit' }
   | { type: 'adm_add_cat' }
+  | { type: 'adm_edit_cat_name'; catId: number }
+  | { type: 'adm_edit_cat_desc'; catId: number }
   | { type: 'adm_add_svc' }
+  | { type: 'adm_add_svc_name'; catId: number }
+  | { type: 'adm_add_svc_price'; catId: number; name: string }
+  | { type: 'adm_add_svc_desc'; catId: number; name: string; price: number }
   | { type: 'adm_edit_price'; serviceId: number }
+  | { type: 'adm_edit_svc_name'; serviceId: number }
+  | { type: 'adm_edit_svc_desc'; serviceId: number }
+  | { type: 'adm_hero_search_ctrl' }
+  | { type: 'adm_hero_rename'; code: string }
+  | { type: 'adm_hero_price'; code: string }
+  | { type: 'adm_jap_search_ctrl' }
+  | { type: 'adm_jap_rename'; serviceId: string }
+  | { type: 'adm_jap_price'; serviceId: string }
+  | { type: 'adm_edit_psec_label'; section: 'herosms' | 'jap' }
+  | { type: 'adm_edit_psec_text'; section: 'herosms' | 'jap' }
+  | { type: 'adm_cats_menu_text' }
   | { type: 'adm_edit_pm'; pmKey: string }
   | { type: 'adm_lookup_user' }
   | { type: 'adm_herosms_key' }
@@ -77,7 +102,11 @@ type ConversationState =
   | { type: 'adm_sup_text' }
   | { type: 'adm_ref_text' }
   | { type: 'adm_reward_val' }
-  | { type: 'adm_add_channel' };
+  | { type: 'adm_add_channel' }
+  | { type: 'herosms_search' }
+  | { type: 'jap_search' }
+  | { type: 'jap_order_link'; japServiceId: string }
+  | { type: 'jap_order_qty'; japServiceId: string; targetLink: string };
 
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -88,6 +117,10 @@ class TelegramBotBridge {
   private offset = 0;
   private botUsername = 'numberservicbot';
   private conversations = new Map<number, ConversationState>();
+  private pendingNewServices = new Map<
+    number,
+    { catId: number; name: string; price: number; description: string }
+  >();
   private channelCache = new Map<number, Map<string, number>>();
   private customTransport: TelegramTransport | null = null;
 
@@ -97,6 +130,7 @@ class TelegramBotBridge {
 
   clearConversations(): void {
     this.conversations.clear();
+    this.pendingNewServices.clear();
     this.channelCache.clear();
   }
 
@@ -405,8 +439,20 @@ class TelegramBotBridge {
 
   // ==================== Keyboards ====================
   private getMainMenuKeyboard(userId: number): InlineKeyboard {
+    const showHero = db.getSetting('show_herosms_section', '1') === '1';
+    const showJap = db.getSetting('show_jap_section', '1') === '1';
+    const heroLabel = db.getSetting('herosms_section_label', '📱 جميع برمجيات Hero-SMS');
+    const japLabel = db.getSetting('jap_section_label', '🚀 جميع خدمات JAP');
+
     const kb: InlineKeyboard = [
       [{ text: '🛍️ تصفح الأقسام والخدمات', callback_data: 'categories_menu' }],
+    ];
+    const providerRow: Array<{ text: string; callback_data: string }> = [];
+    if (showHero) providerRow.push({ text: heroLabel, callback_data: 'herosms_apps_p_0' });
+    if (showJap) providerRow.push({ text: japLabel, callback_data: 'jap_cats_p_0' });
+    if (providerRow.length > 0) kb.push(providerRow);
+
+    kb.push(
       [
         { text: '💳 شحن الرصيد', callback_data: 'deposit_menu' },
         { text: '👤 حسابي ومحفظتي', callback_data: 'my_profile' },
@@ -415,8 +461,8 @@ class TelegramBotBridge {
         { text: '📦 طلباتي الأخيرة', callback_data: 'my_orders' },
         { text: '👥 رابط الإحالة والأرباح', callback_data: 'my_referral' },
       ],
-      [{ text: '💬 الدعم الفني والاستفسارات', callback_data: 'contact_support' }],
-    ];
+      [{ text: '💬 الدعم الفني والاستفسارات', callback_data: 'contact_support' }]
+    );
     if (userId === ADMIN_ID) {
       kb.push([{ text: '⚙️ لوحة تحكم الإدارة (Admin)', callback_data: 'admin_dashboard' }]);
     }
@@ -808,41 +854,203 @@ class TelegramBotBridge {
     if (data === 'categories_menu') {
       await this.answerCallback(cq.id);
       const categories = db.getCategories();
-      if (categories.length === 0) {
-        await this.editMessage(chatId, msgId, 'لا توجد أقسام متاحة حالياً.');
+      const showHero = db.getSetting('show_herosms_section', '1') === '1';
+      const showJap = db.getSetting('show_jap_section', '1') === '1';
+      const heroLabel = db.getSetting('herosms_section_label', '📱 جميع برمجيات Hero-SMS');
+      const japLabel = db.getSetting('jap_section_label', '🚀 جميع خدمات JAP');
+      const menuHeader = db.getSetting(
+        'categories_menu_text',
+        '🛍️ *الأقسام والخدمات المتوفرة:*\n━━━━━━━━━━━━━━━━━━\nاختر القسم أو المزود المباشر أدناه لاستعراض الخدمات والأسعار:'
+      );
+
+      const kb: InlineKeyboard = [];
+      const providerRow: Array<{ text: string; callback_data: string }> = [];
+      if (showHero) providerRow.push({ text: heroLabel, callback_data: 'herosms_apps_p_0' });
+      if (showJap) providerRow.push({ text: japLabel, callback_data: 'jap_cats_p_0' });
+      if (providerRow.length > 0) kb.push(providerRow);
+
+      kb.push(
+        ...categories.map((c) => [{ text: `${c.icon} ${c.name}`, callback_data: `cat_${c.id}` }]),
+        [{ text: '🔙 العودة للقائمة الرئيسية', callback_data: 'main_menu' }]
+      );
+
+      const emptyNote =
+        categories.length === 0 && !showHero && !showJap
+          ? '\n\n⚠️ لا توجد أقسام ظاهرة حالياً.'
+          : '';
+      await this.editMessage(chatId, msgId, `${menuHeader}${emptyNote}`, kb, 'Markdown');
+      return;
+    }
+
+    // ---- LIVE HERO-SMS ALL APPS & COUNTRIES ----
+    if (data.startsWith('herosms_apps_p_')) {
+      if (db.getSetting('show_herosms_section', '1') !== '1') {
+        await this.answerCallback(cq.id, '⚠️ هذا القسم مخفي حالياً من قبل الإدارة.', true);
         return;
       }
-      const kb: InlineKeyboard = categories.map((c) => [
-        { text: `${c.icon} ${c.name}`, callback_data: `cat_${c.id}` },
-      ]);
-      kb.push([{ text: '🔙 العودة للقائمة الرئيسية', callback_data: 'main_menu' }]);
-      await this.editMessage(
+      await this.answerCallback(cq.id);
+      const page = Math.max(0, Number.parseInt(data.replace('herosms_apps_p_', ''), 10) || 0);
+      await this.showHeroSmsAppsPage(chatId, msgId, page, '');
+      return;
+    }
+
+    if (data === 'herosms_search_apps') {
+      if (db.getSetting('show_herosms_section', '1') !== '1') {
+        await this.answerCallback(cq.id, '⚠️ هذا القسم مخفي حالياً من قبل الإدارة.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      this.conversations.set(from.id, { type: 'herosms_search' });
+      await this.sendMessage(
         chatId,
-        msgId,
-        '🛍️ *الأقسام والخدمات المتوفرة:*\n━━━━━━━━━━━━━━━━━━\nاختر الفئة أو القسم الذي تريده لعرض قائمة الخدمات والأسعار:',
-        kb,
+        '🔍 *البحث في جميع برمجيات Hero-SMS:*\nأرسل اسم البرنامج بالعربي أو الإنجليزي (مثلاً: واتساب، تليجرام، OpenAI، Uber، PayPal)\n\nللإلغاء أرسل /cancel',
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('herosms_app_')) {
+      if (db.getSetting('show_herosms_section', '1') !== '1') {
+        await this.answerCallback(cq.id, '⚠️ هذا القسم مخفي حالياً من قبل الإدارة.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      const rawRest = data.replace('herosms_app_', '');
+      const [code, pageRaw] = rawRest.split('_p_');
+      const page = Math.max(0, Number.parseInt(pageRaw || '0', 10) || 0);
+      await this.showHeroSmsCountriesPage(chatId, msgId, code, page);
+      return;
+    }
+
+    if (data.startsWith('herosms_buy_')) {
+      if (db.getSetting('show_herosms_section', '1') !== '1') {
+        await this.answerCallback(cq.id, '⚠️ هذا القسم مخفي حالياً من قبل الإدارة.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      const parts = data.replace('herosms_buy_', '').split('_');
+      const code = parts[0] || '';
+      const countryId = parts[1] || '';
+      await this.buyLiveHeroSmsNumber(chatId, from, code, countryId);
+      return;
+    }
+
+    // ---- LIVE JUSTANOTHERPANEL ALL CATEGORIES & SERVICES ----
+    if (data.startsWith('jap_cats_p_')) {
+      if (db.getSetting('show_jap_section', '1') !== '1') {
+        await this.answerCallback(cq.id, '⚠️ هذا القسم مخفي حالياً من قبل الإدارة.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      const page = Math.max(0, Number.parseInt(data.replace('jap_cats_p_', ''), 10) || 0);
+      await this.showJapCategoriesPage(chatId, msgId, page);
+      return;
+    }
+
+    if (data === 'jap_search_services') {
+      if (db.getSetting('show_jap_section', '1') !== '1') {
+        await this.answerCallback(cq.id, '⚠️ هذا القسم مخفي حالياً من قبل الإدارة.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      this.conversations.set(from.id, { type: 'jap_search' });
+      await this.sendMessage(
+        chatId,
+        '🔍 *البحث في جميع خدمات JustAnotherPanel:*\nأرسل كلمة البحث أو رقم الخدمة (مثلاً: Instagram Followers أو TikTok Views أو 1234)\n\nللإلغاء أرسل /cancel',
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('jap_cat_')) {
+      await this.answerCallback(cq.id);
+      const rest = data.replace('jap_cat_', '');
+      const [catIdxRaw, pageRaw] = rest.split('_p_');
+      const catIdx = Math.max(0, Number.parseInt(catIdxRaw || '0', 10) || 0);
+      const page = Math.max(0, Number.parseInt(pageRaw || '0', 10) || 0);
+      await this.showJapCategoryServicesPage(chatId, msgId, catIdx, page);
+      return;
+    }
+
+    if (data.startsWith('jap_svc_')) {
+      await this.answerCallback(cq.id);
+      const japServiceId = data.replace('jap_svc_', '').trim();
+      await this.showJapServiceDetails(chatId, msgId, japServiceId);
+      return;
+    }
+
+    if (data.startsWith('jap_order_start_')) {
+      await this.answerCallback(cq.id);
+      const japServiceId = data.replace('jap_order_start_', '').trim();
+      const svc = await smmClient.getServiceById(japServiceId);
+      if (!svc) {
+        await this.sendMessage(chatId, '⚠️ تعذر العثور على هذه الخدمة في JustAnotherPanel.');
+        return;
+      }
+      this.conversations.set(from.id, { type: 'jap_order_link', japServiceId: svc.service });
+      await this.sendMessage(
+        chatId,
+        `🚀 *طلب خدمة JAP #${svc.service}*\n` +
+          `🏷️ ${svc.name}\n` +
+          `💵 السعر لكل 1000: \`$${svc.sellRate.toFixed(2)}\`\n` +
+          `📊 الحد: من \`${svc.min}\` إلى \`${svc.max}\`\n\n` +
+          '🎯 *أرسل الآن الرابط أو المعرف المستهدف:*\n⚠️ للإلغاء أرسل /cancel',
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('check_smm_')) {
+      await this.answerCallback(cq.id);
+      const orderId = Number.parseInt(data.replace('check_smm_', ''), 10);
+      const order = db.getOrderById(orderId);
+      if (!order || !order.external_order_id) {
+        await this.sendMessage(chatId, '⚠️ هذا الطلب غير مرتبط بـ JustAnotherPanel.');
+        return;
+      }
+      const statusRes = await smmClient.getOrderStatus(order.external_order_id);
+      if (!statusRes.ok) {
+        await this.sendMessage(chatId, `⚠️ ${statusRes.error || 'تعذر فحص حالة الطلب.'}`);
+        return;
+      }
+      const remote = (statusRes.status || '').toLowerCase();
+      if (remote.includes('complete')) db.updateOrderStatus(order.id, 'completed');
+      else if (remote.includes('cancel')) db.updateOrderStatus(order.id, 'cancelled');
+      await this.sendMessage(
+        chatId,
+        `🔄 *تحديث حالة طلب JAP #${order.external_order_id}:*\n` +
+          `📌 الحالة: \`${statusRes.status || 'غير معروفة'}\`\n` +
+          `📉 المتبقي: \`${statusRes.remains ?? '-'}\`\n` +
+          `🎯 عدد البداية: \`${statusRes.startCount ?? '-'}\``,
+        undefined,
         'Markdown'
       );
       return;
     }
 
     if (data.startsWith('cat_')) {
-      await this.answerCallback(cq.id);
       const catId = Number.parseInt(data.replace('cat_', ''), 10);
       const cat = db.getCategoryById(catId);
-      if (!cat) {
-        await this.editMessage(chatId, msgId, 'القسم غير موجود.');
+      if (!cat || !cat.is_active) {
+        await this.answerCallback(cq.id, '⚠️ هذا القسم مخفي أو غير متاح حالياً.', true);
         return;
       }
+      await this.answerCallback(cq.id);
       const services = db.getServicesByCategory(catId);
       const kb: InlineKeyboard = services.map((s) => [
         { text: `${s.name} — $${s.price.toFixed(2)}`, callback_data: `svc_${s.id}` },
       ]);
       kb.push([{ text: '🔙 العودة للأقسام', callback_data: 'categories_menu' }]);
+      const introText = cat.description || 'اختر الخدمة المطلوبة لعرض التفاصيل وتأكيد الطلب:';
+      const emptyNote =
+        services.length === 0 ? '\n\n⚠️ لا توجد خدمات ظاهرة في هذا القسم حالياً.' : '';
       await this.editMessage(
         chatId,
         msgId,
-        `📂 *قسم: ${cat.icon} ${cat.name}*\n━━━━━━━━━━━━━━━━━━\nاختر الخدمة المطلوبة لعرض التفاصيل وتأكيد الطلب:`,
+        `📂 *قسم: ${cat.icon} ${cat.name}*\n━━━━━━━━━━━━━━━━━━\n${introText}${emptyNote}`,
         kb,
         'Markdown'
       );
@@ -850,13 +1058,14 @@ class TelegramBotBridge {
     }
 
     if (data.startsWith('svc_')) {
-      await this.answerCallback(cq.id);
       const svcId = Number.parseInt(data.replace('svc_', ''), 10);
       const svc = db.getServiceById(svcId);
-      if (!svc) {
-        await this.editMessage(chatId, msgId, 'الخدمة غير متوفرة.');
+      const parentCat = svc ? db.getCategoryById(svc.category_id) : null;
+      if (!svc || !svc.is_active || !parentCat || !parentCat.is_active) {
+        await this.answerCallback(cq.id, '⚠️ هذه الخدمة مخفية أو غير متوفرة حالياً.', true);
         return;
       }
+      await this.answerCallback(cq.id);
       let text =
         `🏷️ *الخدمة:* ${svc.name}\n` +
         '━━━━━━━━━━━━━━━━━━\n' +
@@ -883,8 +1092,9 @@ class TelegramBotBridge {
       await this.answerCallback(cq.id);
       const svcId = Number.parseInt(data.replace('order_start_', ''), 10);
       const svc = db.getServiceById(svcId);
-      if (!svc) {
-        await this.sendMessage(chatId, 'الخدمة غير موجودة.');
+      const parentCat = svc ? db.getCategoryById(svc.category_id) : null;
+      if (!svc || !svc.is_active || !parentCat || !parentCat.is_active) {
+        await this.sendMessage(chatId, '⚠️ هذه الخدمة مخفية أو غير موجودة حالياً.');
         return;
       }
       if (user.balance < svc.price) {
@@ -906,14 +1116,15 @@ class TelegramBotBridge {
         if (svc.name.includes('أمريكي') || lower.includes('usa')) countryCode = '187';
         else if (svc.name.includes('بريطاني') || lower.includes('uk')) countryCode = '16';
 
-        const numberData = await smsClient.getNumber(smsCode, countryCode);
-        if (!numberData) {
+        const numberRes = await smsClient.getNumberDetailed(smsCode, countryCode);
+        if (!numberRes.ok || !numberRes.data) {
           await this.sendMessage(
             chatId,
-            '⚠️ نعتذر، لا تتوفر أرقام شاغرة لهذه الدولة حالياً في Hero-SMS.\nلم يتم خصم أي رصيد من حسابك.'
+            `⚠️ ${numberRes.error || 'لا تتوفر أرقام شاغرة لهذه الدولة حالياً في Hero-SMS.'}\nلم يتم خصم أي رصيد من حسابك.`
           );
           return;
         }
+        const numberData = numberRes.data;
 
         const order = db.createOrder({
           userId: user.telegram_id,
@@ -923,6 +1134,8 @@ class TelegramBotBridge {
           cost: svc.price,
           activationId: numberData.id,
           phoneNumber: `+${numberData.phone}`,
+          smsServiceCode: smsCode,
+          smsCountryId: countryCode,
         });
         if (!order) {
           await this.sendMessage(chatId, '⚠️ فشل تنفيذ الطلب بسبب عدم كفاية الرصيد.');
@@ -942,10 +1155,12 @@ class TelegramBotBridge {
             `💰 *المبلغ المخصوم:* \`$${svc.price.toFixed(2)}\` (المتبقي: \`$${remBal.toFixed(2)}\`)\n` +
             '⏱️ *مهلة الاستلام:* 20 دقيقة\n' +
             '━━━━━━━━━━━━━━━━━━\n' +
-            '⏳ *كود التفعيل (SMS):* `بانتظار وصول الكود...`',
+            '⏳ *كود التفعيل (SMS):* `بانتظار وصول الكود...`\n' +
+            '💡 إذا لم يصل الكود يمكنك استبدال الرقم برقم جديد فوراً أو إلغاء الشراء واسترداد رصيدك.',
           [
-            [{ text: '🔄 فحص كود التفعيل الآن', callback_data: `chk_sms_${numberData.id}_${order.id}` }],
-            [{ text: '❌ إلغاء واسترداد الرصيد', callback_data: `cncl_sms_${numberData.id}_${order.id}` }],
+            [{ text: '📩 تحديث واستلام الكود (SMS)', callback_data: `chk_sms_${numberData.id}_${order.id}` }],
+            [{ text: '🔄 استبدال الرقم برقم جديد فوراً', callback_data: `swap_sms_${order.id}` }],
+            [{ text: '❌ إلغاء الشراء واسترداد الرصيد', callback_data: `cncl_sms_${numberData.id}_${order.id}` }],
           ],
           'Markdown'
         );
@@ -962,11 +1177,23 @@ class TelegramBotBridge {
       return;
     }
 
-    // ---- SMS OTP Check & Cancel ----
-    if (data.startsWith('chk_sms_')) {
-      const parts = data.replace('chk_sms_', '').split('_');
-      const activationId = parts[0];
+    // ---- SMS OTP Check, Instant Replace & Cancel ----
+    if (data.startsWith('chk_sms_') || data.startsWith('check_sms_')) {
+      const raw = data.replace(/^chk_sms_/, '').replace(/^check_sms_/, '');
+      const parts = raw.split('_');
       const orderId = Number.parseInt(parts[1] || '0', 10);
+      const order = orderId ? db.getOrderById(orderId) : null;
+      const activationId = order?.activation_id || parts[0];
+
+      if (order?.sms_code) {
+        await this.answerCallback(cq.id, `🎉 الكود: ${order.sms_code}`, true);
+        return;
+      }
+      if (order?.status === 'cancelled') {
+        await this.answerCallback(cq.id, '⚠️ تم إلغاء هذا الطلب مسبقاً.', true);
+        return;
+      }
+
       const res = await smsClient.getStatusAndCode(activationId);
       if (res.status === 'ok' && res.code) {
         await smsClient.setStatus(activationId, 6);
@@ -974,33 +1201,114 @@ class TelegramBotBridge {
         await this.answerCallback(cq.id, '🎉 وصل كود التفعيل!');
         await this.sendMessage(
           chatId,
-          `🎉 *وصل كود التفعيل بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 *الكود:* \`${res.code}\`\n🔢 *رقم الطلب:* \`#${orderId}\``,
+          `🎉 *وصل كود التفعيل بنجاح!*\n━━━━━━━━━━━━━━━━━━\n📞 *الرقم:* \`${order?.phone_number || '-'}\`\n🔢 *الكود:* \`${res.code}\`\n🔢 *رقم الطلب:* \`#${orderId}\``,
           undefined,
           'Markdown'
         );
       } else if (res.status === 'cancelled') {
         await this.answerCallback(cq.id, '⚠️ تم إلغاء هذا الرقم مسبقاً.', true);
       } else {
-        await this.answerCallback(cq.id, '⏳ لم يصل الكود بعد! يرجى الانتظار والمحاولة مجدداً.', true);
+        await this.answerCallback(
+          cq.id,
+          '⏳ لم يصل الكود بعد! يمكنك الانتظار أو الضغط على «استبدال الرقم برقم جديد فوراً».',
+          true
+        );
       }
       return;
     }
 
-    if (data.startsWith('cncl_sms_')) {
-      const parts = data.replace('cncl_sms_', '').split('_');
-      const activationId = parts[0];
+    if (data.startsWith('swap_sms_')) {
+      const orderId = Number.parseInt(data.replace('swap_sms_', ''), 10);
+      const result = await replaceHeroSmsOrderNumber(orderId);
+
+      if (result.status === 'replaced' && result.order && result.newActivationId && result.newPhone) {
+        await this.answerCallback(cq.id, '🔄 تم إلغاء الرقم القديم وحجز رقم جديد فوراً!');
+        await this.editMessage(
+          chatId,
+          msgId,
+          '🔄 *تم استبدال الرقم بنجاح من Hero-SMS!*\n' +
+            '━━━━━━━━━━━━━━━━━━\n' +
+            `🔢 *رقم الطلب:* \`#${result.order.id}\`\n` +
+            `🚫 *الرقم السابق (ملغي):* ~\`${result.oldPhone || '-'}\`~\n` +
+            `📞 *الرقم الجديد:* \`${result.newPhone}\`\n` +
+            `🏷️ *الخدمة:* ${result.order.service_name || 'رقم تفعيل'}\n` +
+            '💰 *تكلفة الاستبدال:* `$0.00` (بدون خصم إضافي)\n' +
+            '━━━━━━━━━━━━━━━━━━\n' +
+            '⏳ *كود التفعيل (SMS):* `بانتظار وصول الكود للرقم الجديد...`',
+          [
+            [{ text: '📩 تحديث واستلام الكود (SMS)', callback_data: `chk_sms_${result.newActivationId}_${result.order.id}` }],
+            [{ text: '🔄 استبدال الرقم برقم جديد فوراً', callback_data: `swap_sms_${result.order.id}` }],
+            [{ text: '❌ إلغاء الشراء واسترداد الرصيد', callback_data: `cncl_sms_${result.newActivationId}_${result.order.id}` }],
+          ],
+          'Markdown'
+        );
+        return;
+      }
+
+      if (result.status === 'code_already_arrived' && result.code) {
+        await this.answerCallback(cq.id, `🎉 وصل الكود للرقم الحالي: ${result.code}`, true);
+        await this.sendMessage(
+          chatId,
+          `🎉 *وصل كود التفعيل للرقم قبل الاستبدال!*\n━━━━━━━━━━━━━━━━━━\n🔢 *الكود:* \`${result.code}\`\n🔢 *رقم الطلب:* \`#${orderId}\``,
+          undefined,
+          'Markdown'
+        );
+        return;
+      }
+
+      if (result.status === 'cancelled_and_refunded') {
+        await this.answerCallback(cq.id, '💰 تم إلغاء الرقم القديم واسترداد كامل رصيدك!', true);
+        await this.editMessage(
+          chatId,
+          msgId,
+          `⚠️ *تم إلغاء الرقم القديم واسترداد الرصيد (#${orderId})*\n━━━━━━━━━━━━━━━━━━\n${result.error || 'لا تتوفر أرقام بديلة حالياً.'}\n\n💰 *المبلغ المسترد:* \`$${(result.refundedAmount ?? 0).toFixed(2)}\`\n💵 *رصيدك الحالي:* \`$${(result.newBalance ?? 0).toFixed(2)}\``,
+          [[{ text: '📱 تصفح برمجيات Hero-SMS', callback_data: 'herosms_apps_p_0' }]],
+          'Markdown'
+        );
+        return;
+      }
+
+      await this.answerCallback(
+        cq.id,
+        `⚠️ ${result.error || 'تعذر استبدال الرقم حالياً.'}`,
+        true
+      );
+      return;
+    }
+
+    if (data.startsWith('cncl_sms_') || data.startsWith('cancel_sms_')) {
+      const raw = data.replace(/^cncl_sms_/, '').replace(/^cancel_sms_/, '');
+      const parts = raw.split('_');
       const orderId = Number.parseInt(parts[1] || '0', 10);
-      await smsClient.setStatus(activationId, 8);
-      const cancelled = db.cancelAndRefundOrder(orderId);
-      const newBal = db.getUser(from.id)?.balance ?? 0;
-      const refund = cancelled?.cost ?? 0;
-      await this.answerCallback(cq.id, '✅ تم إلغاء الرقم واسترداد الرصيد بنجاح!', true);
-      await this.editMessage(
-        chatId,
-        msgId,
-        `❌ *تم إلغاء طلب الرقم #${orderId} بنجاح!*\n\n💰 *المبلغ المسترد:* \`$${refund.toFixed(2)}\`\n💵 *رصيدك الحالي:* \`$${newBal.toFixed(2)}\``,
-        undefined,
-        'Markdown'
+      const result = await cancelHeroSmsOrder(orderId);
+
+      if (result.status === 'cancelled') {
+        await this.answerCallback(cq.id, '✅ تم إلغاء الرقم واسترداد الرصيد بنجاح!', true);
+        await this.editMessage(
+          chatId,
+          msgId,
+          `❌ *تم إلغاء طلب الرقم #${orderId} من Hero-SMS بنجاح!*\n\n💰 *المبلغ المسترد:* \`$${(result.refundedAmount ?? 0).toFixed(2)}\`\n💵 *رصيدك الحالي:* \`$${(result.newBalance ?? 0).toFixed(2)}\``,
+          [[{ text: '📱 شراء رقم جديد', callback_data: 'herosms_apps_p_0' }]],
+          'Markdown'
+        );
+        return;
+      }
+
+      if (result.status === 'code_already_arrived' && result.code) {
+        await this.answerCallback(cq.id, `🎉 وصل الكود: ${result.code}`, true);
+        await this.sendMessage(
+          chatId,
+          `🎉 *وصل كود التفعيل بالفعل!*\n🔢 *الكود:* \`${result.code}\`\n🔢 *رقم الطلب:* \`#${orderId}\``,
+          undefined,
+          'Markdown'
+        );
+        return;
+      }
+
+      await this.answerCallback(
+        cq.id,
+        `⚠️ ${result.error || 'تعذر إلغاء الرقم حالياً.'}`,
+        true
       );
       return;
     }
@@ -1069,10 +1377,132 @@ class TelegramBotBridge {
       return;
     }
 
+    if (data === 'adm_edit_cats_menu_text') {
+      await this.answerCallback(cq.id);
+      this.conversations.set(from.id, { type: 'adm_cats_menu_text' });
+      const current = db.getSetting('categories_menu_text', '');
+      await this.sendMessage(
+        chatId,
+        `📝 *تعديل نص قائمة الأقسام الرئيسية:*\n\nالنص الحالي:\n${current}\n\nأرسل النص الجديد الآن (أو /cancel للإلغاء):`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data === 'adm_psec_herosms' || data === 'adm_psec_jap') {
+      await this.answerCallback(cq.id);
+      const sec = data === 'adm_psec_herosms' ? 'herosms' : 'jap';
+      await this.showAdminProviderSectionDetail(chatId, msgId, sec);
+      return;
+    }
+
+    if (data === 'adm_toggle_psec_herosms' || data === 'adm_toggle_psec_jap') {
+      const sec = data === 'adm_toggle_psec_herosms' ? 'herosms' : 'jap';
+      const settingKey = sec === 'herosms' ? 'show_herosms_section' : 'show_jap_section';
+      const nextVal = db.getSetting(settingKey, '1') === '1' ? '0' : '1';
+      db.setSetting(settingKey, nextVal);
+      await this.answerCallback(
+        cq.id,
+        nextVal === '1' ? '👁️ تم إظهار القسم للمستخدمين!' : '🙈 تم إخفاء القسم عن المستخدمين!',
+        true
+      );
+      await this.showAdminProviderSectionDetail(chatId, msgId, sec);
+      return;
+    }
+
+    if (data === 'adm_edit_psec_label_herosms' || data === 'adm_edit_psec_label_jap') {
+      await this.answerCallback(cq.id);
+      const sec = data === 'adm_edit_psec_label_herosms' ? 'herosms' : 'jap';
+      const key = sec === 'herosms' ? 'herosms_section_label' : 'jap_section_label';
+      this.conversations.set(from.id, { type: 'adm_edit_psec_label', section: sec });
+      await this.sendMessage(
+        chatId,
+        `✏️ *تعديل اسم زر القسم:*\nالاسم الحالي: ${db.getSetting(key, '')}\n\nأرسل الاسم الجديد للزر الآن (أو /cancel للإلغاء):`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data === 'adm_edit_psec_text_herosms' || data === 'adm_edit_psec_text_jap') {
+      await this.answerCallback(cq.id);
+      const sec = data === 'adm_edit_psec_text_herosms' ? 'herosms' : 'jap';
+      const key = sec === 'herosms' ? 'herosms_section_text' : 'jap_section_text';
+      this.conversations.set(from.id, { type: 'adm_edit_psec_text', section: sec });
+      await this.sendMessage(
+        chatId,
+        `📝 *تعديل النص المكتوب داخل القسم:*\n\nالنص الحالي:\n${db.getSetting(key, '')}\n\nأرسل النص الجديد الآن (أو /cancel للإلغاء):`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_cat_opts_')) {
+      await this.answerCallback(cq.id);
+      const catId = Number.parseInt(data.replace('adm_cat_opts_', ''), 10);
+      await this.showAdminCategoryDetail(chatId, msgId, catId);
+      return;
+    }
+
+    if (data.startsWith('adm_toggle_cat_')) {
+      const catId = Number.parseInt(data.replace('adm_toggle_cat_', ''), 10);
+      const updated = db.toggleCategoryVisibility(catId);
+      if (!updated) {
+        await this.answerCallback(cq.id, 'القسم غير موجود.', true);
+        return;
+      }
+      await this.answerCallback(
+        cq.id,
+        updated.is_active ? '👁️ تم إظهار القسم للمستخدمين!' : '🙈 تم إخفاء القسم عن المستخدمين!',
+        true
+      );
+      await this.showAdminCategoryDetail(chatId, msgId, catId);
+      return;
+    }
+
+    if (data.startsWith('adm_edit_cat_name_')) {
+      await this.answerCallback(cq.id);
+      const catId = Number.parseInt(data.replace('adm_edit_cat_name_', ''), 10);
+      const cat = db.getCategoryById(catId);
+      if (!cat) return;
+      this.conversations.set(from.id, { type: 'adm_edit_cat_name', catId });
+      await this.sendMessage(
+        chatId,
+        `✏️ *تعديل اسم وأيقونة القسم:*\nالاسم الحالي: ${cat.icon} ${cat.name}\n\nأرسل الاسم الجديد مع الأيقونة (مثال: \`💎 اشتراكات VIP\`) أو /cancel للإلغاء:`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_edit_cat_desc_')) {
+      await this.answerCallback(cq.id);
+      const catId = Number.parseInt(data.replace('adm_edit_cat_desc_', ''), 10);
+      const cat = db.getCategoryById(catId);
+      if (!cat) return;
+      this.conversations.set(from.id, { type: 'adm_edit_cat_desc', catId });
+      await this.sendMessage(
+        chatId,
+        `📝 *تعديل النص المكتوب داخل قسم (${cat.icon} ${cat.name}):*\n\nالنص الحالي:\n${cat.description}\n\nأرسل النص الجديد الآن (أو /cancel للإلغاء):`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_cat_svcs_')) {
+      await this.answerCallback(cq.id);
+      const catId = Number.parseInt(data.replace('adm_cat_svcs_', ''), 10);
+      await this.showManageServicesByCategory(chatId, msgId, catId);
+      return;
+    }
+
     if (data.startsWith('adm_del_cat_')) {
       const catId = Number.parseInt(data.replace('adm_del_cat_', ''), 10);
       const ok = db.deleteCategory(catId);
-      await this.answerCallback(cq.id, ok ? '✅ تم إزالة القسم بنجاح!' : 'فشل حذف القسم.', true);
+      await this.answerCallback(cq.id, ok ? '🗑️ تم حذف القسم نهائياً!' : 'فشل حذف القسم.', true);
       await this.showManageCategories(chatId, msgId);
       return;
     }
@@ -1091,24 +1521,65 @@ class TelegramBotBridge {
 
     if (data === 'adm_manage_services') {
       await this.answerCallback(cq.id);
-      await this.showManageServices(chatId, msgId);
+      await this.showManageServices(chatId, msgId, 0);
+      return;
+    }
+
+    if (data.startsWith('adm_manage_services_p_')) {
+      await this.answerCallback(cq.id);
+      const page = Math.max(0, Number.parseInt(data.replace('adm_manage_services_p_', ''), 10) || 0);
+      await this.showManageServices(chatId, msgId, page);
       return;
     }
 
     if (data.startsWith('adm_svc_opts_')) {
       await this.answerCallback(cq.id);
       const svcId = Number.parseInt(data.replace('adm_svc_opts_', ''), 10);
+      await this.showAdminServiceDetail(chatId, msgId, svcId);
+      return;
+    }
+
+    if (data.startsWith('adm_toggle_svc_')) {
+      const svcId = Number.parseInt(data.replace('adm_toggle_svc_', ''), 10);
+      const updated = db.toggleServiceVisibility(svcId);
+      if (!updated) {
+        await this.answerCallback(cq.id, 'الخدمة غير موجودة.', true);
+        return;
+      }
+      await this.answerCallback(
+        cq.id,
+        updated.is_active ? '👁️ تم إظهار الخدمة للمستخدمين!' : '🙈 تم إخفاء الخدمة عن المستخدمين!',
+        true
+      );
+      await this.showAdminServiceDetail(chatId, msgId, svcId);
+      return;
+    }
+
+    if (data.startsWith('adm_edit_svc_name_')) {
+      await this.answerCallback(cq.id);
+      const svcId = Number.parseInt(data.replace('adm_edit_svc_name_', ''), 10);
       const svc = db.getServiceById(svcId);
       if (!svc) return;
-      await this.editMessage(
+      this.conversations.set(from.id, { type: 'adm_edit_svc_name', serviceId: svcId });
+      await this.sendMessage(
         chatId,
-        msgId,
-        `🏷️ *خيارات الخدمة:*\n📌 *الاسم:* ${svc.name}\n💰 *السعر:* \`$${svc.price.toFixed(2)}\`\n⚙️ *النوع:* \`${svc.api_type}\``,
-        [
-          [{ text: '💵 تعديل السعر', callback_data: `adm_start_edit_price_${svc.id}` }],
-          [{ text: '❌ حذف الخدمة', callback_data: `adm_del_svc_${svc.id}` }],
-          [{ text: '🔙 العودة لقائمة الخدمات', callback_data: 'adm_manage_services' }],
-        ],
+        `✏️ *تعديل اسم الخدمة:*\nالاسم الحالي: ${svc.name}\n\nأرسل الاسم الجديد للخدمة (أو /cancel للإلغاء):`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_edit_svc_desc_')) {
+      await this.answerCallback(cq.id);
+      const svcId = Number.parseInt(data.replace('adm_edit_svc_desc_', ''), 10);
+      const svc = db.getServiceById(svcId);
+      if (!svc) return;
+      this.conversations.set(from.id, { type: 'adm_edit_svc_desc', serviceId: svcId });
+      await this.sendMessage(
+        chatId,
+        `📝 *تعديل النص/الوصف المكتوب للخدمة:*\n${svc.name}\n\nالنص الحالي:\n${svc.description}\n\nأرسل النص الجديد الآن (أو /cancel للإلغاء):`,
+        undefined,
         'Markdown'
       );
       return;
@@ -1117,8 +1588,8 @@ class TelegramBotBridge {
     if (data.startsWith('adm_del_svc_')) {
       const svcId = Number.parseInt(data.replace('adm_del_svc_', ''), 10);
       db.deleteService(svcId);
-      await this.answerCallback(cq.id, '✅ تم حذف الخدمة بنجاح!', true);
-      await this.showManageServices(chatId, msgId);
+      await this.answerCallback(cq.id, '🗑️ تم حذف الخدمة نهائياً!', true);
+      await this.showManageServices(chatId, msgId, 0);
       return;
     }
 
@@ -1137,13 +1608,227 @@ class TelegramBotBridge {
 
     if (data === 'adm_start_add_svc') {
       await this.answerCallback(cq.id);
-      const cats = db.getCategories();
-      const catList = cats.map((c) => `• ID: ${c.id} - ${c.icon} ${c.name}`).join('\n');
-      this.conversations.set(from.id, { type: 'adm_add_svc' });
+      const cats = db.getAllCategoriesAdmin();
+      if (cats.length === 0) {
+        await this.sendMessage(chatId, '⚠️ لا توجد أقسام حالياً. أضف قسماً أولاً.');
+        return;
+      }
+      const kb: InlineKeyboard = [
+        ...cats.map((c) => [
+          {
+            text: `${c.is_active ? '🟢' : '🔴'} ${c.icon} ${c.name}`,
+            callback_data: `adm_addsvc_cat_${c.id}`,
+          },
+        ]),
+        [{ text: '🔙 العودة لإدارة الخدمات', callback_data: 'adm_manage_services' }],
+      ];
+      await this.editMessage(
+        chatId,
+        msgId,
+        '➕ *إضافة خدمة جديدة (خطوة 1 من 4):*\n━━━━━━━━━━━━━━━━━━\nاختر القسم الذي تريد إضافة الخدمة بداخله:',
+        kb,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_addsvc_cat_')) {
+      await this.answerCallback(cq.id);
+      const catId = Number.parseInt(data.replace('adm_addsvc_cat_', ''), 10);
+      const cat = db.getCategoryById(catId);
+      if (!cat) return;
+      this.conversations.set(from.id, { type: 'adm_add_svc_name', catId });
       await this.sendMessage(
         chatId,
-        `➕ إضافة خدمة جديدة:\n${catList}\n\nأرسل البيانات مفصولة بـ |:\n<معرف القسم> | <اسم الخدمة> | <السعر> | <الوصف>\n\nللإلغاء أرسل /cancel`
+        `➕ *إضافة خدمة في قسم (${cat.icon} ${cat.name}) — خطوة 2 من 4:*\n\n✏️ أرسل الآن *اسم الخدمة* الجديدة:\n(للإلغاء أرسل /cancel)`,
+        undefined,
+        'Markdown'
       );
+      return;
+    }
+
+    if (data.startsWith('adm_addsvc_type_')) {
+      await this.answerCallback(cq.id);
+      const apiTypeRaw = data.replace('adm_addsvc_type_', '');
+      const draft = this.pendingNewServices.get(from.id);
+      if (!draft) {
+        await this.sendMessage(chatId, '⚠️ انتهت جلسة إضافة الخدمة. اضغط إضافة خدمة جديدة للبدء مجدداً.');
+        return;
+      }
+      const apiType: ServiceApiType =
+        apiTypeRaw === 'sms' || apiTypeRaw === 'smm' ? apiTypeRaw : 'manual';
+      const minAmt = apiType === 'smm' ? 100 : 1;
+      const maxAmt = apiType === 'smm' ? 50000 : apiType === 'sms' ? 1 : 100;
+      const id = db.addService(
+        draft.catId,
+        draft.name,
+        draft.description,
+        draft.price,
+        minAmt,
+        maxAmt,
+        apiType
+      );
+      this.pendingNewServices.delete(from.id);
+      await this.editMessage(
+        chatId,
+        msgId,
+        `✅ *تمت إضافة الخدمة الجديدة بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 رقم الخدمة: \`#${id}\`\n🏷️ الاسم: *${draft.name}*\n💰 السعر: \`$${draft.price.toFixed(2)}\`\n⚙️ النوع: \`${apiType}\``,
+        [
+          [{ text: '⚙️ فتح إعدادات الخدمة', callback_data: `adm_svc_opts_${id}` }],
+          [{ text: '🏷️ العودة لكل الخدمات', callback_data: 'adm_manage_services' }],
+        ],
+        'Markdown'
+      );
+      return;
+    }
+
+    // ---- Admin Control Over ALL Hero-SMS Services (Rename / Custom Price / Cancel-Disable) ----
+    if (data.startsWith('adm_ctrl_herosms_p_')) {
+      await this.answerCallback(cq.id);
+      const page = Math.max(0, Number.parseInt(data.replace('adm_ctrl_herosms_p_', ''), 10) || 0);
+      await this.showAdminHeroSmsControlPage(chatId, msgId, page, '');
+      return;
+    }
+
+    if (data === 'adm_search_herosms_ctrl') {
+      await this.answerCallback(cq.id);
+      this.conversations.set(from.id, { type: 'adm_hero_search_ctrl' });
+      await this.sendMessage(
+        chatId,
+        '🔍 *البحث في برمجيات Hero-SMS للتحكم بها:*\nأرسل اسم البرنامج أو رمزه (مثلاً: واتساب أو wa أو تليجرام أو tg أو openai)\n\nللإلغاء أرسل /cancel',
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_hero_item_')) {
+      await this.answerCallback(cq.id);
+      const code = data.replace('adm_hero_item_', '').trim();
+      await this.showAdminHeroSmsItemDetail(chatId, msgId, code);
+      return;
+    }
+
+    if (data.startsWith('adm_hero_toggle_')) {
+      const code = data.replace('adm_hero_toggle_', '').trim();
+      const cur = db.getProviderOverride('herosms', code);
+      const nextDisabled = !cur?.isDisabled;
+      db.setProviderOverride('herosms', code, { isDisabled: nextDisabled });
+      await this.answerCallback(
+        cq.id,
+        nextDisabled ? '🚫 تم إلغاء/إخفاء هذا البرنامج عن المستخدمين!' : '✅ تم تفعيل وإظهار هذا البرنامج!',
+        true
+      );
+      await this.showAdminHeroSmsItemDetail(chatId, msgId, code);
+      return;
+    }
+
+    if (data.startsWith('adm_hero_rename_')) {
+      await this.answerCallback(cq.id);
+      const code = data.replace('adm_hero_rename_', '').trim();
+      this.conversations.set(from.id, { type: 'adm_hero_rename', code });
+      await this.sendMessage(
+        chatId,
+        `✏️ *تعديل اسم برنامج Hero-SMS (\`${code}\`):*\nأرسل الاسم الجديد الذي سيظهر للمستخدمين (أو /cancel للإلغاء):`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_hero_price_')) {
+      await this.answerCallback(cq.id);
+      const code = data.replace('adm_hero_price_', '').trim();
+      this.conversations.set(from.id, { type: 'adm_hero_price', code });
+      await this.sendMessage(
+        chatId,
+        `💵 *تحديد سعر مخصص لبرنامج Hero-SMS (\`${code}\`):*\nأرسل السعر الثابت بالدولار (مثلاً: \`0.85\`) أو /cancel للإلغاء:`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_hero_resetprice_')) {
+      const code = data.replace('adm_hero_resetprice_', '').trim();
+      db.setProviderOverride('herosms', code, { customPrice: null });
+      await this.answerCallback(cq.id, '♻️ تم إرجاع السعر للتسعير التلقائي حسب هامش الربح!', true);
+      await this.showAdminHeroSmsItemDetail(chatId, msgId, code);
+      return;
+    }
+
+    // ---- Admin Control Over ALL JustAnotherPanel Services (Rename / Custom Price / Cancel-Disable) ----
+    if (data.startsWith('adm_ctrl_jap_p_')) {
+      await this.answerCallback(cq.id);
+      const page = Math.max(0, Number.parseInt(data.replace('adm_ctrl_jap_p_', ''), 10) || 0);
+      await this.showAdminJapControlPage(chatId, msgId, page, '');
+      return;
+    }
+
+    if (data === 'adm_search_jap_ctrl') {
+      await this.answerCallback(cq.id);
+      this.conversations.set(from.id, { type: 'adm_jap_search_ctrl' });
+      await this.sendMessage(
+        chatId,
+        '🔍 *البحث في خدمات JustAnotherPanel للتحكم بها:*\nأرسل رقم الخدمة أو اسمها (مثلاً: Instagram أو TikTok أو 1234)\n\nللإلغاء أرسل /cancel',
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_jap_item_')) {
+      await this.answerCallback(cq.id);
+      const serviceId = data.replace('adm_jap_item_', '').trim();
+      await this.showAdminJapItemDetail(chatId, msgId, serviceId);
+      return;
+    }
+
+    if (data.startsWith('adm_jap_toggle_')) {
+      const serviceId = data.replace('adm_jap_toggle_', '').trim();
+      const cur = db.getProviderOverride('jap', serviceId);
+      const nextDisabled = !cur?.isDisabled;
+      db.setProviderOverride('jap', serviceId, { isDisabled: nextDisabled });
+      await this.answerCallback(
+        cq.id,
+        nextDisabled ? '🚫 تم إلغاء/إخفاء هذه الخدمة عن المستخدمين!' : '✅ تم تفعيل وإظهار هذه الخدمة!',
+        true
+      );
+      await this.showAdminJapItemDetail(chatId, msgId, serviceId);
+      return;
+    }
+
+    if (data.startsWith('adm_jap_rename_')) {
+      await this.answerCallback(cq.id);
+      const serviceId = data.replace('adm_jap_rename_', '').trim();
+      this.conversations.set(from.id, { type: 'adm_jap_rename', serviceId });
+      await this.sendMessage(
+        chatId,
+        `✏️ *تعديل اسم خدمة JAP (#${serviceId}):*\nأرسل الاسم الجديد الذي سيظهر للمستخدمين (أو /cancel للإلغاء):`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_jap_price_')) {
+      await this.answerCallback(cq.id);
+      const serviceId = data.replace('adm_jap_price_', '').trim();
+      this.conversations.set(from.id, { type: 'adm_jap_price', serviceId });
+      await this.sendMessage(
+        chatId,
+        `💵 *تعديل سعر خدمة JAP (#${serviceId}) لكل 1000:*\nأرسل السعر الجديد بالدولار (مثلاً: \`1.50\`) أو /cancel للإلغاء:`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_jap_resetprice_')) {
+      const serviceId = data.replace('adm_jap_resetprice_', '').trim();
+      db.setProviderOverride('jap', serviceId, { customPrice: null });
+      await this.answerCallback(cq.id, '♻️ تم إرجاع السعر للتسعير التلقائي حسب هامش الربح!', true);
+      await this.showAdminJapItemDetail(chatId, msgId, serviceId);
       return;
     }
 
@@ -1351,33 +2036,463 @@ class TelegramBotBridge {
   }
 
   private async showManageCategories(chatId: number, msgId: number): Promise<void> {
-    const categories = db.getCategories();
-    let text = '📁 *لوحة إدارة الأقسام:*\n━━━━━━━━━━━━━━━━━━\n';
-    if (categories.length === 0) text += '⚠️ لا يوجد أي قسم متاح حالياً.\n';
-    else categories.forEach((c, idx) => (text += `${idx + 1}. ${c.icon} *${c.name}* (ID: \`${c.id}\`)\n`));
+    const categories = db.getAllCategoriesAdmin();
+    const heroOn = db.getSetting('show_herosms_section', '1') === '1';
+    const japOn = db.getSetting('show_jap_section', '1') === '1';
+    const heroLabel = db.getSetting('herosms_section_label', '📱 جميع برمجيات Hero-SMS');
+    const japLabel = db.getSetting('jap_section_label', '🚀 جميع خدمات JAP');
 
-    const kb: InlineKeyboard = categories.map((c) => [
-      { text: `❌ حذف قسم: ${c.icon} ${c.name}`, callback_data: `adm_del_cat_${c.id}` },
-    ]);
-    kb.push([{ text: '➕ إضافة قسم جديد', callback_data: 'adm_start_add_cat' }]);
-    kb.push([{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard' }]);
+    const visibleCount = categories.filter((c) => c.is_active).length;
+    const hiddenCount = categories.length - visibleCount;
+
+    let text =
+      '📁 *لوحة التحكم بجميع الأقسام (إظهار / إخفاء / تعديل النصوص):*\n' +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `🟢 أقسام ظاهرة: \`${visibleCount}\` | 🔴 أقسام مخفية: \`${hiddenCount}\`\n` +
+      'اضغط على أي قسم أدناه للتحكم بإظهاره أو إخفائه وتعديل النص المكتوب فيه وخدماته:\n\n';
+
+    categories.forEach((c, idx) => {
+      const status = c.is_active ? '🟢 ظاهر' : '🔴 مخفي';
+      text += `${idx + 1}. ${c.icon} *${c.name}* (${status})\n`;
+    });
+
+    const kb: InlineKeyboard = [
+      [
+        {
+          text: `${heroOn ? '🟢' : '🔴'} ${heroLabel}`,
+          callback_data: 'adm_psec_herosms',
+        },
+      ],
+      [
+        {
+          text: `${japOn ? '🟢' : '🔴'} ${japLabel}`,
+          callback_data: 'adm_psec_jap',
+        },
+      ],
+      ...categories.map((c) => [
+        {
+          text: `${c.is_active ? '🟢' : '🔴'} ${c.icon} ${c.name}`,
+          callback_data: `adm_cat_opts_${c.id}`,
+        },
+      ]),
+      [{ text: '📝 تعديل نص قائمة الأقسام الرئيسية', callback_data: 'adm_edit_cats_menu_text' }],
+      [{ text: '➕ إضافة قسم جديد', callback_data: 'adm_start_add_cat' }],
+      [{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard' }],
+    ];
     await this.editMessage(chatId, msgId, text, kb, 'Markdown');
   }
 
-  private async showManageServices(chatId: number, msgId: number): Promise<void> {
-    const services = db.getAllServicesAdmin();
-    const kb: InlineKeyboard = services.slice(0, 15).map((s) => [
-      { text: `${s.category_icon} ${s.name} ($${s.price.toFixed(2)})`, callback_data: `adm_svc_opts_${s.id}` },
+  private async showAdminCategoryDetail(
+    chatId: number,
+    msgId: number | undefined,
+    catId: number
+  ): Promise<void> {
+    const cat = db.getCategoryById(catId);
+    if (!cat) {
+      if (msgId) await this.showManageCategories(chatId, msgId);
+      return;
+    }
+    const allSvcs = db.getAllServicesByCategoryAdmin(catId);
+    const activeSvcs = allSvcs.filter((s) => s.is_active).length;
+    const hiddenSvcs = allSvcs.length - activeSvcs;
+
+    const text =
+      `📂 *التحكم بالقسم:* ${cat.icon} *${cat.name}* (ID: \`${cat.id}\`)\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `📌 *الحالة:* ${cat.is_active ? '🟢 ظاهر للمستخدمين' : '🔴 مخفي عن المستخدمين'}\n` +
+      `🏷️ *الخدمات:* \`${activeSvcs}\` ظاهرة | \`${hiddenSvcs}\` مخفية\n\n` +
+      `📝 *النص المكتوب داخل القسم:*\n${cat.description || '—'}`;
+
+    const kb: InlineKeyboard = [
+      [
+        {
+          text: cat.is_active ? '🙈 إخفاء القسم عن المستخدمين' : '👁️ إظهار القسم للمستخدمين',
+          callback_data: `adm_toggle_cat_${cat.id}`,
+        },
+      ],
+      [
+        { text: '📝 تعديل النص المكتوب في القسم', callback_data: `adm_edit_cat_desc_${cat.id}` },
+        { text: '✏️ تعديل الاسم والأيقونة', callback_data: `adm_edit_cat_name_${cat.id}` },
+      ],
+      [
+        {
+          text: `🏷️ إظهار/إخفاء وتعديل خدمات القسم (${allSvcs.length})`,
+          callback_data: `adm_cat_svcs_${cat.id}`,
+        },
+      ],
+      [{ text: '🗑️ حذف القسم نهائياً', callback_data: `adm_del_cat_${cat.id}` }],
+      [{ text: '🔙 العودة لإدارة الأقسام', callback_data: 'adm_manage_cats' }],
+    ];
+
+    if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
+    else await this.sendMessage(chatId, text, kb, 'Markdown');
+  }
+
+  private async showAdminProviderSectionDetail(
+    chatId: number,
+    msgId: number | undefined,
+    section: 'herosms' | 'jap'
+  ): Promise<void> {
+    const isHero = section === 'herosms';
+    const isVisible =
+      db.getSetting(isHero ? 'show_herosms_section' : 'show_jap_section', '1') === '1';
+    const label = db.getSetting(
+      isHero ? 'herosms_section_label' : 'jap_section_label',
+      isHero ? '📱 جميع برمجيات Hero-SMS' : '🚀 جميع خدمات JAP'
+    );
+    const sectionText = db.getSetting(
+      isHero ? 'herosms_section_text' : 'jap_section_text',
+      ''
+    );
+
+    const text =
+      `⚙️ *التحكم بقسم المزود المباشر (${isHero ? 'Hero-SMS' : 'JustAnotherPanel'}):*\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `📌 *الحالة:* ${isVisible ? '🟢 ظاهر في القائمة والأقسام' : '🔴 مخفي عن المستخدمين'}\n` +
+      `🏷️ *اسم الزر:* ${label}\n\n` +
+      `📝 *النص المكتوب في القسم:*\n${sectionText}`;
+
+    const kb: InlineKeyboard = [
+      [
+        {
+          text: isVisible ? '🙈 إخفاء القسم عن المستخدمين' : '👁️ إظهار القسم للمستخدمين',
+          callback_data: `adm_toggle_psec_${section}`,
+        },
+      ],
+      [
+        { text: '📝 تعديل النص المكتوب في القسم', callback_data: `adm_edit_psec_text_${section}` },
+        { text: '✏️ تعديل اسم الزر', callback_data: `adm_edit_psec_label_${section}` },
+      ],
+      [{ text: '🔙 العودة لإدارة الأقسام', callback_data: 'adm_manage_cats' }],
+    ];
+
+    if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
+    else await this.sendMessage(chatId, text, kb, 'Markdown');
+  }
+
+  private async showManageServicesByCategory(
+    chatId: number,
+    msgId: number,
+    catId: number
+  ): Promise<void> {
+    const cat = db.getCategoryById(catId);
+    if (!cat) {
+      await this.showManageCategories(chatId, msgId);
+      return;
+    }
+    const svcs = db.getAllServicesByCategoryAdmin(catId);
+    const activeCount = svcs.filter((s) => s.is_active).length;
+
+    const kb: InlineKeyboard = svcs.map((s) => [
+      {
+        text: `${s.is_active ? '🟢' : '🔴'} ${s.name} ($${s.price.toFixed(2)})`,
+        callback_data: `adm_svc_opts_${s.id}`,
+      },
     ]);
     kb.push([{ text: '➕ إضافة خدمة جديدة', callback_data: 'adm_start_add_svc' }]);
+    kb.push([{ text: `🔙 العودة لإعدادات قسم ${cat.name}`, callback_data: `adm_cat_opts_${catId}` }]);
+
+    const text =
+      `🏷️ *خدمات قسم: ${cat.icon} ${cat.name}*\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `🟢 ظاهرة: \`${activeCount}\` | 🔴 مخفية: \`${svcs.length - activeCount}\`\n` +
+      'اضغط على أي خدمة لإظهارها أو إخفائها أو تعديل اسمها ونصها وسعرها:';
+
+    await this.editMessage(chatId, msgId, text, kb, 'Markdown');
+  }
+
+  private async showAdminServiceDetail(
+    chatId: number,
+    msgId: number | undefined,
+    svcId: number
+  ): Promise<void> {
+    const svc = db.getServiceById(svcId);
+    if (!svc) return;
+    const cat = db.getCategoryById(svc.category_id);
+
+    const text =
+      `🏷️ *التحكم بالخدمة (ID: \`${svc.id}\`):*\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `📂 *القسم:* ${cat ? `${cat.icon} ${cat.name} (${cat.is_active ? '🟢 ظاهر' : '🔴 مخفي'})` : '—'}\n` +
+      `📌 *حالة الخدمة:* ${svc.is_active ? '🟢 ظاهرة للمستخدمين' : '🔴 مخفية عن المستخدمين'}\n` +
+      `🏷️ *الاسم:* ${svc.name}\n` +
+      `💰 *السعر:* \`$${svc.price.toFixed(2)}\` | ⚙️ *النوع:* \`${svc.api_type}\`\n\n` +
+      `📝 *النص/الوصف المكتوب للخدمة:*\n${svc.description || '—'}`;
+
+    const kb: InlineKeyboard = [
+      [
+        {
+          text: svc.is_active ? '🙈 إخفاء الخدمة عن المستخدمين' : '👁️ إظهار الخدمة للمستخدمين',
+          callback_data: `adm_toggle_svc_${svc.id}`,
+        },
+      ],
+      [
+        { text: '📝 تعديل نص/وصف الخدمة', callback_data: `adm_edit_svc_desc_${svc.id}` },
+        { text: '✏️ تعديل اسم الخدمة', callback_data: `adm_edit_svc_name_${svc.id}` },
+      ],
+      [
+        { text: '💵 تعديل السعر', callback_data: `adm_start_edit_price_${svc.id}` },
+        { text: '🗑️ حذف نهائي', callback_data: `adm_del_svc_${svc.id}` },
+      ],
+      [
+        { text: '📂 العودة لخدمات القسم', callback_data: `adm_cat_svcs_${svc.category_id}` },
+        { text: '🏷️ كل الخدمات', callback_data: 'adm_manage_services' },
+      ],
+    ];
+
+    if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
+    else await this.sendMessage(chatId, text, kb, 'Markdown');
+  }
+
+  private async showManageServices(chatId: number, msgId: number, page = 0): Promise<void> {
+    const services = db.getAllServicesAdmin(true);
+    const activeCount = services.filter((s) => s.is_active && s.category_is_active).length;
+    const perPage = 10;
+    const totalPages = Math.max(1, Math.ceil(services.length / perPage));
+    const safePage = Math.min(page, totalPages - 1);
+    const slice = services.slice(safePage * perPage, (safePage + 1) * perPage);
+
+    const kb: InlineKeyboard = [
+      [{ text: '➕ إضافة خدمة جديدة (خطوة بخطوة)', callback_data: 'adm_start_add_svc' }],
+      [
+        { text: '📱 خدمات Hero-SMS (اسم/سعر/إلغاء)', callback_data: 'adm_ctrl_herosms_p_0' },
+        { text: '🚀 خدمات JAP (اسم/سعر/إلغاء)', callback_data: 'adm_ctrl_jap_p_0' },
+      ],
+      ...slice.map((s) => [
+        {
+          text: `${s.is_active ? '🟢' : '🔴'} ${s.category_icon} ${s.name} ($${s.price.toFixed(2)})`,
+          callback_data: `adm_svc_opts_${s.id}`,
+        },
+      ]),
+    ];
+    if (totalPages > 1) {
+      const navRow = [];
+      if (safePage > 0) {
+        navRow.push({ text: '➡️ السابق', callback_data: `adm_manage_services_p_${safePage - 1}` });
+      }
+      navRow.push({
+        text: `${safePage + 1}/${totalPages}`,
+        callback_data: `adm_manage_services_p_${safePage}`,
+      });
+      if (safePage < totalPages - 1) {
+        navRow.push({ text: 'التالي ⬅️', callback_data: `adm_manage_services_p_${safePage + 1}` });
+      }
+      kb.push(navRow);
+    }
     kb.push([{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard' }]);
     await this.editMessage(
       chatId,
       msgId,
-      `🏷️ *إدارة الخدمات والأسعار:*\nإجمالي الخدمات النشطة: \`${services.length}\` خدمة`,
+      `🏷️ *مركز التحكم بجميع الخدمات (إضافة / إلغاء / تعديل الاسم والسعر):*\n` +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        `🟢 خدمات البوت الظاهرة: \`${activeCount}\` من \`${services.length}\`\n` +
+        'اختر خدمة أدناه أو تحكم بخدمات Hero-SMS و JustAnotherPanel المباشرة:',
       kb,
       'Markdown'
     );
+  }
+
+  private async showAdminHeroSmsControlPage(
+    chatId: number,
+    msgId: number | undefined,
+    page: number,
+    query: string
+  ): Promise<void> {
+    const res = await smsClient.getServicesList(false, true);
+    if (!res.ok || res.apps.length === 0) {
+      const err = `⚠️ ${res.error || 'تعذر جلب برمجيات Hero-SMS.'}`;
+      if (msgId) await this.editMessage(chatId, msgId, err);
+      else await this.sendMessage(chatId, err);
+      return;
+    }
+
+    const filtered = filterHeroApps(res.apps, query);
+    const perPage = 12;
+    const totalPages = Math.max(1, Math.ceil(filtered.length / perPage));
+    const safePage = Math.min(page, totalPages - 1);
+    const slice = filtered.slice(safePage * perPage, (safePage + 1) * perPage);
+
+    const kb: InlineKeyboard = [
+      [{ text: '🔍 بحث عن برنامج في Hero-SMS', callback_data: 'adm_search_herosms_ctrl' }],
+    ];
+    for (let i = 0; i < slice.length; i += 2) {
+      const a1 = slice[i];
+      const ov1 = db.getProviderOverride('herosms', a1.code);
+      const row = [
+        {
+          text: `${ov1?.isDisabled ? '🔴' : '🟢'} ${a1.arabicName.slice(0, 22)}${ov1?.customPrice !== undefined ? ` ($${ov1.customPrice.toFixed(2)})` : ''}`,
+          callback_data: `adm_hero_item_${a1.code}`,
+        },
+      ];
+      if (slice[i + 1]) {
+        const a2 = slice[i + 1];
+        const ov2 = db.getProviderOverride('herosms', a2.code);
+        row.push({
+          text: `${ov2?.isDisabled ? '🔴' : '🟢'} ${a2.arabicName.slice(0, 22)}${ov2?.customPrice !== undefined ? ` ($${ov2.customPrice.toFixed(2)})` : ''}`,
+          callback_data: `adm_hero_item_${a2.code}`,
+        });
+      }
+      kb.push(row);
+    }
+
+    if (!query && totalPages > 1) {
+      const navRow = [];
+      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `adm_ctrl_herosms_p_${safePage - 1}` });
+      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `adm_ctrl_herosms_p_${safePage}` });
+      if (safePage < totalPages - 1) {
+        navRow.push({ text: 'التالي ⬅️', callback_data: `adm_ctrl_herosms_p_${safePage + 1}` });
+      }
+      kb.push(navRow);
+    }
+    kb.push([{ text: '🔙 العودة لإدارة الخدمات', callback_data: 'adm_manage_services' }]);
+
+    const header = query
+      ? `🔍 *نتائج البحث الإداري في Hero-SMS عن "${query}" (${filtered.length}):*`
+      : `📱 *التحكم بجميع برمجيات Hero-SMS (${res.apps.length} برنامج):*\nاضغط على أي برنامج لتعديل اسمه أو سعره أو إلغائه/إخفائه:`;
+
+    if (msgId) await this.editMessage(chatId, msgId, header, kb, 'Markdown');
+    else await this.sendMessage(chatId, header, kb, 'Markdown');
+  }
+
+  private async showAdminHeroSmsItemDetail(
+    chatId: number,
+    msgId: number | undefined,
+    code: string
+  ): Promise<void> {
+    const res = await smsClient.getServicesList(false, true);
+    const app = res.apps.find((a) => a.code === code);
+    const ov = db.getProviderOverride('herosms', code);
+    const displayName = ov?.customName || app?.arabicName || code.toUpperCase();
+    const statusText = ov?.isDisabled ? '🔴 ملغاة/مخفية عن المستخدمين' : '🟢 مفعّلة وظاهرة';
+    const priceText =
+      ov?.customPrice !== undefined
+        ? `$${ov.customPrice.toFixed(2)} (سعر مخصص)`
+        : `تلقائي (سعر Hero-SMS + ${smsClient.getProfitMargin()}%)`;
+
+    const text =
+      `📱 *التحكم بخدمة Hero-SMS:*\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `🆔 *الرمز:* \`${code}\`\n` +
+      `🏷️ *الاسم الحالي:* ${displayName}\n` +
+      `📌 *الحالة:* ${statusText}\n` +
+      `💰 *التسعير:* ${priceText}`;
+
+    const kb: InlineKeyboard = [
+      [
+        {
+          text: ov?.isDisabled ? '✅ تفعيل وإظهار الخدمة' : '🚫 إلغاء/إخفاء الخدمة',
+          callback_data: `adm_hero_toggle_${code}`,
+        },
+      ],
+      [
+        { text: '✏️ تعديل اسم الخدمة', callback_data: `adm_hero_rename_${code}` },
+        { text: '💵 تحديد سعر مخصص', callback_data: `adm_hero_price_${code}` },
+      ],
+      ...(ov?.customPrice !== undefined
+        ? [[{ text: '♻️ إرجاع السعر التلقائي', callback_data: `adm_hero_resetprice_${code}` }]]
+        : []),
+      [{ text: '🔙 العودة لبرمجيات Hero-SMS', callback_data: 'adm_ctrl_herosms_p_0' }],
+    ];
+
+    if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
+    else await this.sendMessage(chatId, text, kb, 'Markdown');
+  }
+
+  private async showAdminJapControlPage(
+    chatId: number,
+    msgId: number | undefined,
+    page: number,
+    query: string
+  ): Promise<void> {
+    const res = await smmClient.getServices(false, true);
+    if (!res.ok || res.services.length === 0) {
+      const err = `⚠️ ${res.error || 'تعذر جلب خدمات JustAnotherPanel.'}`;
+      if (msgId) await this.editMessage(chatId, msgId, err);
+      else await this.sendMessage(chatId, err);
+      return;
+    }
+
+    const filtered = filterJapServices(res.services, 'all', query);
+    const perPage = 10;
+    const totalPages = Math.max(1, Math.ceil(filtered.length / perPage));
+    const safePage = Math.min(page, totalPages - 1);
+    const slice = filtered.slice(safePage * perPage, (safePage + 1) * perPage);
+
+    const kb: InlineKeyboard = [
+      [{ text: '🔍 بحث برقم أو اسم خدمة JAP', callback_data: 'adm_search_jap_ctrl' }],
+      ...slice.map((s) => {
+        const ov = db.getProviderOverride('jap', s.service);
+        return [
+          {
+            text: `${ov?.isDisabled ? '🔴' : '🟢'} #${s.service} ${s.name.slice(0, 28)} ($${s.sellRate.toFixed(2)})`,
+            callback_data: `adm_jap_item_${s.service}`,
+          },
+        ];
+      }),
+    ];
+
+    if (!query && totalPages > 1) {
+      const navRow = [];
+      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `adm_ctrl_jap_p_${safePage - 1}` });
+      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `adm_ctrl_jap_p_${safePage}` });
+      if (safePage < totalPages - 1) {
+        navRow.push({ text: 'التالي ⬅️', callback_data: `adm_ctrl_jap_p_${safePage + 1}` });
+      }
+      kb.push(navRow);
+    }
+    kb.push([{ text: '🔙 العودة لإدارة الخدمات', callback_data: 'adm_manage_services' }]);
+
+    const header = query
+      ? `🔍 *نتائج البحث الإداري في JAP عن "${query}" (${filtered.length}):*`
+      : `🚀 *التحكم بجميع خدمات JustAnotherPanel (${res.services.length} خدمة):*\nاضغط على أي خدمة لتعديل اسمها أو سعرها أو إلغائها/إخفائها:`;
+
+    if (msgId) await this.editMessage(chatId, msgId, header, kb, 'Markdown');
+    else await this.sendMessage(chatId, header, kb, 'Markdown');
+  }
+
+  private async showAdminJapItemDetail(
+    chatId: number,
+    msgId: number | undefined,
+    serviceId: string
+  ): Promise<void> {
+    const svc = await smmClient.getServiceById(serviceId, true);
+    const ov = db.getProviderOverride('jap', serviceId);
+    const displayName = ov?.customName || svc?.name || `خدمة #${serviceId}`;
+    const statusText = ov?.isDisabled ? '🔴 ملغاة/مخفية عن المستخدمين' : '🟢 مفعّلة وظاهرة';
+    const priceText =
+      ov?.customPrice !== undefined
+        ? `$${ov.customPrice.toFixed(2)} لكل 1000 (سعر مخصص)`
+        : svc
+          ? `$${svc.sellRate.toFixed(2)} لكل 1000 (تلقائي)`
+          : 'تلقائي';
+
+    const text =
+      `🚀 *التحكم بخدمة JustAnotherPanel (#${serviceId}):*\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `🏷️ *الاسم الحالي:* ${displayName}\n` +
+      `📂 *القسم:* ${svc?.category || '—'}\n` +
+      `📌 *الحالة:* ${statusText}\n` +
+      `💰 *السعر:* ${priceText}`;
+
+    const kb: InlineKeyboard = [
+      [
+        {
+          text: ov?.isDisabled ? '✅ تفعيل وإظهار الخدمة' : '🚫 إلغاء/إخفاء الخدمة',
+          callback_data: `adm_jap_toggle_${serviceId}`,
+        },
+      ],
+      [
+        { text: '✏️ تعديل اسم الخدمة', callback_data: `adm_jap_rename_${serviceId}` },
+        { text: '💵 تعديل السعر لكل 1000', callback_data: `adm_jap_price_${serviceId}` },
+      ],
+      ...(ov?.customPrice !== undefined
+        ? [[{ text: '♻️ إرجاع السعر التلقائي', callback_data: `adm_jap_resetprice_${serviceId}` }]]
+        : []),
+      [{ text: '🔙 العودة لخدمات JAP', callback_data: 'adm_ctrl_jap_p_0' }],
+    ];
+
+    if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
+    else await this.sendMessage(chatId, text, kb, 'Markdown');
   }
 
   private async showManageChannels(chatId: number, msgId: number): Promise<void> {
@@ -1590,7 +2705,224 @@ class TelegramBotBridge {
       }
       const id = db.addCategory(name, icon);
       this.conversations.delete(from.id);
-      await this.sendMessage(chatId, `✅ تمت إضافة القسم #${id}: ${icon} ${name}`);
+      await this.sendMessage(
+        chatId,
+        `✅ تمت إضافة القسم #${id}: ${icon} ${name}`,
+        [[{ text: '⚙️ فتح إعدادات القسم', callback_data: `adm_cat_opts_${id}` }]]
+      );
+      return;
+    }
+
+    if (state.type === 'adm_edit_cat_name') {
+      if (!text) return;
+      const current = db.getCategoryById(state.catId);
+      if (!current) {
+        this.conversations.delete(from.id);
+        await this.sendMessage(chatId, '⚠️ القسم غير موجود.');
+        return;
+      }
+      const parts = text.split(/\s+/);
+      let icon = current.icon;
+      let name = text;
+      if (parts.length > 1) {
+        if (parts[0].length <= 2) {
+          icon = parts[0];
+          name = parts.slice(1).join(' ');
+        } else if (parts[parts.length - 1].length <= 2) {
+          icon = parts[parts.length - 1];
+          name = parts.slice(0, -1).join(' ');
+        }
+      }
+      db.updateCategory(state.catId, { name, icon });
+      this.conversations.delete(from.id);
+      await this.sendMessage(
+        chatId,
+        `✅ تم تحديث اسم القسم بنجاح إلى: ${icon} ${name}`,
+        [[{ text: '📂 العودة لإعدادات القسم', callback_data: `adm_cat_opts_${state.catId}` }]]
+      );
+      return;
+    }
+
+    if (state.type === 'adm_edit_cat_desc') {
+      if (!text) return;
+      const updated = db.updateCategory(state.catId, { description: text });
+      this.conversations.delete(from.id);
+      await this.sendMessage(
+        chatId,
+        updated
+          ? `✅ تم تحديث النص المكتوب داخل قسم (${updated.icon} ${updated.name}) بنجاح!`
+          : '⚠️ القسم غير موجود.',
+        [[{ text: '📂 العودة لإعدادات القسم', callback_data: `adm_cat_opts_${state.catId}` }]]
+      );
+      return;
+    }
+
+    if (state.type === 'adm_cats_menu_text') {
+      if (!text) return;
+      db.setSetting('categories_menu_text', text);
+      this.conversations.delete(from.id);
+      await this.sendMessage(
+        chatId,
+        '✅ تم تحديث نص قائمة الأقسام الرئيسية بنجاح!',
+        [[{ text: '📁 العودة لإدارة الأقسام', callback_data: 'adm_manage_cats' }]]
+      );
+      return;
+    }
+
+    if (state.type === 'adm_edit_psec_label') {
+      if (!text) return;
+      const key = state.section === 'herosms' ? 'herosms_section_label' : 'jap_section_label';
+      db.setSetting(key, text);
+      this.conversations.delete(from.id);
+      await this.sendMessage(
+        chatId,
+        `✅ تم تحديث اسم الزر بنجاح إلى: ${text}`,
+        [[{ text: '⚙️ العودة لإعدادات القسم', callback_data: `adm_psec_${state.section}` }]]
+      );
+      return;
+    }
+
+    if (state.type === 'adm_edit_psec_text') {
+      if (!text) return;
+      const key = state.section === 'herosms' ? 'herosms_section_text' : 'jap_section_text';
+      db.setSetting(key, text);
+      this.conversations.delete(from.id);
+      await this.sendMessage(
+        chatId,
+        '✅ تم تحديث النص المكتوب في القسم بنجاح!',
+        [[{ text: '⚙️ العودة لإعدادات القسم', callback_data: `adm_psec_${state.section}` }]]
+      );
+      return;
+    }
+
+    if (state.type === 'adm_add_svc_name') {
+      if (!text) return;
+      this.conversations.set(from.id, {
+        type: 'adm_add_svc_price',
+        catId: state.catId,
+        name: text,
+      });
+      await this.sendMessage(
+        chatId,
+        `➕ *إضافة خدمة (${text}) — خطوة 3 من 4:*\n\n💵 أرسل الآن *سعر الخدمة* بالدولار (مثلاً: \`1.50\`):`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (state.type === 'adm_add_svc_price') {
+      const price = Number.parseFloat(text.replace('$', ''));
+      if (!Number.isFinite(price) || price < 0) {
+        await this.sendMessage(chatId, '⚠️ يرجى إرسال رقم سعر صالح (مثلاً: 1.50).');
+        return;
+      }
+      this.conversations.set(from.id, {
+        type: 'adm_add_svc_desc',
+        catId: state.catId,
+        name: state.name,
+        price,
+      });
+      await this.sendMessage(
+        chatId,
+        `➕ *إضافة خدمة (${state.name} — $${price.toFixed(2)}) — خطوة 4 من 4:*\n\n📝 أرسل *وصف الخدمة* (أو أرسل \`-\` لاستخدام وصف افتراضي):`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (state.type === 'adm_add_svc_desc') {
+      const description = !text || text === '-' ? 'تنفيذ تلقائي وسريع' : text;
+      this.conversations.delete(from.id);
+      this.pendingNewServices.set(from.id, {
+        catId: state.catId,
+        name: state.name,
+        price: state.price,
+        description,
+      });
+      await this.sendMessage(
+        chatId,
+        `⚙️ *اختر نوع التنفيذ لخدمة (${state.name}):*`,
+        [
+          [{ text: '⚡ تنفيذ مباشر / يدوي (Manual)', callback_data: 'adm_addsvc_type_manual' }],
+          [{ text: '📱 رقم افتراضي Hero-SMS (SMS)', callback_data: 'adm_addsvc_type_sms' }],
+          [{ text: '🚀 خدمات سوشيال ميديا (SMM)', callback_data: 'adm_addsvc_type_smm' }],
+        ],
+        'Markdown'
+      );
+      return;
+    }
+
+    if (state.type === 'adm_hero_search_ctrl') {
+      this.conversations.delete(from.id);
+      await this.showAdminHeroSmsControlPage(chatId, undefined, 0, text);
+      return;
+    }
+
+    if (state.type === 'adm_hero_rename') {
+      if (!text) return;
+      db.setProviderOverride('herosms', state.code, { customName: text });
+      this.conversations.delete(from.id);
+      await this.sendMessage(
+        chatId,
+        `✅ تم تعديل اسم برنامج Hero-SMS (\`${state.code}\`) إلى: *${text}*`,
+        [[{ text: '⚙️ العودة لإعدادات البرنامج', callback_data: `adm_hero_item_${state.code}` }]],
+        'Markdown'
+      );
+      return;
+    }
+
+    if (state.type === 'adm_hero_price') {
+      const price = Number.parseFloat(text.replace('$', ''));
+      if (!Number.isFinite(price) || price < 0) {
+        await this.sendMessage(chatId, '⚠️ يرجى إرسال رقم سعر صالح بالدولار.');
+        return;
+      }
+      db.setProviderOverride('herosms', state.code, { customPrice: price });
+      this.conversations.delete(from.id);
+      await this.sendMessage(
+        chatId,
+        `✅ تم تحديد سعر برنامج Hero-SMS (\`${state.code}\`) إلى \`$${price.toFixed(2)}\` بنجاح!`,
+        [[{ text: '⚙️ العودة لإعدادات البرنامج', callback_data: `adm_hero_item_${state.code}` }]],
+        'Markdown'
+      );
+      return;
+    }
+
+    if (state.type === 'adm_jap_search_ctrl') {
+      this.conversations.delete(from.id);
+      await this.showAdminJapControlPage(chatId, undefined, 0, text);
+      return;
+    }
+
+    if (state.type === 'adm_jap_rename') {
+      if (!text) return;
+      db.setProviderOverride('jap', state.serviceId, { customName: text });
+      this.conversations.delete(from.id);
+      await this.sendMessage(
+        chatId,
+        `✅ تم تعديل اسم خدمة JAP (#${state.serviceId}) إلى: *${text}*`,
+        [[{ text: '⚙️ العودة لإعدادات الخدمة', callback_data: `adm_jap_item_${state.serviceId}` }]],
+        'Markdown'
+      );
+      return;
+    }
+
+    if (state.type === 'adm_jap_price') {
+      const price = Number.parseFloat(text.replace('$', ''));
+      if (!Number.isFinite(price) || price < 0) {
+        await this.sendMessage(chatId, '⚠️ يرجى إرسال رقم سعر صالح بالدولار.');
+        return;
+      }
+      db.setProviderOverride('jap', state.serviceId, { customPrice: price });
+      this.conversations.delete(from.id);
+      await this.sendMessage(
+        chatId,
+        `✅ تم تعديل سعر خدمة JAP (#${state.serviceId}) إلى \`$${price.toFixed(2)}\` لكل 1000!`,
+        [[{ text: '⚙️ العودة لإعدادات الخدمة', callback_data: `adm_jap_item_${state.serviceId}` }]],
+        'Markdown'
+      );
       return;
     }
 
@@ -1610,7 +2942,11 @@ class TelegramBotBridge {
       }
       const id = db.addService(catId, name, desc, price);
       this.conversations.delete(from.id);
-      await this.sendMessage(chatId, `✅ تمت إضافة الخدمة #${id}: ${name} ($${price.toFixed(2)})`);
+      await this.sendMessage(
+        chatId,
+        `✅ تمت إضافة الخدمة #${id}: ${name} ($${price.toFixed(2)})`,
+        [[{ text: '🏷️ فتح إعدادات الخدمة', callback_data: `adm_svc_opts_${id}` }]]
+      );
       return;
     }
 
@@ -1622,7 +2958,35 @@ class TelegramBotBridge {
       }
       db.updateServicePrice(state.serviceId, price);
       this.conversations.delete(from.id);
-      await this.sendMessage(chatId, `✅ تم تحديث سعر الخدمة إلى $${price.toFixed(2)} بنجاح!`);
+      await this.sendMessage(
+        chatId,
+        `✅ تم تحديث سعر الخدمة إلى $${price.toFixed(2)} بنجاح!`,
+        [[{ text: '🏷️ العودة لإعدادات الخدمة', callback_data: `adm_svc_opts_${state.serviceId}` }]]
+      );
+      return;
+    }
+
+    if (state.type === 'adm_edit_svc_name') {
+      if (!text) return;
+      const updated = db.updateService(state.serviceId, { name: text });
+      this.conversations.delete(from.id);
+      await this.sendMessage(
+        chatId,
+        updated ? `✅ تم تحديث اسم الخدمة بنجاح إلى: ${updated.name}` : '⚠️ الخدمة غير موجودة.',
+        [[{ text: '🏷️ العودة لإعدادات الخدمة', callback_data: `adm_svc_opts_${state.serviceId}` }]]
+      );
+      return;
+    }
+
+    if (state.type === 'adm_edit_svc_desc') {
+      if (!text) return;
+      const updated = db.updateService(state.serviceId, { description: text });
+      this.conversations.delete(from.id);
+      await this.sendMessage(
+        chatId,
+        updated ? `✅ تم تحديث نص/وصف الخدمة (${updated.name}) بنجاح!` : '⚠️ الخدمة غير موجودة.',
+        [[{ text: '🏷️ العودة لإعدادات الخدمة', callback_data: `adm_svc_opts_${state.serviceId}` }]]
+      );
       return;
     }
 
@@ -1754,7 +3118,472 @@ class TelegramBotBridge {
         `✅ تمت إضافة القناة بنجاح: ${parts[1]} (${parts[0]})`,
         [[{ text: '📢 عرض قنوات الاشتراك الإجباري', callback_data: 'adm_manage_channels' }]]
       );
+      return;
     }
+
+    // ---- Live Hero-SMS Search ----
+    if (state.type === 'herosms_search') {
+      this.conversations.delete(from.id);
+      await this.showHeroSmsAppsPage(chatId, undefined, 0, text);
+      return;
+    }
+
+    // ---- Live JAP Search ----
+    if (state.type === 'jap_search') {
+      this.conversations.delete(from.id);
+      const res = await smmClient.getServices();
+      if (!res.ok) {
+        await this.sendMessage(chatId, `⚠️ ${res.error || 'تعذر جلب خدمات JustAnotherPanel.'}`);
+        return;
+      }
+      const matches = filterJapServices(res.services, 'all', text).slice(0, 12);
+      if (matches.length === 0) {
+        await this.sendMessage(
+          chatId,
+          `لم يتم العثور على خدمات مطابقة لـ "${text}" في JustAnotherPanel.`,
+          [
+            [{ text: '🔍 بحث جديد في JAP', callback_data: 'jap_search_services' }],
+            [{ text: '🚀 تصفح جميع أقسام JAP', callback_data: 'jap_cats_p_0' }],
+          ]
+        );
+        return;
+      }
+      const kb: InlineKeyboard = matches.map((s) => [
+        {
+          text: `#${s.service} | ${s.name.slice(0, 34)} — $${s.sellRate.toFixed(2)}/1K`,
+          callback_data: `jap_svc_${s.service}`,
+        },
+      ]);
+      kb.push([
+        { text: '🔍 بحث جديد', callback_data: 'jap_search_services' },
+        { text: '🔙 أقسام JAP', callback_data: 'jap_cats_p_0' },
+      ]);
+      await this.sendMessage(
+        chatId,
+        `🔎 *نتائج البحث في JustAnotherPanel عن "${text}"* (أول ${matches.length} نتيجة):`,
+        kb,
+        'Markdown'
+      );
+      return;
+    }
+
+    // ---- Live JAP Order: Step 1 Link ----
+    if (state.type === 'jap_order_link') {
+      const svc = await smmClient.getServiceById(state.japServiceId);
+      if (!svc) {
+        this.conversations.delete(from.id);
+        await this.sendMessage(chatId, '⚠️ الخدمة غير متوفرة حالياً.');
+        return;
+      }
+      this.conversations.set(from.id, {
+        type: 'jap_order_qty',
+        japServiceId: svc.service,
+        targetLink: text,
+      });
+      await this.sendMessage(
+        chatId,
+        `📊 *أرسل الآن الكمية المطلوبة:*\n` +
+          `الحد الأدنى: \`${svc.min}\` | الحد الأقصى: \`${svc.max}\`\n` +
+          `السعر لكل 1000: \`$${svc.sellRate.toFixed(2)}\`\n\n` +
+          '⚠️ للإلغاء أرسل /cancel',
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    // ---- Live JAP Order: Step 2 Quantity & Execution ----
+    if (state.type === 'jap_order_qty') {
+      const qty = Number.parseInt(text, 10);
+      const svc = await smmClient.getServiceById(state.japServiceId);
+      if (!svc) {
+        this.conversations.delete(from.id);
+        await this.sendMessage(chatId, '⚠️ الخدمة غير متوفرة حالياً.');
+        return;
+      }
+      if (!Number.isFinite(qty) || qty < svc.min || qty > svc.max) {
+        await this.sendMessage(chatId, `⚠️ الكمية يجب أن تكون بين ${svc.min} و ${svc.max}.`);
+        return;
+      }
+      const totalCost = calculateSmmTotalCost(svc.rate, qty, smmClient.getProfitMargin());
+      const user = db.getUser(from.id);
+      if (!user || user.balance < totalCost) {
+        this.conversations.delete(from.id);
+        await this.sendMessage(
+          chatId,
+          `⚠️ رصيدك غير كافٍ! التكلفة المطلوبة \`$${totalCost.toFixed(2)}\` ورصيدك \`$${(user?.balance ?? 0).toFixed(2)}\`.`,
+          undefined,
+          'Markdown'
+        );
+        return;
+      }
+
+      const japRes = await smmClient.addOrderDetailed(svc.service, state.targetLink, qty);
+      this.conversations.delete(from.id);
+      if (!japRes.ok || !japRes.orderId) {
+        await this.sendMessage(
+          chatId,
+          `⚠️ ${japRes.error || 'تعذر تنفيذ الطلب في JustAnotherPanel.'}\nلم يتم خصم أي رصيد من حسابك.`
+        );
+        return;
+      }
+
+      const order = db.createOrder({
+        userId: from.id,
+        serviceId: 0,
+        serviceNameOverride: `[JAP #${svc.service}] ${svc.name}`,
+        apiTypeOverride: 'smm',
+        targetLink: state.targetLink,
+        quantity: qty,
+        cost: totalCost,
+        externalOrderId: japRes.orderId,
+      });
+
+      if (!order) {
+        await this.sendMessage(chatId, '⚠️ فشل تسجيل الطلب بسبب عدم كفاية الرصيد.');
+        return;
+      }
+
+      await this.notifyPublicChannelOfPurchase(order);
+      const remaining = db.getUser(from.id)?.balance ?? 0;
+      await this.sendMessage(
+        chatId,
+        '✅ *تم تنفيذ طلبك الحقيقي عبر JustAnotherPanel بنجاح!*\n' +
+          '━━━━━━━━━━━━━━━━━━\n' +
+          `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
+          `🌐 *JAP Order ID:* \`#${japRes.orderId}\`\n` +
+          `🏷️ *الخدمة:* ${svc.name}\n` +
+          `🎯 *الرابط:* \`${state.targetLink}\`\n` +
+          `📊 *الكمية:* \`${qty}\`\n` +
+          `💰 *المبلغ المخصوم:* \`$${totalCost.toFixed(2)}\`\n` +
+          `💵 *الرصيد المتبقي:* \`$${remaining.toFixed(2)}\``,
+        [[{ text: '🔄 فحص حالة الطلب في JAP', callback_data: `check_smm_${order.id}` }]],
+        'Markdown'
+      );
+    }
+  }
+
+  // ==================== Live Hero-SMS & JAP Telegram Helpers ====================
+
+  private async showHeroSmsAppsPage(
+    chatId: number,
+    msgId: number | undefined,
+    page: number,
+    searchQuery: string
+  ): Promise<void> {
+    const res = await smsClient.getServicesList();
+    if (!res.ok || res.apps.length === 0) {
+      const errText = `⚠️ ${res.error || 'تعذر جلب برمجيات Hero-SMS حالياً.'}`;
+      if (msgId) await this.editMessage(chatId, msgId, errText);
+      else await this.sendMessage(chatId, errText);
+      return;
+    }
+
+    const list = filterHeroApps(res.apps, searchQuery);
+    const perPage = 16;
+    const totalPages = Math.max(1, Math.ceil(list.length / perPage));
+    const safePage = Math.min(page, totalPages - 1);
+    const slice = list.slice(safePage * perPage, (safePage + 1) * perPage);
+
+    const kb: InlineKeyboard = [
+      [{ text: '🔍 بحث عن برنامج في Hero-SMS', callback_data: 'herosms_search_apps' }],
+    ];
+    for (let i = 0; i < slice.length; i += 2) {
+      const row = [
+        { text: slice[i].arabicName.slice(0, 26), callback_data: `herosms_app_${slice[i].code}_p_0` },
+      ];
+      if (slice[i + 1]) {
+        row.push({
+          text: slice[i + 1].arabicName.slice(0, 26),
+          callback_data: `herosms_app_${slice[i + 1].code}_p_0`,
+        });
+      }
+      kb.push(row);
+    }
+
+    if (!searchQuery && totalPages > 1) {
+      const navRow = [];
+      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `herosms_apps_p_${safePage - 1}` });
+      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `herosms_apps_p_${safePage}` });
+      if (safePage < totalPages - 1) {
+        navRow.push({ text: 'التالي ⬅️', callback_data: `herosms_apps_p_${safePage + 1}` });
+      }
+      kb.push(navRow);
+    }
+    kb.push([{ text: '🔙 العودة للأقسام', callback_data: 'categories_menu' }]);
+
+    const customHeroHeader = db.getSetting(
+      'herosms_section_text',
+      '📱 *جميع برمجيات Hero-SMS المتوفرة*\nاختر البرنامج لعرض الدول والأسعار الفورية:'
+    );
+    const header = searchQuery
+      ? `🔍 *نتائج البحث في Hero-SMS عن "${searchQuery}"* (${list.length} برنامج):`
+      : `${customHeroHeader}\n━━━━━━━━━━━━━━━━━━\n📊 الإجمالي: \`${res.apps.length}\` برنامج | صفحة ${safePage + 1} من ${totalPages}`;
+
+    if (msgId) await this.editMessage(chatId, msgId, header, kb, 'Markdown');
+    else await this.sendMessage(chatId, header, kb, 'Markdown');
+  }
+
+  private async showHeroSmsCountriesPage(
+    chatId: number,
+    msgId: number | undefined,
+    code: string,
+    page: number
+  ): Promise<void> {
+    const [appsRes, countriesRes] = await Promise.all([
+      smsClient.getServicesList(),
+      smsClient.getCountriesForService(code),
+    ]);
+    const app = appsRes.apps.find((a) => a.code === code);
+    const appLabel = app?.arabicName || code.toUpperCase();
+
+    if (!countriesRes.ok || countriesRes.countries.length === 0) {
+      const errText = `⚠️ ${countriesRes.error || 'لا تتوفر دول متاحة حالياً لهذا البرنامج في Hero-SMS.'}`;
+      const kb: InlineKeyboard = [[{ text: '🔙 العودة لقائمة البرمجيات', callback_data: 'herosms_apps_p_0' }]];
+      if (msgId) await this.editMessage(chatId, msgId, errText, kb);
+      else await this.sendMessage(chatId, errText, kb);
+      return;
+    }
+
+    const perPage = 10;
+    const totalPages = Math.max(1, Math.ceil(countriesRes.countries.length / perPage));
+    const safePage = Math.min(page, totalPages - 1);
+    const slice = countriesRes.countries.slice(safePage * perPage, (safePage + 1) * perPage);
+
+    const kb: InlineKeyboard = slice.map((c) => [
+      {
+        text: `${c.arabicCountryName} — $${c.sellPrice.toFixed(2)} (متاح: ${c.count})`,
+        callback_data: `herosms_buy_${code}_${c.countryId}`,
+      },
+    ]);
+
+    if (totalPages > 1) {
+      const navRow = [];
+      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `herosms_app_${code}_p_${safePage - 1}` });
+      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `herosms_app_${code}_p_${safePage}` });
+      if (safePage < totalPages - 1) {
+        navRow.push({ text: 'التالي ⬅️', callback_data: `herosms_app_${code}_p_${safePage + 1}` });
+      }
+      kb.push(navRow);
+    }
+    kb.push([{ text: '🔙 العودة لجميع برمجيات Hero-SMS', callback_data: 'herosms_apps_p_0' }]);
+
+    const text =
+      `📱 *البرنامج:* ${appLabel} (\`${code}\`)\n` +
+      `🌍 *الدول المتوفرة:* ${countriesRes.countries.length} دولة (صفحة ${safePage + 1}/${totalPages})\n` +
+      'اختر الدولة لشراء الرقم الفوري الآن:';
+
+    if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
+    else await this.sendMessage(chatId, text, kb, 'Markdown');
+  }
+
+  private async buyLiveHeroSmsNumber(
+    chatId: number,
+    from: TelegramUser,
+    code: string,
+    countryId: string
+  ): Promise<void> {
+    const user = db.getUser(from.id);
+    if (!user) {
+      await this.sendMessage(chatId, 'يرجى إرسال /start أولاً.');
+      return;
+    }
+    const [appsRes, countriesRes] = await Promise.all([
+      smsClient.getServicesList(),
+      smsClient.getCountriesForService(code),
+    ]);
+    const app = appsRes.apps.find((a) => a.code === code);
+    const country = countriesRes.countries.find((c) => c.countryId === countryId);
+    const sellPrice = country?.sellPrice ?? 0.5;
+
+    if (user.balance < sellPrice) {
+      await this.sendMessage(
+        chatId,
+        `⚠️ رصيدك غير كافٍ! سعر الرقم \`$${sellPrice.toFixed(2)}\` ورصيدك \`$${user.balance.toFixed(2)}\`.`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    const liveRes = await smsClient.getNumberDetailed(code, countryId);
+    if (!liveRes.ok || !liveRes.data) {
+      await this.sendMessage(
+        chatId,
+        `⚠️ ${liveRes.error || 'تعذر حجز الرقم من Hero-SMS.'}\nلم يتم خصم أي رصيد من حسابك.`
+      );
+      return;
+    }
+
+    const appLabel = app?.arabicName || code.toUpperCase();
+    const countryLabel = country?.arabicCountryName || `دولة #${countryId}`;
+    const order = db.createOrder({
+      userId: user.telegram_id,
+      serviceId: 0,
+      serviceNameOverride: `رقم ${appLabel} — ${countryLabel}`,
+      apiTypeOverride: 'sms',
+      targetLink: `+${liveRes.data.phone} (Act: ${liveRes.data.id})`,
+      quantity: 1,
+      cost: sellPrice,
+      activationId: liveRes.data.id,
+      phoneNumber: `+${liveRes.data.phone}`,
+      smsServiceCode: code,
+      smsCountryId: countryId,
+    });
+
+    if (!order) {
+      await this.sendMessage(chatId, '⚠️ فشل تسجيل الطلب بسبب عدم كفاية الرصيد.');
+      return;
+    }
+
+    await this.notifyPublicChannelOfPurchase(order);
+    const remBal = db.getUser(user.telegram_id)?.balance ?? 0;
+
+    await this.sendMessage(
+      chatId,
+      '📱 *تم استخراج الرقم بنجاح من Hero-SMS!*\n' +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
+        `📞 *الرقم:* \`+${liveRes.data.phone}\`\n` +
+        `🏷️ *البرنامج:* ${appLabel}\n` +
+        `🌍 *الدولة:* ${countryLabel}\n` +
+        `💰 *المبلغ المخصوم:* \`$${sellPrice.toFixed(2)}\` (المتبقي: \`$${remBal.toFixed(2)}\`)\n` +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        '⏳ *كود التفعيل (SMS):* `بانتظار وصول الكود...`\n' +
+        '💡 إذا لم يصل الكود يمكنك استبدال الرقم برقم جديد فوراً أو إلغاء الشراء واسترداد الرصيد.',
+      [
+        [{ text: '📩 تحديث واستلام الكود (SMS)', callback_data: `chk_sms_${liveRes.data.id}_${order.id}` }],
+        [{ text: '🔄 استبدال الرقم برقم جديد فوراً', callback_data: `swap_sms_${order.id}` }],
+        [{ text: '❌ إلغاء الشراء واسترداد الرصيد', callback_data: `cncl_sms_${liveRes.data.id}_${order.id}` }],
+      ],
+      'Markdown'
+    );
+  }
+
+  private async showJapCategoriesPage(
+    chatId: number,
+    msgId: number | undefined,
+    page: number
+  ): Promise<void> {
+    const res = await smmClient.getServices();
+    if (!res.ok || res.categories.length === 0) {
+      const errText = `⚠️ ${res.error || 'تعذر جلب أقسام JustAnotherPanel حالياً.'}`;
+      if (msgId) await this.editMessage(chatId, msgId, errText);
+      else await this.sendMessage(chatId, errText);
+      return;
+    }
+
+    const perPage = 10;
+    const totalPages = Math.max(1, Math.ceil(res.categories.length / perPage));
+    const safePage = Math.min(page, totalPages - 1);
+    const startIdx = safePage * perPage;
+    const slice = res.categories.slice(startIdx, startIdx + perPage);
+
+    const kb: InlineKeyboard = [
+      [{ text: '🔍 بحث مباشر في جميع خدمات JAP', callback_data: 'jap_search_services' }],
+      ...slice.map((cat, idx) => [
+        { text: `📂 ${cat.slice(0, 48)}`, callback_data: `jap_cat_${startIdx + idx}_p_0` },
+      ]),
+    ];
+
+    if (totalPages > 1) {
+      const navRow = [];
+      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `jap_cats_p_${safePage - 1}` });
+      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `jap_cats_p_${safePage}` });
+      if (safePage < totalPages - 1) navRow.push({ text: 'التالي ⬅️', callback_data: `jap_cats_p_${safePage + 1}` });
+      kb.push(navRow);
+    }
+    kb.push([{ text: '🔙 العودة للأقسام', callback_data: 'categories_menu' }]);
+
+    const customJapHeader = db.getSetting(
+      'jap_section_text',
+      '🚀 *جميع خدمات JustAnotherPanel المباشرة*\nاختر القسم لعرض الخدمات المتاحة:'
+    );
+    const text =
+      `${customJapHeader}\n━━━━━━━━━━━━━━━━━━\n` +
+      `📊 إجمالي الخدمات: \`${res.services.length}\` | إجمالي الأقسام: \`${res.categories.length}\`\n` +
+      `صفحة ${safePage + 1} من ${totalPages}`;
+
+    if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
+    else await this.sendMessage(chatId, text, kb, 'Markdown');
+  }
+
+  private async showJapCategoryServicesPage(
+    chatId: number,
+    msgId: number | undefined,
+    catIdx: number,
+    page: number
+  ): Promise<void> {
+    const res = await smmClient.getServices();
+    const catName = res.categories[catIdx];
+    if (!res.ok || !catName) {
+      await this.showJapCategoriesPage(chatId, msgId, 0);
+      return;
+    }
+
+    const services = res.services.filter((s) => s.category === catName);
+    const perPage = 8;
+    const totalPages = Math.max(1, Math.ceil(services.length / perPage));
+    const safePage = Math.min(page, totalPages - 1);
+    const slice = services.slice(safePage * perPage, (safePage + 1) * perPage);
+
+    const kb: InlineKeyboard = slice.map((s) => [
+      {
+        text: `#${s.service} | ${s.name.slice(0, 32)} — $${s.sellRate.toFixed(2)}/1K`,
+        callback_data: `jap_svc_${s.service}`,
+      },
+    ]);
+
+    if (totalPages > 1) {
+      const navRow = [];
+      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `jap_cat_${catIdx}_p_${safePage - 1}` });
+      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `jap_cat_${catIdx}_p_${safePage}` });
+      if (safePage < totalPages - 1) {
+        navRow.push({ text: 'التالي ⬅️', callback_data: `jap_cat_${catIdx}_p_${safePage + 1}` });
+      }
+      kb.push(navRow);
+    }
+    kb.push([{ text: '🔙 العودة لأقسام JAP', callback_data: 'jap_cats_p_0' }]);
+
+    const text =
+      `📂 *قسم JAP:* ${catName}\n` +
+      `عدد الخدمات: \`${services.length}\` (صفحة ${safePage + 1}/${totalPages})\n` +
+      'اختر الخدمة لعرض التفاصيل وتنفيذ الطلب:';
+
+    if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
+    else await this.sendMessage(chatId, text, kb, 'Markdown');
+  }
+
+  private async showJapServiceDetails(
+    chatId: number,
+    msgId: number | undefined,
+    japServiceId: string
+  ): Promise<void> {
+    const svc = await smmClient.getServiceById(japServiceId);
+    if (!svc) {
+      const msg = '⚠️ الخدمة غير متوفرة حالياً في JustAnotherPanel.';
+      if (msgId) await this.editMessage(chatId, msgId, msg);
+      else await this.sendMessage(chatId, msg);
+      return;
+    }
+
+    const text =
+      `🚀 *تفاصيل خدمة JustAnotherPanel*\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `🆔 *رقم الخدمة (ID):* \`#${svc.service}\`\n` +
+      `🏷️ *الاسم:* ${svc.name}\n` +
+      `📂 *القسم:* ${svc.category}\n` +
+      `💰 *السعر لكل 1000:* \`$${svc.sellRate.toFixed(2)}\`\n` +
+      `📊 *الحد الأدنى / الأقصى:* \`${svc.min}\` — \`${svc.max}\`\n` +
+      `🛡️ *الضمان (Refill):* ${svc.refill ? 'نعم' : 'لا'} | *الإلغاء:* ${svc.cancel ? 'متاح' : 'غير متاح'}`;
+
+    const kb: InlineKeyboard = [
+      [{ text: '✅ طلب هذه الخدمة الآن', callback_data: `jap_order_start_${svc.service}` }],
+      [{ text: '🔙 العودة لأقسام JAP', callback_data: 'jap_cats_p_0' }],
+    ];
+
+    if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
+    else await this.sendMessage(chatId, text, kb, 'Markdown');
   }
 
   private async executeTelegramOrder(

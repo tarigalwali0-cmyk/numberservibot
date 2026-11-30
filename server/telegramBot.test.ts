@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ADMIN_ID, isPlaceholderValue, normalizeChannelId } from './config';
 import { db } from './db';
+import { smsClient } from './services/smsService';
 import { telegramBot, type TelegramApiResponse } from './telegramBot';
 
 interface RecordedCall {
@@ -209,3 +210,605 @@ test('config normalizes 100... Telegram channel IDs and detects placeholder URLs
   assert.equal(isPlaceholderValue('-100xxxxxxxxxx'), true);
   assert.equal(isPlaceholderValue('https://t.me/numberservicbot'), false);
 });
+
+test('Telegram /admin can hide/show categories and edit category custom text manually', async () => {
+  const calls = setupMockTransport();
+  const originalCat = db.getCategoryById(1)!;
+  const originalDesc = originalCat.description;
+
+  // 1. Open manage categories
+  await telegramBot.handleUpdate({
+    update_id: 100,
+    callback_query: {
+      id: 'cq_m_cats',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_manage_cats',
+      message: { message_id: 50, chat: { id: ADMIN_ID } },
+    },
+  });
+  const manageEdit = [...calls].reverse().find((c) => c.method === 'editMessageText');
+  assert.ok(manageEdit);
+  const manageCallbacks = (
+    manageEdit.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> }
+  ).inline_keyboard
+    .flat()
+    .map((b) => b.callback_data);
+  assert.ok(manageCallbacks.includes('adm_cat_opts_1'));
+  assert.ok(manageCallbacks.includes('adm_psec_herosms'));
+  assert.ok(manageCallbacks.includes('adm_psec_jap'));
+
+  // 2. Toggle hide category #1
+  await telegramBot.handleUpdate({
+    update_id: 101,
+    callback_query: {
+      id: 'cq_hide_cat',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_toggle_cat_1',
+      message: { message_id: 50, chat: { id: ADMIN_ID } },
+    },
+  });
+  assert.equal(db.getCategoryById(1)!.is_active, false);
+
+  // Customer viewing categories_menu should NOT see cat_1
+  await telegramBot.handleUpdate({
+    update_id: 102,
+    callback_query: {
+      id: 'cq_cust_cats',
+      from: { id: 500100200, first_name: 'أحمد' },
+      data: 'categories_menu',
+      message: { message_id: 51, chat: { id: 500100200 } },
+    },
+  });
+  const custCatsEdit = [...calls].reverse().find((c) => c.method === 'editMessageText');
+  const custCallbacks = (
+    custCatsEdit!.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> }
+  ).inline_keyboard
+    .flat()
+    .map((b) => b.callback_data);
+  assert.equal(custCallbacks.includes('cat_1'), false);
+
+  // 3. Re-show category #1
+  await telegramBot.handleUpdate({
+    update_id: 103,
+    callback_query: {
+      id: 'cq_show_cat',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_toggle_cat_1',
+      message: { message_id: 50, chat: { id: ADMIN_ID } },
+    },
+  });
+  assert.equal(db.getCategoryById(1)!.is_active, true);
+
+  // 4. Edit custom text inside category #1
+  await telegramBot.handleUpdate({
+    update_id: 104,
+    callback_query: {
+      id: 'cq_edit_desc',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_edit_cat_desc_1',
+      message: { message_id: 50, chat: { id: ADMIN_ID } },
+    },
+  });
+  const customCategoryText = 'عروض حصرية لأرقام واتساب بضمان وصول الكود خلال ثوانٍ!';
+  await telegramBot.handleUpdate({
+    update_id: 105,
+    message: {
+      message_id: 52,
+      chat: { id: ADMIN_ID },
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      text: customCategoryText,
+    },
+  });
+  assert.equal(db.getCategoryById(1)!.description, customCategoryText);
+
+  // Customer opening cat_1 should see the new custom text
+  await telegramBot.handleUpdate({
+    update_id: 106,
+    callback_query: {
+      id: 'cq_open_cat_1',
+      from: { id: 500100200, first_name: 'أحمد' },
+      data: 'cat_1',
+      message: { message_id: 53, chat: { id: 500100200 } },
+    },
+  });
+  const custCatView = [...calls].reverse().find((c) => c.method === 'editMessageText');
+  assert.ok(String(custCatView!.payload.text).includes(customCategoryText));
+
+  // Restore original description
+  db.updateCategory(1, { description: originalDesc });
+  telegramBot.setApiTransport(null);
+});
+
+test('Telegram /admin can hide/show individual services and live Hero-SMS/JAP sections and edit their texts', async () => {
+  const calls = setupMockTransport();
+  const origSvcDesc = db.getServiceById(1)!.description;
+  const origHeroText = db.getSetting('herosms_section_text', '');
+
+  // Hide service #1
+  await telegramBot.handleUpdate({
+    update_id: 110,
+    callback_query: {
+      id: 'cq_hide_svc',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_toggle_svc_1',
+      message: { message_id: 60, chat: { id: ADMIN_ID } },
+    },
+  });
+  assert.equal(db.getServiceById(1)!.is_active, false);
+  assert.equal(
+    db.getServicesByCategory(1).some((s) => s.id === 1),
+    false
+  );
+
+  // Re-show service #1 and edit its description
+  await telegramBot.handleUpdate({
+    update_id: 111,
+    callback_query: {
+      id: 'cq_show_svc',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_toggle_svc_1',
+      message: { message_id: 60, chat: { id: ADMIN_ID } },
+    },
+  });
+  assert.equal(db.getServiceById(1)!.is_active, true);
+
+  await telegramBot.handleUpdate({
+    update_id: 112,
+    callback_query: {
+      id: 'cq_edit_sdesc',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_edit_svc_desc_1',
+      message: { message_id: 60, chat: { id: ADMIN_ID } },
+    },
+  });
+  await telegramBot.handleUpdate({
+    update_id: 113,
+    message: {
+      message_id: 61,
+      chat: { id: ADMIN_ID },
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      text: 'وصف مخصص جديد لخدمة الرقم الأمريكي',
+    },
+  });
+  assert.equal(db.getServiceById(1)!.description, 'وصف مخصص جديد لخدمة الرقم الأمريكي');
+
+  // Hide Hero-SMS live section & verify hidden from categories_menu
+  await telegramBot.handleUpdate({
+    update_id: 114,
+    callback_query: {
+      id: 'cq_hide_hero',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_toggle_psec_herosms',
+      message: { message_id: 62, chat: { id: ADMIN_ID } },
+    },
+  });
+  assert.equal(db.getSetting('show_herosms_section', '1'), '0');
+
+  await telegramBot.handleUpdate({
+    update_id: 115,
+    callback_query: {
+      id: 'cq_cats_check',
+      from: { id: 500100200, first_name: 'أحمد' },
+      data: 'categories_menu',
+      message: { message_id: 63, chat: { id: 500100200 } },
+    },
+  });
+  const menuCall = [...calls].reverse().find((c) => c.method === 'editMessageText');
+  const menuCallbacks = (
+    menuCall!.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> }
+  ).inline_keyboard
+    .flat()
+    .map((b) => b.callback_data);
+  assert.equal(menuCallbacks.includes('herosms_apps_p_0'), false);
+
+  // Re-show Hero-SMS and update its text
+  await telegramBot.handleUpdate({
+    update_id: 116,
+    callback_query: {
+      id: 'cq_show_hero',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_toggle_psec_herosms',
+      message: { message_id: 62, chat: { id: ADMIN_ID } },
+    },
+  });
+  assert.equal(db.getSetting('show_herosms_section', '1'), '1');
+
+  await telegramBot.handleUpdate({
+    update_id: 117,
+    callback_query: {
+      id: 'cq_edit_hero_txt',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_edit_psec_text_herosms',
+      message: { message_id: 62, chat: { id: ADMIN_ID } },
+    },
+  });
+  await telegramBot.handleUpdate({
+    update_id: 118,
+    message: {
+      message_id: 64,
+      chat: { id: ADMIN_ID },
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      text: 'نص ترحيبي مخصص لقسم Hero-SMS المباشر',
+    },
+  });
+  assert.equal(db.getSetting('herosms_section_text', ''), 'نص ترحيبي مخصص لقسم Hero-SMS المباشر');
+
+  // Restore defaults
+  db.updateService(1, { description: origSvcDesc });
+  db.setSetting('herosms_section_text', origHeroText);
+  telegramBot.setApiTransport(null);
+});
+
+test('Telegram /admin guided 4-step add service flow creates, renames, reprices, and deletes service', async () => {
+  const calls = setupMockTransport();
+  const initialCount = db.getActiveServices().length;
+
+  // Step 0: Start guided add service
+  await telegramBot.handleUpdate({
+    update_id: 200,
+    callback_query: {
+      id: 'cq_add_svc',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_start_add_svc',
+      message: { message_id: 70, chat: { id: ADMIN_ID } },
+    },
+  });
+
+  // Step 1: Pick category #1 via inline button
+  await telegramBot.handleUpdate({
+    update_id: 201,
+    callback_query: {
+      id: 'cq_add_cat',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_addsvc_cat_1',
+      message: { message_id: 70, chat: { id: ADMIN_ID } },
+    },
+  });
+
+  // Step 2: Send service name
+  await telegramBot.handleUpdate({
+    update_id: 202,
+    message: {
+      message_id: 71,
+      chat: { id: ADMIN_ID },
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      text: 'رقم تليجرام كندي مميز',
+    },
+  });
+
+  // Step 3: Send price
+  await telegramBot.handleUpdate({
+    update_id: 203,
+    message: {
+      message_id: 72,
+      chat: { id: ADMIN_ID },
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      text: '3.25',
+    },
+  });
+
+  // Step 4: Send description
+  await telegramBot.handleUpdate({
+    update_id: 204,
+    message: {
+      message_id: 73,
+      chat: { id: ADMIN_ID },
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      text: 'تسليم فوري مع ضمان الكود',
+    },
+  });
+
+  // Step 5: Pick service type button (sms)
+  await telegramBot.handleUpdate({
+    update_id: 205,
+    callback_query: {
+      id: 'cq_add_type',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_addsvc_type_sms',
+      message: { message_id: 74, chat: { id: ADMIN_ID } },
+    },
+  });
+
+  const allServices = db.getActiveServices();
+  assert.equal(allServices.length, initialCount + 1);
+  const created = allServices.find((s) => s.name === 'رقم تليجرام كندي مميز');
+  assert.ok(created, 'Guided service should be created');
+  assert.equal(created.price, 3.25);
+  assert.equal(created.api_type, 'sms');
+
+  // Edit its name via bot callback
+  await telegramBot.handleUpdate({
+    update_id: 206,
+    callback_query: {
+      id: 'cq_ren_svc',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: `adm_edit_svc_name_${created.id}`,
+      message: { message_id: 75, chat: { id: ADMIN_ID } },
+    },
+  });
+  await telegramBot.handleUpdate({
+    update_id: 207,
+    message: {
+      message_id: 76,
+      chat: { id: ADMIN_ID },
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      text: 'رقم تليجرام كندي VIP',
+    },
+  });
+  assert.equal(db.getServiceById(created.id)?.name, 'رقم تليجرام كندي VIP');
+
+  // Delete the test service via bot callback
+  await telegramBot.handleUpdate({
+    update_id: 208,
+    callback_query: {
+      id: 'cq_del_svc',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: `adm_del_svc_${created.id}`,
+      message: { message_id: 75, chat: { id: ADMIN_ID } },
+    },
+  });
+  assert.equal(db.getServiceById(created.id), null);
+  assert.ok(calls.length > 0);
+  telegramBot.setApiTransport(null);
+});
+
+test('Telegram /admin can rename, set fixed price, reset price, and disable individual Hero-SMS & JAP services', async () => {
+  setupMockTransport();
+
+  // Hero-SMS: rename 'wa'
+  await telegramBot.handleUpdate({
+    update_id: 220,
+    callback_query: {
+      id: 'cq_h_ren',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_hero_rename_wa',
+      message: { message_id: 80, chat: { id: ADMIN_ID } },
+    },
+  });
+  await telegramBot.handleUpdate({
+    update_id: 221,
+    message: {
+      message_id: 81,
+      chat: { id: ADMIN_ID },
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      text: 'واتساب الذهبي السريع',
+    },
+  });
+  assert.equal(db.getProviderOverride('herosms', 'wa')?.customName, 'واتساب الذهبي السريع');
+
+  // Hero-SMS: set fixed price on 'wa'
+  await telegramBot.handleUpdate({
+    update_id: 222,
+    callback_query: {
+      id: 'cq_h_prc',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_hero_price_wa',
+      message: { message_id: 80, chat: { id: ADMIN_ID } },
+    },
+  });
+  await telegramBot.handleUpdate({
+    update_id: 223,
+    message: {
+      message_id: 82,
+      chat: { id: ADMIN_ID },
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      text: '2.75',
+    },
+  });
+  assert.equal(db.getProviderOverride('herosms', 'wa')?.customPrice, 2.75);
+
+  // Hero-SMS: disable 'wa'
+  await telegramBot.handleUpdate({
+    update_id: 224,
+    callback_query: {
+      id: 'cq_h_tog',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_hero_toggle_wa',
+      message: { message_id: 80, chat: { id: ADMIN_ID } },
+    },
+  });
+  assert.equal(db.getProviderOverride('herosms', 'wa')?.isDisabled, true);
+
+  // JAP: rename & price & disable service #100
+  await telegramBot.handleUpdate({
+    update_id: 225,
+    callback_query: {
+      id: 'cq_j_ren',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_jap_rename_100',
+      message: { message_id: 83, chat: { id: ADMIN_ID } },
+    },
+  });
+  await telegramBot.handleUpdate({
+    update_id: 226,
+    message: {
+      message_id: 84,
+      chat: { id: ADMIN_ID },
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      text: 'متابعين انستجرام مضمون',
+    },
+  });
+  await telegramBot.handleUpdate({
+    update_id: 227,
+    callback_query: {
+      id: 'cq_j_prc',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_jap_price_100',
+      message: { message_id: 83, chat: { id: ADMIN_ID } },
+    },
+  });
+  await telegramBot.handleUpdate({
+    update_id: 228,
+    message: {
+      message_id: 85,
+      chat: { id: ADMIN_ID },
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      text: '4.50',
+    },
+  });
+  await telegramBot.handleUpdate({
+    update_id: 229,
+    callback_query: {
+      id: 'cq_j_tog',
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+      data: 'adm_jap_toggle_100',
+      message: { message_id: 83, chat: { id: ADMIN_ID } },
+    },
+  });
+
+  const japOv = db.getProviderOverride('jap', '100');
+  assert.equal(japOv?.customName, 'متابعين انستجرام مضمون');
+  assert.equal(japOv?.customPrice, 4.5);
+  assert.equal(japOv?.isDisabled, true);
+
+  // Clean up test overrides
+  db.setProviderOverride('herosms', 'wa', { customName: null, customPrice: null, isDisabled: false });
+  db.setProviderOverride('jap', '100', { customName: null, customPrice: null, isDisabled: false });
+  telegramBot.setApiTransport(null);
+});
+
+test('Hero-SMS 1-tap swap cancels old reservation, books fresh number at $0 extra charge, and refunds if out of stock', async () => {
+  const calls = setupMockTransport();
+
+  const origIsConfigured = smsClient.isConfigured.bind(smsClient);
+  const origGetStatus = smsClient.getStatusAndCode.bind(smsClient);
+  const origSetStatusDetailed = smsClient.setStatusDetailed.bind(smsClient);
+  const origSetStatus = smsClient.setStatus.bind(smsClient);
+  const origGetNumberDetailed = smsClient.getNumberDetailed.bind(smsClient);
+
+  const cancelledIds: string[] = [];
+  let nextMode: 'replace_ok' | 'no_numbers' | 'code_arrived' | 'early_cancel' = 'replace_ok';
+
+  smsClient.isConfigured = () => true;
+  smsClient.getStatusAndCode = async () => {
+    if (nextMode === 'code_arrived') {
+      return { status: 'ok', code: '948271', message: 'arrived' };
+    }
+    return { status: 'waiting', message: 'waiting' };
+  };
+  smsClient.setStatus = async () => true;
+  smsClient.setStatusDetailed = async (activationId, statusCode) => {
+    if (nextMode === 'early_cancel') {
+      return {
+        ok: false,
+        raw: 'EARLY_CANCEL_DENIED',
+        earlyCancel: true,
+        error: 'Hero-SMS يطلب الانتظار دقيقتين قبل إلغاء الرقم.',
+      };
+    }
+    if (statusCode === 8) cancelledIds.push(activationId);
+    return { ok: true, raw: 'ACCESS_CANCEL' };
+  };
+  smsClient.getNumberDetailed = async (code, country) => {
+    if (nextMode === 'no_numbers') {
+      return { ok: false, error: 'NO_NUMBERS' };
+    }
+    return {
+      ok: true,
+      data: {
+        id: `LIVE_NEW_${code}_${country}`,
+        phone: '447911223344',
+      },
+    };
+  };
+
+  try {
+    // Ensure admin has balance and create a live SMS order
+    const order = db.createOrder({
+      userId: ADMIN_ID,
+      serviceId: 0,
+      serviceNameOverride: 'رقم واتساب — بريطانيا',
+      apiTypeOverride: 'sms',
+      targetLink: '+447900111222 (Act: LIVE_OLD_1)',
+      quantity: 1,
+      cost: 1.5,
+      activationId: 'LIVE_OLD_1',
+      phoneNumber: '+447900111222',
+      smsServiceCode: 'wa',
+      smsCountryId: '16',
+    })!;
+    const balAfterPurchase = db.getUser(ADMIN_ID)!.balance;
+
+    // 1. Successful 1-tap swap
+    nextMode = 'replace_ok';
+    await telegramBot.handleUpdate({
+      update_id: 240,
+      callback_query: {
+        id: 'cq_swap_1',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: `swap_sms_${order.id}`,
+        message: { message_id: 90, chat: { id: ADMIN_ID } },
+      },
+    });
+    assert.deepEqual(cancelledIds, ['LIVE_OLD_1']);
+    const swappedOrder = db.getOrderById(order.id)!;
+    assert.equal(swappedOrder.activation_id, 'LIVE_NEW_wa_16');
+    assert.equal(swappedOrder.phone_number, '+447911223344');
+    assert.equal(db.getUser(ADMIN_ID)!.balance, balAfterPurchase, 'Swap must cost $0 extra');
+    const swapMsg = [...calls].reverse().find((c) => c.method === 'editMessageText');
+    assert.ok(String(swapMsg?.payload.text).includes('+447911223344'));
+
+    // 2. EARLY_CANCEL_DENIED keeps order intact and alerts user
+    nextMode = 'early_cancel';
+    await telegramBot.handleUpdate({
+      update_id: 241,
+      callback_query: {
+        id: 'cq_swap_early',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: `swap_sms_${order.id}`,
+        message: { message_id: 90, chat: { id: ADMIN_ID } },
+      },
+    });
+    assert.equal(db.getOrderById(order.id)!.status, 'processing');
+
+    // 3. NO_NUMBERS during swap cancels old number and auto-refunds balance
+    nextMode = 'no_numbers';
+    await telegramBot.handleUpdate({
+      update_id: 242,
+      callback_query: {
+        id: 'cq_swap_oos',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: `swap_sms_${order.id}`,
+        message: { message_id: 90, chat: { id: ADMIN_ID } },
+      },
+    });
+    assert.equal(db.getOrderById(order.id)!.status, 'cancelled');
+    assert.equal(db.getUser(ADMIN_ID)!.balance, Number((balAfterPurchase + 1.5).toFixed(2)));
+
+    // 4. If OTP arrived right as swap is clicked, delivers OTP instead of cancelling
+    const order2 = db.createOrder({
+      userId: ADMIN_ID,
+      serviceId: 0,
+      serviceNameOverride: 'رقم تليجرام — أمريكا',
+      apiTypeOverride: 'sms',
+      targetLink: '+12025550199 (Act: LIVE_OLD_2)',
+      quantity: 1,
+      cost: 1.2,
+      activationId: 'LIVE_OLD_2',
+      phoneNumber: '+12025550199',
+      smsServiceCode: 'tg',
+      smsCountryId: '187',
+    })!;
+    nextMode = 'code_arrived';
+    await telegramBot.handleUpdate({
+      update_id: 243,
+      callback_query: {
+        id: 'cq_swap_arrived',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: `swap_sms_${order2.id}`,
+        message: { message_id: 91, chat: { id: ADMIN_ID } },
+      },
+    });
+    const order2Updated = db.getOrderById(order2.id)!;
+    assert.equal(order2Updated.status, 'completed');
+    assert.equal(order2Updated.sms_code, '948271');
+  } finally {
+    smsClient.isConfigured = origIsConfigured;
+    smsClient.getStatusAndCode = origGetStatus;
+    smsClient.setStatusDetailed = origSetStatusDetailed;
+    smsClient.setStatus = origSetStatus;
+    smsClient.getNumberDetailed = origGetNumberDetailed;
+    telegramBot.setApiTransport(null);
+  }
+});
+

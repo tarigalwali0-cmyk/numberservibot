@@ -40,10 +40,26 @@ export const api = {
     ),
 
   cancelSmsOrder: (orderId: number) =>
-    request<{ order: OrderRecord; refundedAmount: number; newBalance: number }>(
-      `/api/orders/${orderId}/cancel-sms`,
-      { method: 'POST' }
-    ),
+    request<{
+      status?: 'cancelled' | 'code_already_arrived';
+      code?: string;
+      order: OrderRecord;
+      refundedAmount: number;
+      newBalance: number;
+    }>(`/api/orders/${orderId}/cancel-sms`, { method: 'POST' }),
+
+  replaceSmsOrder: (orderId: number) =>
+    request<{
+      status: 'replaced' | 'code_already_arrived' | 'cancelled_and_refunded';
+      order?: OrderRecord;
+      oldPhone?: string | null;
+      newPhone?: string;
+      newActivationId?: string;
+      code?: string;
+      refundedAmount?: number;
+      newBalance?: number;
+      error?: string;
+    }>(`/api/orders/${orderId}/replace-sms`, { method: 'POST' }),
 
   createDeposit: (payload: {
     userId: number;
@@ -65,11 +81,23 @@ export const api = {
   rejectDeposit: (id: number) =>
     request<{ deposit: unknown }>(`/api/admin/deposits/${id}/reject`, { method: 'POST' }),
 
-  addCategory: (name: string, icon: string) =>
+  addCategory: (name: string, icon: string, description?: string) =>
     request('/api/admin/categories', {
       method: 'POST',
-      body: JSON.stringify({ name, icon }),
+      body: JSON.stringify({ name, icon, description }),
     }),
+
+  updateCategory: (
+    id: number,
+    payload: { name?: string; icon?: string; description?: string; is_active?: boolean }
+  ) =>
+    request(`/api/admin/categories/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  toggleCategoryVisibility: (id: number) =>
+    request(`/api/admin/categories/${id}/toggle`, { method: 'POST' }),
 
   deleteCategory: (id: number) =>
     request(`/api/admin/categories/${id}`, { method: 'DELETE' }),
@@ -87,6 +115,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  updateService: (
+    id: number,
+    payload: { name?: string; description?: string; price?: number; is_active?: boolean }
+  ) =>
+    request(`/api/admin/services/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  toggleServiceVisibility: (id: number) =>
+    request(`/api/admin/services/${id}/toggle`, { method: 'POST' }),
 
   updateServicePrice: (id: number, price: number) =>
     request(`/api/admin/services/${id}/price`, {
@@ -143,5 +183,126 @@ export const api = {
   checkJapBalance: () =>
     request<{ ok: boolean; balance?: number; error?: string }>('/api/admin/providers/jap/balance', {
       method: 'POST',
+    }),
+
+  getHeroSmsApps: (q = '', refresh = false) => {
+    const params = new URLSearchParams();
+    if (q.trim()) params.set('q', q.trim());
+    if (refresh) params.set('refresh', '1');
+    const qs = params.toString();
+    return request<{
+      ok: boolean;
+      configured: boolean;
+      total: number;
+      filteredTotal: number;
+      countriesCount: number;
+      marginPercent: number;
+      apps: Array<{ code: string; name: string; arabicName: string }>;
+      error?: string;
+    }>(`/api/providers/herosms/apps${qs ? `?${qs}` : ''}`);
+  },
+
+  getHeroSmsCountries: (serviceCode: string, refresh = false) => {
+    const params = new URLSearchParams({ service: serviceCode });
+    if (refresh) params.set('refresh', '1');
+    return request<{
+      ok: boolean;
+      serviceCode: string;
+      marginPercent: number;
+      countries: Array<{
+        countryId: string;
+        countryName: string;
+        arabicCountryName: string;
+        cost: number;
+        sellPrice: number;
+        count: number;
+      }>;
+      error?: string;
+    }>(`/api/providers/herosms/countries?${params.toString()}`);
+  },
+
+  createHeroSmsDirectOrder: (payload: {
+    userId: number;
+    serviceCode: string;
+    serviceName: string;
+    countryId: string;
+    countryName: string;
+    expectedPrice: number;
+  }) =>
+    request<{ order: OrderRecord; providerLive: boolean; remainingBalance: number }>(
+      '/api/providers/herosms/order',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  getJapServices: (opts: { category?: string; q?: string; page?: number; limit?: number; refresh?: boolean } = {}) => {
+    const params = new URLSearchParams();
+    if (opts.category && opts.category !== 'all') params.set('category', opts.category);
+    if (opts.q?.trim()) params.set('q', opts.q.trim());
+    if (opts.page) params.set('page', String(opts.page));
+    if (opts.limit) params.set('limit', String(opts.limit));
+    if (opts.refresh) params.set('refresh', '1');
+    const qs = params.toString();
+    return request<{
+      ok: boolean;
+      configured: boolean;
+      total: number;
+      filteredTotal: number;
+      page: number;
+      limit: number;
+      totalPages: number;
+      categories: string[];
+      marginPercent: number;
+      services: Array<{
+        service: string;
+        name: string;
+        type: string;
+        category: string;
+        rate: number;
+        sellRate: number;
+        min: number;
+        max: number;
+        refill: boolean;
+        cancel: boolean;
+      }>;
+      error?: string;
+    }>(`/api/providers/jap/services${qs ? `?${qs}` : ''}`);
+  },
+
+  createJapDirectOrder: (payload: {
+    userId: number;
+    serviceId: string;
+    targetLink: string;
+    quantity: number;
+  }) =>
+    request<{ order: OrderRecord; externalOrderId: string; remainingBalance: number }>(
+      '/api/providers/jap/order',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  checkSmmOrderStatus: (orderId: number) =>
+    request<{
+      ok: boolean;
+      status?: string;
+      charge?: string;
+      startCount?: string;
+      remains?: string;
+      order: OrderRecord;
+    }>(`/api/orders/${orderId}/check-smm`, { method: 'POST' }),
+
+  syncProviders: (profitMargin?: number) =>
+    request<{
+      ok: boolean;
+      profitMargin: number;
+      heroSms: { ok: boolean; appsCount: number; countriesCount: number; error?: string };
+      jap: { ok: boolean; servicesCount: number; categoriesCount: number; error?: string };
+    }>('/api/admin/providers/sync', {
+      method: 'POST',
+      body: JSON.stringify(profitMargin !== undefined ? { profitMargin } : {}),
     }),
 };

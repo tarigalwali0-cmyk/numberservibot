@@ -8,6 +8,10 @@ import {
   type PaymentMethod,
 } from './config.ts';
 import { formatPublicChannelPurchaseMessage } from './purchaseNotification.ts';
+import {
+  buildDailyPerformanceSeries,
+  type DailyPerformancePoint,
+} from '../src/utils/dailyMetrics.ts';
 
 export interface UserRecord {
   telegram_id: number;
@@ -24,6 +28,7 @@ export interface CategoryRecord {
   id: number;
   name: string;
   icon: string;
+  description: string;
   is_active: boolean;
 }
 
@@ -70,11 +75,21 @@ export interface OrderRecord {
   activation_id?: string | null;
   phone_number?: string | null;
   sms_code?: string | null;
+  sms_service_code?: string | null;
+  sms_country_id?: string | null;
   external_order_id?: string | null;
   channel_notified?: boolean;
   channel_notification_error?: string | null;
   channel_message?: string | null;
   created_at: string;
+}
+
+export interface ProviderItemOverride {
+  provider: 'herosms' | 'jap';
+  itemId: string;
+  customName?: string;
+  customPrice?: number;
+  isDisabled?: boolean;
 }
 
 export interface RequiredChannelRecord {
@@ -102,6 +117,7 @@ class InMemoryDatabase {
   private requiredChannels = new Map<number, RequiredChannelRecord>();
   private broadcastLogs: BroadcastLogRecord[] = [];
   private paymentMethods: Record<string, PaymentMethod> = {};
+  private providerOverrides = new Map<string, ProviderItemOverride>();
 
   private nextAccountId = 1001;
   private nextCategoryId = 1;
@@ -141,6 +157,23 @@ class InMemoryDatabase {
     );
     this.settings.set('referral_reward', String(REFERRAL_REWARD));
     this.settings.set('public_channel_id', CHANNEL_ID);
+    this.settings.set('provider_profit_margin', '20');
+    this.settings.set(
+      'categories_menu_text',
+      '🛍️ *الأقسام والخدمات المتوفرة:*\n━━━━━━━━━━━━━━━━━━\nاختر القسم أو المزود المباشر أدناه لاستعراض الخدمات والأسعار:'
+    );
+    this.settings.set('show_herosms_section', '1');
+    this.settings.set('herosms_section_label', '📱 جميع برمجيات Hero-SMS');
+    this.settings.set(
+      'herosms_section_text',
+      '📱 *جميع برمجيات Hero-SMS المتوفرة*\nاختر البرنامج لعرض الدول والأسعار الفورية:'
+    );
+    this.settings.set('show_jap_section', '1');
+    this.settings.set('jap_section_label', '🚀 جميع خدمات JAP');
+    this.settings.set(
+      'jap_section_text',
+      '🚀 *جميع خدمات JustAnotherPanel المباشرة*\nاختر القسم لعرض الخدمات المتاحة:'
+    );
 
     // Seed default required channel
     this.addRequiredChannel(
@@ -165,18 +198,42 @@ class InMemoryDatabase {
       referred_by: ADMIN_ID,
     });
 
-    // Seed exact 6 categories from database/db.py
-    const catDefs: Array<[string, string]> = [
-      ['أرقام واتساب وتفعيل SMS', '📱'],
-      ['حسابات تليجرام جاهزة (Session/Tdata)', '✈️'],
-      ['خدمات إنستغرام (متابعين ولايكات)', '📷'],
-      ['خدمات تيك توك (مشاهدات ومتابعين)', '🎵'],
-      ['خدمات تيليجرام (أعضاء ومشاهدات)', '📢'],
-      ['شحن ألعاب (شدات ببجي وفري فاير)', '🎮'],
+    // Seed exact 6 categories from database/db.py with customizable Arabic intro text
+    const catDefs: Array<[string, string, string]> = [
+      [
+        'أرقام واتساب وتفعيل SMS',
+        '📱',
+        'أرقام افتراضية فورية لاستقبال أكواد التفعيل لواتساب وتليجرام ومختلف التطبيقات.',
+      ],
+      [
+        'حسابات تليجرام جاهزة (Session/Tdata)',
+        '✈️',
+        'حسابات تليجرام جاهزة ونظيفة مفعّلة بأرقام دولية مع تسليم سريع.',
+      ],
+      [
+        'خدمات إنستغرام (متابعين ولايكات)',
+        '📷',
+        'زيادة متابعين ولايكات ومشاهدات إنستغرام بجودة عالية وتنفيذ تلقائي سريع.',
+      ],
+      [
+        'خدمات تيك توك (مشاهدات ومتابعين)',
+        '🎵',
+        'تعزيز حسابات ومقاطع تيك توك بمتابعين ومشاهدات فائقة السرعة.',
+      ],
+      [
+        'خدمات تيليجرام (أعضاء ومشاهدات)',
+        '📢',
+        'تزويد القنوات والمجموعات بأعضاء ومشاهدات ثابتة وبأفضل الأسعار.',
+      ],
+      [
+        'شحن ألعاب (شدات ببجي وفري فاير)',
+        '🎮',
+        'شحن شدات ببجي موبايل وجواهر الألعاب بشكل رسمي وفوري عبر الـ ID.',
+      ],
     ];
     const catMap = new Map<string, number>();
-    for (const [name, icon] of catDefs) {
-      const id = this.addCategory(name, icon);
+    for (const [name, icon, description] of catDefs) {
+      const id = this.addCategory(name, icon, description);
       catMap.set(name, id);
     }
 
@@ -202,8 +259,10 @@ class InMemoryDatabase {
       }
     }
 
-    // Seed initial transaction history records for immediate admin visibility
+    // Seed deterministic 30-day order history (oldest -> newest) for analytics & transaction table
+    const nowMs = Date.now();
     const demoOrders: Array<{
+      daysAgo: number;
       userId: number;
       serviceId: number;
       targetLink: string;
@@ -213,25 +272,39 @@ class InMemoryDatabase {
       smsCode?: string;
       channelNotified: boolean;
     }> = [
-      {
-        userId: 500100200,
-        serviceId: 1,
-        targetLink: '+14155550192 (Act: SIM810244)',
-        quantity: 1,
-        cost: 0.5,
-        status: 'completed',
-        smsCode: '482910',
-        channelNotified: true,
-      },
-      {
-        userId: ADMIN_ID,
-        serviceId: 5,
-        targetLink: 'https://instagram.com/numberservi',
-        quantity: 500,
-        cost: 4.0,
-        status: 'processing',
-        channelNotified: true,
-      },
+      { daysAgo: 29, userId: 500100200, serviceId: 1, targetLink: '+14155550111 (Act: SIM701011)', quantity: 1, cost: 0.5, status: 'completed', smsCode: '310482', channelNotified: true },
+      { daysAgo: 28, userId: ADMIN_ID, serviceId: 5, targetLink: 'https://instagram.com/store_ye', quantity: 250, cost: 2.0, status: 'completed', channelNotified: true },
+      { daysAgo: 26, userId: 500100200, serviceId: 10, targetLink: 'PUBG-519044210', quantity: 1, cost: 0.95, status: 'completed', channelNotified: true },
+      { daysAgo: 25, userId: 500100200, serviceId: 4, targetLink: '@ready_tg_01', quantity: 2, cost: 2.4, status: 'completed', channelNotified: true },
+      { daysAgo: 24, userId: ADMIN_ID, serviceId: 8, targetLink: 'https://tiktok.com/@arab_tech', quantity: 200, cost: 3.0, status: 'completed', channelNotified: true },
+      { daysAgo: 22, userId: 500100200, serviceId: 2, targetLink: '+447700900124 (Act: SIM712400)', quantity: 1, cost: 0.75, status: 'completed', smsCode: '904112', channelNotified: true },
+      { daysAgo: 22, userId: ADMIN_ID, serviceId: 9, targetLink: 'https://t.me/numberservicbot', quantity: 300, cost: 2.7, status: 'completed', channelNotified: true },
+      { daysAgo: 20, userId: 500100200, serviceId: 11, targetLink: 'PUBG-519044210', quantity: 1, cost: 4.8, status: 'completed', channelNotified: true },
+      { daysAgo: 19, userId: 500100200, serviceId: 1, targetLink: '+14155550134 (Act: SIM719882)', quantity: 1, cost: 0.5, status: 'cancelled', channelNotified: false },
+      { daysAgo: 18, userId: ADMIN_ID, serviceId: 5, targetLink: 'https://instagram.com/digital_hub', quantity: 400, cost: 3.2, status: 'completed', channelNotified: true },
+      { daysAgo: 17, userId: 500100200, serviceId: 3, targetLink: '+79165550199 (Act: SIM724109)', quantity: 1, cost: 0.6, status: 'completed', smsCode: '558291', channelNotified: true },
+      { daysAgo: 17, userId: ADMIN_ID, serviceId: 6, targetLink: 'https://instagram.com/p/C9xDemo1', quantity: 500, cost: 2.0, status: 'completed', channelNotified: true },
+      { daysAgo: 15, userId: 500100200, serviceId: 4, targetLink: '@session_pack_02', quantity: 3, cost: 3.6, status: 'completed', channelNotified: true },
+      { daysAgo: 14, userId: ADMIN_ID, serviceId: 8, targetLink: 'https://tiktok.com/@shop_pro', quantity: 300, cost: 4.5, status: 'completed', channelNotified: true },
+      { daysAgo: 13, userId: 500100200, serviceId: 1, targetLink: '+14155550155 (Act: SIM735611)', quantity: 1, cost: 0.5, status: 'completed', smsCode: '771904', channelNotified: true },
+      { daysAgo: 12, userId: 500100200, serviceId: 11, targetLink: 'PUBG-599812340', quantity: 1, cost: 4.8, status: 'completed', channelNotified: true },
+      { daysAgo: 12, userId: ADMIN_ID, serviceId: 2, targetLink: '+447700900311 (Act: SIM741222)', quantity: 1, cost: 0.75, status: 'completed', smsCode: '112840', channelNotified: true },
+      { daysAgo: 10, userId: ADMIN_ID, serviceId: 9, targetLink: 'https://t.me/numberservicbot', quantity: 500, cost: 4.5, status: 'completed', channelNotified: true },
+      { daysAgo: 9, userId: 500100200, serviceId: 5, targetLink: 'https://instagram.com/yemen_market', quantity: 350, cost: 2.8, status: 'completed', channelNotified: true },
+      { daysAgo: 8, userId: 500100200, serviceId: 4, targetLink: '@tg_aged_04', quantity: 2, cost: 2.4, status: 'completed', channelNotified: true },
+      { daysAgo: 8, userId: ADMIN_ID, serviceId: 10, targetLink: 'PUBG-519044210', quantity: 1, cost: 0.95, status: 'completed', channelNotified: true },
+      { daysAgo: 6, userId: ADMIN_ID, serviceId: 8, targetLink: 'https://tiktok.com/@numberservi', quantity: 400, cost: 6.0, status: 'completed', channelNotified: true },
+      { daysAgo: 6, userId: 500100200, serviceId: 1, targetLink: '+14155550178 (Act: SIM761900)', quantity: 1, cost: 0.5, status: 'completed', smsCode: '642310', channelNotified: true },
+      { daysAgo: 5, userId: 500100200, serviceId: 9, targetLink: 'https://t.me/vip_offers_ar', quantity: 400, cost: 3.6, status: 'completed', channelNotified: true },
+      { daysAgo: 4, userId: ADMIN_ID, serviceId: 11, targetLink: 'PUBG-544091122', quantity: 1, cost: 4.8, status: 'completed', channelNotified: true },
+      { daysAgo: 4, userId: 500100200, serviceId: 2, targetLink: '+447700900518 (Act: SIM774210)', quantity: 1, cost: 0.75, status: 'completed', smsCode: '839120', channelNotified: true },
+      { daysAgo: 3, userId: ADMIN_ID, serviceId: 5, targetLink: 'https://instagram.com/tech_arabia', quantity: 600, cost: 4.8, status: 'completed', channelNotified: true },
+      { daysAgo: 2, userId: 500100200, serviceId: 4, targetLink: '@tdata_bundle_09', quantity: 3, cost: 3.6, status: 'completed', channelNotified: true },
+      { daysAgo: 2, userId: ADMIN_ID, serviceId: 1, targetLink: '+14155550188 (Act: SIM790451)', quantity: 1, cost: 0.5, status: 'completed', smsCode: '412098', channelNotified: true },
+      { daysAgo: 1, userId: ADMIN_ID, serviceId: 8, targetLink: 'https://tiktok.com/@vip_creator', quantity: 500, cost: 7.5, status: 'completed', channelNotified: true },
+      { daysAgo: 1, userId: 500100200, serviceId: 10, targetLink: 'PUBG-581209341', quantity: 1, cost: 0.95, status: 'completed', channelNotified: true },
+      { daysAgo: 0, userId: 500100200, serviceId: 1, targetLink: '+14155550192 (Act: SIM810244)', quantity: 1, cost: 0.5, status: 'completed', smsCode: '482910', channelNotified: true },
+      { daysAgo: 0, userId: ADMIN_ID, serviceId: 5, targetLink: 'https://instagram.com/numberservi', quantity: 500, cost: 4.0, status: 'processing', channelNotified: true },
     ];
 
     for (const sample of demoOrders) {
@@ -239,6 +312,7 @@ class InMemoryDatabase {
       const svc = this.services.get(sample.serviceId);
       if (!user || !svc) continue;
       const id = this.nextOrderId++;
+      const orderDate = new Date(nowMs - sample.daysAgo * 86_400_000);
       this.orders.set(id, {
         id,
         user_id: user.telegram_id,
@@ -262,7 +336,7 @@ class InMemoryDatabase {
           quantity: sample.quantity,
           status: sample.status,
         }),
-        created_at: new Date().toISOString(),
+        created_at: orderDate.toISOString(),
       });
     }
   }
@@ -378,39 +452,96 @@ class InMemoryDatabase {
 
   // ---- Categories ----
   getCategories(): CategoryRecord[] {
-    return Array.from(this.categories.values()).filter((c) => c.is_active);
+    return Array.from(this.categories.values())
+      .filter((c) => c.is_active)
+      .sort((a, b) => a.id - b.id);
+  }
+
+  getAllCategoriesAdmin(): CategoryRecord[] {
+    return Array.from(this.categories.values()).sort((a, b) => a.id - b.id);
   }
 
   getCategoryById(id: number): CategoryRecord | null {
     return this.categories.get(id) ?? null;
   }
 
-  addCategory(name: string, icon = '📁'): number {
+  addCategory(name: string, icon = '📁', description = ''): number {
     const id = this.nextCategoryId++;
-    this.categories.set(id, { id, name: name.trim(), icon: icon.trim() || '📁', is_active: true });
+    this.categories.set(id, {
+      id,
+      name: name.trim(),
+      icon: icon.trim() || '📁',
+      description:
+        description.trim() || 'اختر الخدمة المطلوبة لعرض التفاصيل وتأكيد الطلب:',
+      is_active: true,
+    });
     return id;
   }
 
-  deleteCategory(id: number): boolean {
+  updateCategory(
+    id: number,
+    updates: { name?: string; icon?: string; description?: string; is_active?: boolean }
+  ): CategoryRecord | null {
     const cat = this.categories.get(id);
-    if (!cat || !cat.is_active) return false;
-    cat.is_active = false;
+    if (!cat) return null;
+    if (updates.name !== undefined && updates.name.trim()) {
+      cat.name = updates.name.trim();
+    }
+    if (updates.icon !== undefined && updates.icon.trim()) {
+      cat.icon = updates.icon.trim();
+    }
+    if (updates.description !== undefined) {
+      cat.description = updates.description.trim();
+    }
+    if (updates.is_active !== undefined) {
+      cat.is_active = Boolean(updates.is_active);
+    }
+    return cat;
+  }
+
+  toggleCategoryVisibility(id: number): CategoryRecord | null {
+    const cat = this.categories.get(id);
+    if (!cat) return null;
+    cat.is_active = !cat.is_active;
+    return cat;
+  }
+
+  deleteCategory(id: number): boolean {
+    if (!this.categories.has(id)) return false;
+    this.categories.delete(id);
+    for (const [svcId, svc] of this.services.entries()) {
+      if (svc.category_id === id) {
+        this.services.delete(svcId);
+      }
+    }
     return true;
   }
 
   // ---- Services ----
   getServicesByCategory(categoryId: number): ServiceRecord[] {
-    return Array.from(this.services.values()).filter(
-      (s) => s.category_id === categoryId && s.is_active
-    );
+    const cat = this.categories.get(categoryId);
+    if (!cat || !cat.is_active) return [];
+    return Array.from(this.services.values())
+      .filter((s) => s.category_id === categoryId && s.is_active)
+      .sort((a, b) => a.id - b.id);
+  }
+
+  getAllServicesByCategoryAdmin(categoryId: number): ServiceRecord[] {
+    return Array.from(this.services.values())
+      .filter((s) => s.category_id === categoryId)
+      .sort((a, b) => a.id - b.id);
   }
 
   getServiceById(id: number): ServiceRecord | null {
     return this.services.get(id) ?? null;
   }
 
-  getAllServicesAdmin(): Array<ServiceRecord & { category_name: string; category_icon: string }> {
-    const result: Array<ServiceRecord & { category_name: string; category_icon: string }> = [];
+  getActiveServices(): Array<
+    ServiceRecord & { category_name: string; category_icon: string; category_is_active: boolean }
+  > {
+    const result: Array<
+      ServiceRecord & { category_name: string; category_icon: string; category_is_active: boolean }
+    > = [];
     for (const svc of this.services.values()) {
       if (!svc.is_active) continue;
       const cat = this.categories.get(svc.category_id);
@@ -419,6 +550,29 @@ class InMemoryDatabase {
         ...svc,
         category_name: cat.name,
         category_icon: cat.icon,
+        category_is_active: cat.is_active,
+      });
+    }
+    return result.sort((a, b) => a.category_id - b.category_id || a.id - b.id);
+  }
+
+  getAllServicesAdmin(
+    includeHidden = true
+  ): Array<
+    ServiceRecord & { category_name: string; category_icon: string; category_is_active: boolean }
+  > {
+    const result: Array<
+      ServiceRecord & { category_name: string; category_icon: string; category_is_active: boolean }
+    > = [];
+    for (const svc of this.services.values()) {
+      const cat = this.categories.get(svc.category_id);
+      if (!cat) continue;
+      if (!includeHidden && (!svc.is_active || !cat.is_active)) continue;
+      result.push({
+        ...svc,
+        category_name: cat.name,
+        category_icon: cat.icon,
+        category_is_active: cat.is_active,
       });
     }
     return result.sort((a, b) => a.category_id - b.category_id || a.id - b.id);
@@ -452,16 +606,41 @@ class InMemoryDatabase {
 
   updateServicePrice(serviceId: number, newPrice: number): ServiceRecord | null {
     const svc = this.services.get(serviceId);
-    if (!svc || !svc.is_active) return null;
+    if (!svc) return null;
     svc.price = Number(newPrice.toFixed(2));
     return svc;
   }
 
-  deleteService(serviceId: number): boolean {
+  updateService(
+    serviceId: number,
+    updates: { name?: string; description?: string; price?: number; is_active?: boolean }
+  ): ServiceRecord | null {
     const svc = this.services.get(serviceId);
-    if (!svc || !svc.is_active) return false;
-    svc.is_active = false;
-    return true;
+    if (!svc) return null;
+    if (updates.name !== undefined && updates.name.trim()) {
+      svc.name = updates.name.trim();
+    }
+    if (updates.description !== undefined) {
+      svc.description = updates.description.trim();
+    }
+    if (updates.price !== undefined && Number.isFinite(updates.price) && updates.price >= 0) {
+      svc.price = Number(updates.price.toFixed(2));
+    }
+    if (updates.is_active !== undefined) {
+      svc.is_active = Boolean(updates.is_active);
+    }
+    return svc;
+  }
+
+  toggleServiceVisibility(serviceId: number): ServiceRecord | null {
+    const svc = this.services.get(serviceId);
+    if (!svc) return null;
+    svc.is_active = !svc.is_active;
+    return svc;
+  }
+
+  deleteService(serviceId: number): boolean {
+    return this.services.delete(serviceId);
   }
 
   // ---- Deposits ----
@@ -518,6 +697,56 @@ class InMemoryDatabase {
     return dep;
   }
 
+  // ---- Provider Item Overrides (Hero-SMS & JAP individual service control) ----
+  private providerOverrideKey(provider: 'herosms' | 'jap', itemId: string): string {
+    return `${provider}:${itemId.trim().toLowerCase()}`;
+  }
+
+  getProviderOverride(
+    provider: 'herosms' | 'jap',
+    itemId: string
+  ): ProviderItemOverride | null {
+    return this.providerOverrides.get(this.providerOverrideKey(provider, itemId)) ?? null;
+  }
+
+  setProviderOverride(
+    provider: 'herosms' | 'jap',
+    itemId: string,
+    patch: { customName?: string | null; customPrice?: number | null; isDisabled?: boolean }
+  ): ProviderItemOverride {
+    const key = this.providerOverrideKey(provider, itemId);
+    const existing: ProviderItemOverride = this.providerOverrides.get(key) ?? {
+      provider,
+      itemId: itemId.trim(),
+    };
+
+    if (patch.customName !== undefined) {
+      if (patch.customName === null || !patch.customName.trim()) {
+        delete existing.customName;
+      } else {
+        existing.customName = patch.customName.trim();
+      }
+    }
+    if (patch.customPrice !== undefined) {
+      if (patch.customPrice === null || !Number.isFinite(patch.customPrice) || patch.customPrice < 0) {
+        delete existing.customPrice;
+      } else {
+        existing.customPrice = Number(patch.customPrice.toFixed(4));
+      }
+    }
+    if (patch.isDisabled !== undefined) {
+      existing.isDisabled = Boolean(patch.isDisabled);
+    }
+
+    this.providerOverrides.set(key, existing);
+    return existing;
+  }
+
+  getAllProviderOverrides(provider?: 'herosms' | 'jap'): ProviderItemOverride[] {
+    const all = Array.from(this.providerOverrides.values());
+    return provider ? all.filter((item) => item.provider === provider) : all;
+  }
+
   // ---- Orders ----
   createOrder(params: {
     userId: number;
@@ -527,11 +756,18 @@ class InMemoryDatabase {
     cost: number;
     activationId?: string | null;
     phoneNumber?: string | null;
+    smsServiceCode?: string | null;
+    smsCountryId?: string | null;
     externalOrderId?: string | null;
+    serviceNameOverride?: string;
+    apiTypeOverride?: ServiceApiType;
   }): OrderRecord | null {
     const user = this.users.get(params.userId);
-    const svc = this.services.get(params.serviceId);
-    if (!user || !svc || user.is_banned || user.balance < params.cost) {
+    const svc = params.serviceId > 0 ? this.services.get(params.serviceId) : undefined;
+    const resolvedName = params.serviceNameOverride?.trim() || svc?.name;
+    const resolvedApiType = params.apiTypeOverride ?? svc?.api_type;
+
+    if (!user || !resolvedName || !resolvedApiType || user.is_banned || user.balance < params.cost) {
       return null;
     }
 
@@ -543,8 +779,8 @@ class InMemoryDatabase {
       user_name: user.first_name,
       user_account_id: user.account_id,
       service_id: params.serviceId,
-      service_name: svc.name,
-      api_type: svc.api_type,
+      service_name: resolvedName,
+      api_type: resolvedApiType,
       target_link: params.targetLink,
       quantity: params.quantity,
       cost: Number(params.cost.toFixed(2)),
@@ -552,6 +788,8 @@ class InMemoryDatabase {
       activation_id: params.activationId ?? null,
       phone_number: params.phoneNumber ?? null,
       sms_code: null,
+      sms_service_code: params.smsServiceCode ?? null,
+      sms_country_id: params.smsCountryId ?? null,
       external_order_id: params.externalOrderId ?? null,
       channel_notified: false,
       channel_notification_error: null,
@@ -559,6 +797,29 @@ class InMemoryDatabase {
       created_at: new Date().toISOString(),
     };
     this.orders.set(id, order);
+    return order;
+  }
+
+  replaceSmsOrderNumber(
+    orderId: number,
+    newActivationId: string,
+    newPhoneNumber: string
+  ): OrderRecord | null {
+    const order = this.orders.get(orderId);
+    if (!order || order.status === 'cancelled' || order.status === 'completed') return null;
+    const normalizedPhone = newPhoneNumber.startsWith('+') ? newPhoneNumber : `+${newPhoneNumber}`;
+    order.activation_id = newActivationId;
+    order.phone_number = normalizedPhone;
+    order.target_link = `${normalizedPhone} (Act: ${newActivationId})`;
+    order.sms_code = null;
+    order.status = 'processing';
+    return order;
+  }
+
+  updateOrderStatus(orderId: number, status: OrderRecord['status']): OrderRecord | null {
+    const order = this.orders.get(orderId);
+    if (!order) return null;
+    order.status = status;
     return order;
   }
 
@@ -647,6 +908,10 @@ class InMemoryDatabase {
       pending_deposits: pendingDeposits,
       deposits_volume: Number(depositsVolume.toFixed(2)),
     };
+  }
+
+  getDailyPerformance(days = 30): DailyPerformancePoint[] {
+    return buildDailyPerformanceSeries(Array.from(this.orders.values()), days);
   }
 
   // ---- Settings & Payment Methods ----

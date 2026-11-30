@@ -1,8 +1,34 @@
 import { JAP_API_KEY, isPlaceholderValue } from '../config.ts';
 import { db } from '../db.ts';
+import {
+  parseJapServices,
+  translateJapError,
+  type JapServiceItem,
+} from '../../src/utils/providerCatalog.ts';
+
+export interface JapOrderResult {
+  ok: boolean;
+  orderId?: string;
+  rawError?: string;
+  error?: string;
+}
+
+export interface JapOrderStatusResult {
+  ok: boolean;
+  status?: string;
+  charge?: string;
+  startCount?: string;
+  remains?: string;
+  currency?: string;
+  error?: string;
+}
+
+const CACHE_TTL_MS = 10 * 60 * 1000;
 
 class JustAnotherPanelClient {
   private readonly apiUrl = 'https://justanotherpanel.com/api/v2';
+
+  private servicesCache: { raw: unknown[]; fetchedAt: number } | null = null;
 
   getApiKey(): string {
     const dbKey = db.getSetting('jap_api_key', '').trim();
@@ -13,10 +39,20 @@ class JustAnotherPanelClient {
 
   setApiKey(apiKey: string): void {
     db.setSetting('jap_api_key', apiKey.trim());
+    this.clearCache();
+  }
+
+  clearCache(): void {
+    this.servicesCache = null;
   }
 
   isConfigured(): boolean {
     return Boolean(this.getApiKey());
+  }
+
+  getProfitMargin(): number {
+    const raw = Number.parseFloat(db.getSetting('provider_profit_margin', '20'));
+    return Number.isFinite(raw) && raw >= 0 ? raw : 20;
   }
 
   async getBalance(): Promise<{ ok: boolean; balance?: number; error?: string }> {
@@ -39,7 +75,7 @@ class JustAnotherPanelClient {
           return { ok: true, balance: val };
         }
       }
-      return { ok: false, error: data.error || 'تعذر التحقق من الرصيد في JustAnotherPanel' };
+      return { ok: false, error: translateJapError(data.error || '') };
     } catch (err) {
       return {
         ok: false,
@@ -48,9 +84,96 @@ class JustAnotherPanelClient {
     }
   }
 
-  async addOrder(serviceId: string, link: string, quantity: number): Promise<string | null> {
+  private applyOverrides(
+    services: JapServiceItem[],
+    includeDisabled: boolean
+  ): JapServiceItem[] {
+    const out: JapServiceItem[] = [];
+    for (const svc of services) {
+      const ov = db.getProviderOverride('jap', svc.service);
+      if (ov?.isDisabled && !includeDisabled) continue;
+      out.push({
+        ...svc,
+        name: ov?.customName ? ov.customName : svc.name,
+        sellRate: ov?.customPrice !== undefined ? Number(ov.customPrice.toFixed(4)) : svc.sellRate,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Fetches ALL live services provided by JustAnotherPanel (`action=services`).
+   */
+  async getServices(
+    forceRefresh = false,
+    includeDisabled = false
+  ): Promise<{ ok: boolean; services: JapServiceItem[]; categories: string[]; error?: string }> {
     const apiKey = this.getApiKey();
-    if (!apiKey) return null;
+    if (!apiKey) {
+      return {
+        ok: false,
+        services: [],
+        categories: [],
+        error: 'JAP_API_KEY غير مضبوط في إعدادات السيرفر.',
+      };
+    }
+
+    const margin = this.getProfitMargin();
+    if (!forceRefresh && this.servicesCache && Date.now() - this.servicesCache.fetchedAt < CACHE_TTL_MS) {
+      const services = this.applyOverrides(
+        parseJapServices(this.servicesCache.raw, margin),
+        includeDisabled
+      );
+      const categories = Array.from(new Set(services.map((s) => s.category)));
+      return { ok: true, services, categories };
+    }
+
+    try {
+      const body = new URLSearchParams({ key: apiKey, action: 'services' });
+      const res = await fetch(this.apiUrl, {
+        method: 'POST',
+        body,
+        signal: AbortSignal.timeout(25000),
+      });
+      const data = (await res.json()) as unknown;
+      if (Array.isArray(data)) {
+        this.servicesCache = { raw: data, fetchedAt: Date.now() };
+        const services = this.applyOverrides(parseJapServices(data, margin), includeDisabled);
+        const categories = Array.from(new Set(services.map((s) => s.category)));
+        return { ok: true, services, categories };
+      }
+      const errObj = data as { error?: string };
+      return {
+        ok: false,
+        services: [],
+        categories: [],
+        error: translateJapError(errObj?.error || 'تعذر جلب خدمات JustAnotherPanel'),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        services: [],
+        categories: [],
+        error: err instanceof Error ? err.message : 'فشل الاتصال بـ JustAnotherPanel',
+      };
+    }
+  }
+
+  async getServiceById(serviceId: string, includeDisabled = false): Promise<JapServiceItem | null> {
+    const res = await this.getServices(false, includeDisabled);
+    if (!res.ok) return null;
+    return res.services.find((s) => s.service === String(serviceId)) ?? null;
+  }
+
+  async addOrderDetailed(
+    serviceId: string,
+    link: string,
+    quantity: number
+  ): Promise<JapOrderResult> {
+    const apiKey = this.getApiKey();
+    if (!apiKey) {
+      return { ok: false, error: 'JAP_API_KEY غير مضبوط في إعدادات السيرفر.' };
+    }
 
     try {
       const body = new URLSearchParams({
@@ -65,14 +188,77 @@ class JustAnotherPanelClient {
         body,
         signal: AbortSignal.timeout(20000),
       });
-      const data = (await res.json()) as { order?: number | string };
+      const data = (await res.json()) as { order?: number | string; error?: string };
       if (data.order !== undefined) {
-        return String(data.order);
+        return { ok: true, orderId: String(data.order) };
       }
-      return null;
-    } catch {
-      return null;
+      return {
+        ok: false,
+        rawError: data.error,
+        error: translateJapError(data.error || ''),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'فشل الاتصال بـ JustAnotherPanel',
+      };
     }
+  }
+
+  async addOrder(serviceId: string, link: string, quantity: number): Promise<string | null> {
+    const res = await this.addOrderDetailed(serviceId, link, quantity);
+    return res.ok && res.orderId ? res.orderId : null;
+  }
+
+  async getOrderStatus(externalOrderId: string): Promise<JapOrderStatusResult> {
+    const apiKey = this.getApiKey();
+    if (!apiKey) {
+      return { ok: false, error: 'JAP_API_KEY غير مضبوط في إعدادات السيرفر.' };
+    }
+
+    try {
+      const body = new URLSearchParams({
+        key: apiKey,
+        action: 'status',
+        order: externalOrderId,
+      });
+      const res = await fetch(this.apiUrl, {
+        method: 'POST',
+        body,
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = (await res.json()) as {
+        status?: string;
+        charge?: string;
+        start_count?: string;
+        remains?: string;
+        currency?: string;
+        error?: string;
+      };
+      if (data.error) {
+        return { ok: false, error: translateJapError(data.error) };
+      }
+      return {
+        ok: true,
+        status: data.status,
+        charge: data.charge,
+        startCount: data.start_count,
+        remains: data.remains,
+        currency: data.currency,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'تعذر فحص حالة الطلب من JustAnotherPanel',
+      };
+    }
+  }
+
+  getCachedStats(): { servicesCount: number; categoriesCount: number } {
+    if (!this.servicesCache) return { servicesCount: 0, categoriesCount: 0 };
+    const services = parseJapServices(this.servicesCache.raw, this.getProfitMargin());
+    const categories = new Set(services.map((s) => s.category));
+    return { servicesCount: services.length, categoriesCount: categories.size };
   }
 }
 

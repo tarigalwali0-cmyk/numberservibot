@@ -3,13 +3,17 @@ import {
   Ban,
   Check,
   CreditCard,
+  Eye,
+  EyeOff,
   FolderPlus,
   History,
   Megaphone,
   MessageSquareText,
+  Pencil,
   Plug,
   Plus,
   RefreshCw,
+  Save,
   Search,
   ShieldCheck,
   Trash2,
@@ -18,6 +22,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { AdminOverviewData, ServiceApiType } from '../types';
+import AdminAnalyticsChart from './AdminAnalyticsChart';
 import TransactionHistoryTable from './TransactionHistoryTable';
 
 type AdminTab = 'transactions' | 'deposits' | 'catalog' | 'users' | 'texts' | 'channels' | 'providers';
@@ -35,6 +40,18 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
   // Category & Service form states
   const [catName, setCatName] = useState('');
   const [catIcon, setCatIcon] = useState('💎');
+  const [catDesc, setCatDesc] = useState('');
+  const [editingCatId, setEditingCatId] = useState<number | null>(null);
+  const [editCatDraft, setEditCatDraft] = useState<{ icon: string; name: string; description: string }>({
+    icon: '',
+    name: '',
+    description: '',
+  });
+  const [editingSvcId, setEditingSvcId] = useState<number | null>(null);
+  const [editSvcDraft, setEditSvcDraft] = useState<{ name: string; description: string }>({
+    name: '',
+    description: '',
+  });
   const [svcCatId, setSvcCatId] = useState<string>('');
   const [svcName, setSvcName] = useState('');
   const [svcDesc, setSvcDesc] = useState('');
@@ -59,9 +76,17 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
   const [chanLink, setChanLink] = useState('https://t.me/');
   const [broadcastMsg, setBroadcastMsg] = useState('');
 
-  // Provider balance results
+  // Provider balance & catalog sync results
   const [heroSmsResult, setHeroSmsResult] = useState<string | null>(null);
   const [japResult, setJapResult] = useState<string | null>(null);
+  const [profitMarginDraft, setProfitMarginDraft] = useState('20');
+  const [syncingProviders, setSyncingProviders] = useState(false);
+  const [syncSummary, setSyncSummary] = useState<{
+    heroApps: number;
+    heroCountries: number;
+    japServices: number;
+    japCategories: number;
+  } | null>(null);
 
   const loadOverview = async () => {
     setLoading(true);
@@ -69,6 +94,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
       const data = await api.getAdminOverview();
       setOverview(data);
       setSettingsDraft(data.settings);
+      setProfitMarginDraft(data.settings.provider_profit_margin || '20');
       const pmMap: Record<string, string> = {};
       for (const [k, v] of Object.entries(data.paymentMethods)) {
         pmMap[k] = v.details;
@@ -159,6 +185,9 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
           </div>
         </div>
       </div>
+
+      {/* 30-Day Orders & Daily Revenue Performance Chart */}
+      <AdminAnalyticsChart dailyMetrics={overview.dailyMetrics} />
 
       {/* Admin Sub-tabs */}
       <div className="flex flex-wrap gap-2">
@@ -288,70 +317,286 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
       {/* TAB: CATALOG */}
       {tab === 'catalog' && (
         <div className="grid gap-6 lg:grid-cols-2">
+          {/* Live Provider Sections Control (Hero-SMS & JustAnotherPanel) */}
+          <div className="lg:col-span-2 rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-white">
+                  التحكم بأقسام المزودين المباشرين ونص قائمة الأقسام
+                </h3>
+                <p className="text-xs text-slate-400">
+                  إظهار أو إخفاء وتعديل النصوص المكتوبة في كل قسم (متزامن تلقائياً مع أوامر البوت /admin)
+                </p>
+              </div>
+            </div>
+
+            <div className="grid gap-4 md:grid-cols-2">
+              {(
+                [
+                  {
+                    key: 'herosms',
+                    title: 'قسم برمجيات Hero-SMS المباشر',
+                    showKey: 'show_herosms_section',
+                    labelKey: 'herosms_section_label',
+                    textKey: 'herosms_section_text',
+                  },
+                  {
+                    key: 'jap',
+                    title: 'قسم خدمات JustAnotherPanel المباشر',
+                    showKey: 'show_jap_section',
+                    labelKey: 'jap_section_label',
+                    textKey: 'jap_section_text',
+                  },
+                ] as const
+              ).map((sec) => {
+                const isVisible = (settingsDraft[sec.showKey] ?? overview.settings[sec.showKey] ?? '1') !== '0';
+                return (
+                  <div
+                    key={sec.key}
+                    className={`rounded-xl border p-4 space-y-3 ${
+                      isVisible
+                        ? 'border-slate-800 bg-slate-950'
+                        : 'border-rose-500/30 bg-rose-950/10'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-bold text-white">{sec.title}</span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const nextVal = isVisible ? '0' : '1';
+                          await api.updateSettings({ [sec.showKey]: nextVal });
+                          await syncAll();
+                          onNotify(nextVal === '1' ? 'تم إظهار القسم للمستخدمين.' : 'تم إخفاء القسم عن المستخدمين.');
+                        }}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-bold transition ${
+                          isVisible
+                            ? 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                            : 'bg-rose-500/15 text-rose-300 hover:bg-rose-500/25'
+                        }`}
+                      >
+                        {isVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                        <span>{isVisible ? 'ظاهر (اضغط للإخفاء)' : 'مخفي (اضغط للإظهار)'}</span>
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      value={settingsDraft[sec.labelKey] ?? ''}
+                      onChange={(e) =>
+                        setSettingsDraft((prev) => ({ ...prev, [sec.labelKey]: e.target.value }))
+                      }
+                      placeholder="اسم الزر في البوت والموقع..."
+                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+                    />
+                    <textarea
+                      rows={2}
+                      value={settingsDraft[sec.textKey] ?? ''}
+                      onChange={(e) =>
+                        setSettingsDraft((prev) => ({ ...prev, [sec.textKey]: e.target.value }))
+                      }
+                      placeholder="النص الترحيبي المكتوب داخل هذا القسم..."
+                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await api.updateSettings({
+                          [sec.labelKey]: settingsDraft[sec.labelKey] ?? '',
+                          [sec.textKey]: settingsDraft[sec.textKey] ?? '',
+                        });
+                        await syncAll();
+                        onNotify('تم حفظ اسم ونص القسم بنجاح.');
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-sky-400"
+                    >
+                      <Save className="h-3.5 w-3.5" /> حفظ نص القسم
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Categories Management */}
           <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
-            <h3 className="text-base font-bold text-white">إدارة الأقسام ({overview.categories.length})</h3>
+            <h3 className="text-base font-bold text-white">
+              إدارة الأقسام: إظهار / إخفاء / تعديل النصوص ({overview.categories.length})
+            </h3>
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!catName.trim()) return;
                 try {
-                  await api.addCategory(catName, catIcon);
+                  await api.addCategory(catName, catIcon, catDesc);
                   setCatName('');
+                  setCatDesc('');
                   await syncAll();
                   onNotify('تمت إضافة القسم بنجاح.');
                 } catch (err) {
                   onNotify(err instanceof Error ? err.message : 'تعذر الإضافة.', 'error');
                 }
               }}
-              className="flex gap-2"
+              className="space-y-2"
             >
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={catIcon}
+                  onChange={(e) => setCatIcon(e.target.value)}
+                  className="w-16 rounded-xl border border-slate-700 bg-slate-950 px-2 py-2 text-center text-sm text-white"
+                  placeholder="📁"
+                />
+                <input
+                  type="text"
+                  required
+                  value={catName}
+                  onChange={(e) => setCatName(e.target.value)}
+                  placeholder="اسم القسم الجديد..."
+                  className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                />
+                <button
+                  type="submit"
+                  className="flex items-center gap-1 rounded-xl bg-sky-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400"
+                >
+                  <Plus className="h-4 w-4" /> إضافة
+                </button>
+              </div>
               <input
                 type="text"
-                value={catIcon}
-                onChange={(e) => setCatIcon(e.target.value)}
-                className="w-16 rounded-xl border border-slate-700 bg-slate-950 px-2 py-2 text-center text-sm text-white"
-                placeholder="📁"
+                value={catDesc}
+                onChange={(e) => setCatDesc(e.target.value)}
+                placeholder="النص المكتوب داخل القسم عند فتحه (اختياري)..."
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200"
               />
-              <input
-                type="text"
-                required
-                value={catName}
-                onChange={(e) => setCatName(e.target.value)}
-                placeholder="اسم القسم الجديد..."
-                className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-              />
-              <button
-                type="submit"
-                className="flex items-center gap-1 rounded-xl bg-sky-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400"
-              >
-                <Plus className="h-4 w-4" /> إضافة
-              </button>
             </form>
 
-            <div className="space-y-2">
-              {overview.categories.map((c) => (
-                <div
-                  key={c.id}
-                  className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950 px-3.5 py-2.5 text-sm"
-                >
-                  <span>
-                    {c.icon} <strong className="text-white">{c.name}</strong>{' '}
-                    <span className="font-mono text-xs text-slate-500">(#{c.id})</span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await api.deleteCategory(c.id);
-                      await syncAll();
-                      onNotify('تم حذف القسم.');
-                    }}
-                    className="rounded-lg p-1.5 text-rose-400 hover:bg-rose-500/15"
+            <div className="space-y-2.5">
+              {overview.categories.map((c) => {
+                const isEditing = editingCatId === c.id;
+                return (
+                  <div
+                    key={c.id}
+                    className={`rounded-xl border px-3.5 py-3 text-sm space-y-2 ${
+                      c.is_active
+                        ? 'border-slate-800 bg-slate-950'
+                        : 'border-rose-500/30 bg-rose-950/10 opacity-85'
+                    }`}
                   >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
-              ))}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span>
+                          {c.icon} <strong className="text-white">{c.name}</strong>{' '}
+                          <span className="font-mono text-xs text-slate-500">(#{c.id})</span>
+                        </span>
+                        <span
+                          className={`rounded-md px-2 py-0.5 text-[11px] font-bold ${
+                            c.is_active
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : 'bg-rose-500/15 text-rose-300'
+                          }`}
+                        >
+                          {c.is_active ? 'ظاهر' : 'مخفي'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.toggleCategoryVisibility(c.id);
+                            await syncAll();
+                            onNotify(c.is_active ? 'تم إخفاء القسم عن المستخدمين.' : 'تم إظهار القسم للمستخدمين.');
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold ${
+                            c.is_active
+                              ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                              : 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                          }`}
+                        >
+                          {c.is_active ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                          <span>{c.is_active ? 'إخفاء' : 'إظهار'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isEditing) {
+                              setEditingCatId(null);
+                            } else {
+                              setEditingCatId(c.id);
+                              setEditCatDraft({ icon: c.icon, name: c.name, description: c.description || '' });
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1 text-xs font-semibold text-sky-300 hover:bg-slate-700"
+                        >
+                          <Pencil className="h-3.5 w-3.5" /> تعديل النص
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.deleteCategory(c.id);
+                            await syncAll();
+                            onNotify('تم حذف القسم.');
+                          }}
+                          className="rounded-lg p-1.5 text-rose-400 hover:bg-rose-500/15"
+                          title="حذف نهائي"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {!isEditing && c.description && (
+                      <p className="text-xs text-slate-400 leading-relaxed">{c.description}</p>
+                    )}
+
+                    {isEditing && (
+                      <div className="space-y-2 border-t border-slate-800 pt-2.5">
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={editCatDraft.icon}
+                            onChange={(e) => setEditCatDraft((p) => ({ ...p, icon: e.target.value }))}
+                            className="w-14 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-center text-xs text-white"
+                          />
+                          <input
+                            type="text"
+                            value={editCatDraft.name}
+                            onChange={(e) => setEditCatDraft((p) => ({ ...p, name: e.target.value }))}
+                            className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          />
+                        </div>
+                        <textarea
+                          rows={2}
+                          value={editCatDraft.description}
+                          onChange={(e) => setEditCatDraft((p) => ({ ...p, description: e.target.value }))}
+                          placeholder="النص المكتوب داخل هذا القسم..."
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                        />
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await api.updateCategory(c.id, editCatDraft);
+                              setEditingCatId(null);
+                              await syncAll();
+                              onNotify('تم تحديث بيانات ونص القسم بنجاح.');
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                          >
+                            <Save className="h-3.5 w-3.5" /> حفظ التعديلات
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingCatId(null)}
+                            className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+                          >
+                            إلغاء
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
 
@@ -454,57 +699,150 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
             </form>
           </div>
 
-          {/* Services Pricing Table */}
+          {/* Services Pricing, Visibility & Text Table */}
           <div className="lg:col-span-2 rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-3">
-            <h3 className="text-base font-bold text-white">إدارة الخدمات وتعديل الأسعار ({overview.services.length})</h3>
+            <h3 className="text-base font-bold text-white">
+              إدارة الخدمات (إظهار / إخفاء / تعديل النص والسعر) ({overview.services.length})
+            </h3>
             <div className="space-y-2">
-              {overview.services.map((s) => (
-                <div
-                  key={s.id}
-                  className="flex flex-col gap-2 rounded-xl border border-slate-800 bg-slate-950 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <div>
-                    <div className="text-sm font-bold text-white">
-                      {s.category_icon} {s.name}
+              {overview.services.map((s) => {
+                const isEditingSvc = editingSvcId === s.id;
+                return (
+                  <div
+                    key={s.id}
+                    className={`rounded-xl border px-4 py-3 space-y-2.5 ${
+                      s.is_active
+                        ? 'border-slate-800 bg-slate-950'
+                        : 'border-rose-500/30 bg-rose-950/10 opacity-85'
+                    }`}
+                  >
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-white">
+                          <span>
+                            {s.category_icon} {s.name}
+                          </span>
+                          <span
+                            className={`rounded-md px-2 py-0.5 text-[11px] font-bold ${
+                              s.is_active
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : 'bg-rose-500/15 text-rose-300'
+                            }`}
+                          >
+                            {s.is_active ? 'ظاهرة' : 'مخفية'}
+                          </span>
+                        </div>
+                        <div className="text-xs text-slate-400">
+                          {s.category_name} • النوع: <span className="font-mono text-sky-400">{s.api_type}</span>
+                          {s.description ? ` • ${s.description}` : ''}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.toggleServiceVisibility(s.id);
+                            await syncAll();
+                            onNotify(s.is_active ? 'تم إخفاء الخدمة.' : 'تم إظهار الخدمة.');
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold ${
+                            s.is_active
+                              ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                              : 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                          }`}
+                        >
+                          {s.is_active ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                          <span>{s.is_active ? 'إخفاء' : 'إظهار'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isEditingSvc) {
+                              setEditingSvcId(null);
+                            } else {
+                              setEditingSvcId(s.id);
+                              setEditSvcDraft({ name: s.name, description: s.description || '' });
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-sky-300 hover:bg-slate-700"
+                        >
+                          <Pencil className="h-3.5 w-3.5" /> تعديل النص
+                        </button>
+                        <input
+                          type="number"
+                          step="0.01"
+                          value={priceDrafts[s.id] ?? s.price.toFixed(2)}
+                          onChange={(e) => setPriceDrafts((prev) => ({ ...prev, [s.id]: e.target.value }))}
+                          className="w-24 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const val = Number.parseFloat(priceDrafts[s.id] ?? String(s.price));
+                            await api.updateServicePrice(s.id, val);
+                            await syncAll();
+                            onNotify(`تم تحديث سعر الخدمة إلى $${val.toFixed(2)}.`);
+                          }}
+                          className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-sky-400"
+                        >
+                          تحديث السعر
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.deleteService(s.id);
+                            await syncAll();
+                            onNotify('تم حذف الخدمة.');
+                          }}
+                          className="rounded-lg p-1.5 text-rose-400 hover:bg-rose-500/15"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="text-xs text-slate-400">
-                      {s.category_name} • النوع: <span className="font-mono text-sky-400">{s.api_type}</span>
-                    </div>
+
+                    {isEditingSvc && (
+                      <div className="space-y-2 border-t border-slate-800 pt-2.5">
+                        <input
+                          type="text"
+                          value={editSvcDraft.name}
+                          onChange={(e) => setEditSvcDraft((p) => ({ ...p, name: e.target.value }))}
+                          placeholder="اسم الخدمة"
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+                        />
+                        <textarea
+                          rows={2}
+                          value={editSvcDraft.description}
+                          onChange={(e) => setEditSvcDraft((p) => ({ ...p, description: e.target.value }))}
+                          placeholder="وصف / نص الخدمة..."
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+                        />
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await api.updateService(s.id, editSvcDraft);
+                              setEditingSvcId(null);
+                              await syncAll();
+                              onNotify('تم تحديث اسم ووصف الخدمة بنجاح.');
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                          >
+                            <Save className="h-3.5 w-3.5" /> حفظ
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingSvcId(null)}
+                            className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+                          >
+                            إلغاء
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={priceDrafts[s.id] ?? s.price.toFixed(2)}
-                      onChange={(e) => setPriceDrafts((prev) => ({ ...prev, [s.id]: e.target.value }))}
-                      className="w-24 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-white"
-                    />
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const val = Number.parseFloat(priceDrafts[s.id] ?? String(s.price));
-                        await api.updateServicePrice(s.id, val);
-                        await syncAll();
-                        onNotify(`تم تحديث سعر الخدمة إلى $${val.toFixed(2)}.`);
-                      }}
-                      className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-sky-400"
-                    >
-                      تحديث السعر
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await api.deleteService(s.id);
-                        await syncAll();
-                        onNotify('تم حذف الخدمة.');
-                      }}
-                      className="rounded-lg p-1.5 text-rose-400 hover:bg-rose-500/15"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -822,75 +1160,166 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
 
       {/* TAB: PROVIDERS */}
       {tab === 'providers' && (
-        <div className="grid gap-6 md:grid-cols-2">
+        <div className="space-y-6">
+          {/* Unified Live Catalog Sync & Profit Margin Bar */}
           <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-white">Hero-SMS (أرقام افتراضية)</h3>
-              <span
-                className={`rounded-md px-2.5 py-0.5 text-xs font-semibold ${
-                  overview.providers.heroSmsConfigured
-                    ? 'bg-emerald-500/15 text-emerald-300'
-                    : 'bg-amber-500/15 text-amber-300'
-                }`}
-              >
-                {overview.providers.heroSmsConfigured ? 'مفعّل عبر السيرفر' : 'وضع المعاينة'}
-              </span>
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="text-base font-bold text-white">
+                  مزامنة جميع خدمات وبرمجيات Hero-SMS و JustAnotherPanel
+                </h3>
+                <p className="mt-1 text-xs text-slate-400">
+                  يتم ربط جميع برمجيات ودول Hero-SMS وجميع أقسام وخدمات JustAnotherPanel مباشرة مع البوت والمتجر
+                  تلقائياً مع إضافة نسبة الربح المحددة أدناه.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <label className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-950 px-3 py-1.5 text-xs text-slate-300">
+                  <span>هامش الربح (%):</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="500"
+                    step="1"
+                    value={profitMarginDraft}
+                    onChange={(e) => setProfitMarginDraft(e.target.value)}
+                    className="w-16 bg-transparent font-mono font-bold text-emerald-400 focus:outline-none"
+                    dir="ltr"
+                  />
+                </label>
+                <button
+                  type="button"
+                  disabled={syncingProviders}
+                  onClick={async () => {
+                    setSyncingProviders(true);
+                    try {
+                      const res = await api.syncProviders(Number.parseFloat(profitMarginDraft));
+                      setSyncSummary({
+                        heroApps: res.heroSms.appsCount,
+                        heroCountries: res.heroSms.countriesCount,
+                        japServices: res.jap.servicesCount,
+                        japCategories: res.jap.categoriesCount,
+                      });
+                      await syncAll();
+                      onNotify(
+                        `تمت المزامنة: ${res.heroSms.appsCount} برنامج في Hero-SMS و ${res.jap.servicesCount} خدمة في JustAnotherPanel.`
+                      );
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : 'تعذرت المزامنة.', 'error');
+                    } finally {
+                      setSyncingProviders(false);
+                    }
+                  }}
+                  className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncingProviders ? 'animate-spin' : ''}`} />
+                  <span>{syncingProviders ? 'جاري المزامنة...' : 'مزامنة الكتالوج الكامل الآن'}</span>
+                </button>
+              </div>
             </div>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              يقرأ السيرفر المتغير <code className="font-mono text-sky-300">HERO_SMS_API_KEY</code> من إعدادات البيئة
-              بأمان لتنفيذ طلبات <code className="font-mono">hero-sms.com/stubs/handler_api.php</code>.
-            </p>
-            <button
-              type="button"
-              onClick={async () => {
-                const res = await api.checkHeroSmsBalance();
-                setHeroSmsResult(
-                  res.ok ? `الرصيد المتاح: $${res.balance?.toFixed(2)}` : res.error || 'تعذر الفحص'
-                );
-              }}
-              className="rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400"
-            >
-              فحص رصيد Hero-SMS
-            </button>
-            {heroSmsResult && (
-              <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-200">
-                {heroSmsResult}
+
+            {syncSummary && (
+              <div className="grid gap-3 border-t border-slate-800 pt-4 sm:grid-cols-4">
+                <div className="rounded-xl border border-slate-800 bg-slate-950 p-3">
+                  <div className="text-[11px] text-slate-400">برمجيات Hero-SMS المتصلة</div>
+                  <div className="mt-1 font-mono text-lg font-bold tabular-nums text-sky-400">
+                    {syncSummary.heroApps.toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-800 bg-slate-950 p-3">
+                  <div className="text-[11px] text-slate-400">دول Hero-SMS المدعومة</div>
+                  <div className="mt-1 font-mono text-lg font-bold tabular-nums text-emerald-400">
+                    {syncSummary.heroCountries.toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-800 bg-slate-950 p-3">
+                  <div className="text-[11px] text-slate-400">خدمات JustAnotherPanel</div>
+                  <div className="mt-1 font-mono text-lg font-bold tabular-nums text-emerald-400">
+                    {syncSummary.japServices.toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-800 bg-slate-950 p-3">
+                  <div className="text-[11px] text-slate-400">أقسام JustAnotherPanel</div>
+                  <div className="mt-1 font-mono text-lg font-bold tabular-nums text-amber-400">
+                    {syncSummary.japCategories.toLocaleString()}
+                  </div>
+                </div>
               </div>
             )}
           </div>
 
-          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-white">JustAnotherPanel (SMM API v2)</h3>
-              <span
-                className={`rounded-md px-2.5 py-0.5 text-xs font-semibold ${
-                  overview.providers.japConfigured
-                    ? 'bg-emerald-500/15 text-emerald-300'
-                    : 'bg-amber-500/15 text-amber-300'
-                }`}
-              >
-                {overview.providers.japConfigured ? 'مفعّل عبر السيرفر' : 'وضع المعاينة'}
-              </span>
-            </div>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              يقرأ السيرفر المتغير <code className="font-mono text-sky-300">JAP_API_KEY</code> من إعدادات البيئة لتنفيذ
-              طلبات السوشيال ميديا تلقائياً عبر <code className="font-mono">justanotherpanel.com/api/v2</code>.
-            </p>
-            <button
-              type="button"
-              onClick={async () => {
-                const res = await api.checkJapBalance();
-                setJapResult(res.ok ? `الرصيد المتاح: $${res.balance?.toFixed(2)}` : res.error || 'تعذر الفحص');
-              }}
-              className="rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400"
-            >
-              فحص رصيد JustAnotherPanel
-            </button>
-            {japResult && (
-              <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-200">
-                {japResult}
+          <div className="grid gap-6 md:grid-cols-2">
+            <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-white">Hero-SMS (جميع البرمجيات والأرقام)</h3>
+                <span
+                  className={`rounded-md px-2.5 py-0.5 text-xs font-semibold ${
+                    overview.providers.heroSmsConfigured
+                      ? 'bg-emerald-500/15 text-emerald-300'
+                      : 'bg-amber-500/15 text-amber-300'
+                  }`}
+                >
+                  {overview.providers.heroSmsConfigured ? 'متصل ومفعّل' : 'غير مضبوط'}
+                </span>
               </div>
-            )}
+              <p className="text-xs text-slate-400 leading-relaxed">
+                يقرأ السيرفر المتغير <code className="font-mono text-sky-300">HERO_SMS_API_KEY</code> بأمان ويجلب
+                جميع البرمجيات والدول والأسعار المباشرة من{' '}
+                <code className="font-mono">hero-sms.com/stubs/handler_api.php</code>.
+              </p>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await api.checkHeroSmsBalance();
+                  setHeroSmsResult(
+                    res.ok ? `الرصيد المتاح: $${res.balance?.toFixed(2)}` : res.error || 'تعذر الفحص'
+                  );
+                }}
+                className="rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400"
+              >
+                فحص رصيد Hero-SMS
+              </button>
+              {heroSmsResult && (
+                <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-200">
+                  {heroSmsResult}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-white">JustAnotherPanel (جميع خدمات SMM)</h3>
+                <span
+                  className={`rounded-md px-2.5 py-0.5 text-xs font-semibold ${
+                    overview.providers.japConfigured
+                      ? 'bg-emerald-500/15 text-emerald-300'
+                      : 'bg-amber-500/15 text-amber-300'
+                  }`}
+                >
+                  {overview.providers.japConfigured ? 'متصل ومفعّل' : 'غير مضبوط'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                يقرأ السيرفر المتغير <code className="font-mono text-sky-300">JAP_API_KEY</code> بأمان ويجلب جميع
+                أقسام وخدمات السوشيال ميديا وتنفيذها المباشر عبر{' '}
+                <code className="font-mono">justanotherpanel.com/api/v2</code>.
+              </p>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await api.checkJapBalance();
+                  setJapResult(res.ok ? `الرصيد المتاح: $${res.balance?.toFixed(2)}` : res.error || 'تعذر الفحص');
+                }}
+                className="rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400"
+              >
+                فحص رصيد JustAnotherPanel
+              </button>
+              {japResult && (
+                <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-200">
+                  {japResult}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

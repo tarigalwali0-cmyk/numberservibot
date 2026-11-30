@@ -15,6 +15,7 @@ export interface CategoryRecord {
   id: number;
   name: string;
   icon: string;
+  description: string;
   is_active: boolean;
 }
 
@@ -23,6 +24,7 @@ export interface ServiceRecord {
   category_id: number;
   category_name?: string;
   category_icon?: string;
+  category_is_active?: boolean;
   name: string;
   description: string;
   price: number;
@@ -66,6 +68,8 @@ export interface OrderRecord {
   activation_id?: string | null;
   phone_number?: string | null;
   sms_code?: string | null;
+  sms_service_code?: string | null;
+  sms_country_id?: string | null;
   external_order_id?: string | null;
   channel_notified?: boolean;
   channel_notification_error?: string | null;
@@ -106,6 +110,15 @@ export interface BootstrapData {
   providers: { heroSmsConfigured: boolean; japConfigured: boolean };
 }
 
+export interface DailyPerformancePoint {
+  date: string;
+  label: string;
+  fullDate: string;
+  orders: number;
+  revenue: number;
+  cancelledOrders: number;
+}
+
 export interface AdminOverviewData {
   stats: {
     total_users: number;
@@ -115,6 +128,7 @@ export interface AdminOverviewData {
     pending_deposits: number;
     deposits_volume: number;
   };
+  dailyMetrics: DailyPerformancePoint[];
   deposits: DepositRecord[];
   orders: OrderRecord[];
   users: UserRecord[];

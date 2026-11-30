@@ -1,9 +1,25 @@
 import { HERO_SMS_API_KEY, isPlaceholderValue } from '../config.ts';
 import { db } from '../db.ts';
+import {
+  parseHeroCountries,
+  parseHeroServiceCountries,
+  parseHeroServicesList,
+  translateHeroSmsError,
+  type HeroAppItem,
+  type HeroCountryItem,
+  type HeroCountryPriceItem,
+} from '../../src/utils/providerCatalog.ts';
 
 export interface HeroSmsNumber {
   id: string;
   phone: string;
+}
+
+export interface HeroSmsOrderResult {
+  ok: boolean;
+  data?: HeroSmsNumber;
+  rawError?: string;
+  error?: string;
 }
 
 export interface HeroSmsCodeStatus {
@@ -13,8 +29,14 @@ export interface HeroSmsCodeStatus {
   raw?: string;
 }
 
+const CACHE_TTL_MS = 10 * 60 * 1000;
+
 class HeroSMSClient {
   private readonly baseUrl = 'https://hero-sms.com/stubs/handler_api.php';
+
+  private appsCache: { data: HeroAppItem[]; fetchedAt: number } | null = null;
+  private countriesCache: { data: Map<string, HeroCountryItem>; fetchedAt: number } | null = null;
+  private pricesCache = new Map<string, { raw: unknown; fetchedAt: number }>();
 
   getApiKey(): string {
     const dbKey = db.getSetting('herosms_api_key', '').trim();
@@ -25,10 +47,22 @@ class HeroSMSClient {
 
   setApiKey(apiKey: string): void {
     db.setSetting('herosms_api_key', apiKey.trim());
+    this.clearCache();
+  }
+
+  clearCache(): void {
+    this.appsCache = null;
+    this.countriesCache = null;
+    this.pricesCache.clear();
   }
 
   isConfigured(): boolean {
     return Boolean(this.getApiKey());
+  }
+
+  getProfitMargin(): number {
+    const raw = Number.parseFloat(db.getSetting('provider_profit_margin', '20'));
+    return Number.isFinite(raw) && raw >= 0 ? raw : 20;
   }
 
   async getBalance(): Promise<{ ok: boolean; balance?: number; error?: string }> {
@@ -49,15 +83,159 @@ class HeroSMSClient {
           return { ok: true, balance: val };
         }
       }
-      return { ok: false, error: text || 'تعذر قراءة الرصيد من Hero-SMS' };
+      return { ok: false, error: translateHeroSmsError(text) };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'فشل الاتصال بـ Hero-SMS' };
     }
   }
 
-  async getNumber(service = 'wa', country = '0'): Promise<HeroSmsNumber | null> {
+  private applyAppsOverrides(apps: HeroAppItem[], includeDisabled: boolean): HeroAppItem[] {
+    const out: HeroAppItem[] = [];
+    for (const app of apps) {
+      const ov = db.getProviderOverride('herosms', app.code);
+      if (ov?.isDisabled && !includeDisabled) continue;
+      out.push({
+        ...app,
+        arabicName: ov?.customName ? ov.customName : app.arabicName,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Fetches ALL applications/programs supported by Hero-SMS (`getServicesList`).
+   */
+  async getServicesList(
+    forceRefresh = false,
+    includeDisabled = false
+  ): Promise<{ ok: boolean; apps: HeroAppItem[]; error?: string }> {
+    if (!forceRefresh && this.appsCache && Date.now() - this.appsCache.fetchedAt < CACHE_TTL_MS) {
+      return { ok: true, apps: this.applyAppsOverrides(this.appsCache.data, includeDisabled) };
+    }
+
+    const url = new URL(this.baseUrl);
     const apiKey = this.getApiKey();
-    if (!apiKey) return null;
+    if (apiKey) url.searchParams.set('api_key', apiKey);
+    url.searchParams.set('action', 'getServicesList');
+    url.searchParams.set('lang', 'en');
+
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      const text = (await res.text()).trim();
+      const parsed = JSON.parse(text) as unknown;
+      const apps = parseHeroServicesList(parsed);
+      if (apps.length > 0) {
+        this.appsCache = { data: apps, fetchedAt: Date.now() };
+        return { ok: true, apps: this.applyAppsOverrides(apps, includeDisabled) };
+      }
+      return { ok: false, apps: [], error: 'لم يتم العثور على برمجيات في Hero-SMS.' };
+    } catch (err) {
+      return {
+        ok: false,
+        apps: this.appsCache?.data
+          ? this.applyAppsOverrides(this.appsCache.data, includeDisabled)
+          : [],
+        error: err instanceof Error ? err.message : 'تعذر جلب قائمة برمجيات Hero-SMS.',
+      };
+    }
+  }
+
+  /**
+   * Fetches ALL countries supported by Hero-SMS (`getCountries`).
+   */
+  async getCountries(forceRefresh = false): Promise<Map<string, HeroCountryItem>> {
+    if (!forceRefresh && this.countriesCache && Date.now() - this.countriesCache.fetchedAt < CACHE_TTL_MS) {
+      return this.countriesCache.data;
+    }
+
+    const url = new URL(this.baseUrl);
+    const apiKey = this.getApiKey();
+    if (apiKey) url.searchParams.set('api_key', apiKey);
+    url.searchParams.set('action', 'getCountries');
+
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      const text = (await res.text()).trim();
+      const parsed = JSON.parse(text) as unknown;
+      const countries = parseHeroCountries(parsed);
+      if (countries.size > 0) {
+        this.countriesCache = { data: countries, fetchedAt: Date.now() };
+      }
+      return countries;
+    } catch {
+      return this.countriesCache?.data ?? new Map();
+    }
+  }
+
+  /**
+   * Fetches live country availability & prices for any Hero-SMS app code.
+   */
+  async getCountriesForService(
+    serviceCode: string,
+    forceRefresh = false
+  ): Promise<{ ok: boolean; countries: HeroCountryPriceItem[]; error?: string }> {
+    const apiKey = this.getApiKey();
+    if (!apiKey) {
+      return { ok: false, countries: [], error: 'HERO_SMS_API_KEY غير مضبوط في إعدادات السيرفر.' };
+    }
+
+    const cleanCode = serviceCode.trim().toLowerCase();
+    const countriesMap = await this.getCountries(forceRefresh);
+    const margin = this.getProfitMargin();
+
+    const override = db.getProviderOverride('herosms', cleanCode);
+    const applyPriceOverride = (items: HeroCountryPriceItem[]): HeroCountryPriceItem[] => {
+      if (override?.customPrice === undefined) return items;
+      return items.map((item) => ({
+        ...item,
+        sellPrice: Number(override.customPrice!.toFixed(2)),
+      }));
+    };
+
+    const cached = this.pricesCache.get(cleanCode);
+    if (!forceRefresh && cached && Date.now() - cached.fetchedAt < 2 * 60 * 1000) {
+      return {
+        ok: true,
+        countries: applyPriceOverride(
+          parseHeroServiceCountries(cached.raw, cleanCode, countriesMap, margin)
+        ),
+      };
+    }
+
+    // Try getTopCountriesByService first, then fallback to getPrices
+    for (const action of ['getTopCountriesByService', 'getPrices'] as const) {
+      const url = new URL(this.baseUrl);
+      url.searchParams.set('api_key', apiKey);
+      url.searchParams.set('action', action);
+      url.searchParams.set('service', cleanCode);
+
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+        const text = (await res.text()).trim();
+        if (!res.ok) continue;
+        const parsed = JSON.parse(text) as unknown;
+        const items = parseHeroServiceCountries(parsed, cleanCode, countriesMap, margin);
+        if (items.length > 0) {
+          this.pricesCache.set(cleanCode, { raw: parsed, fetchedAt: Date.now() });
+          return { ok: true, countries: applyPriceOverride(items) };
+        }
+      } catch {
+        // Try next action
+      }
+    }
+
+    return {
+      ok: false,
+      countries: [],
+      error: 'لا تتوفر دول أو أسعار حالياً لهذا البرنامج في Hero-SMS.',
+    };
+  }
+
+  async getNumberDetailed(service = 'wa', country = '0'): Promise<HeroSmsOrderResult> {
+    const apiKey = this.getApiKey();
+    if (!apiKey) {
+      return { ok: false, error: 'HERO_SMS_API_KEY غير مضبوط في إعدادات السيرفر.' };
+    }
 
     const url = new URL(this.baseUrl);
     url.searchParams.set('api_key', apiKey);
@@ -71,13 +249,28 @@ class HeroSMSClient {
       if (text.includes('ACCESS_NUMBER')) {
         const parts = text.split(':');
         if (parts.length >= 3) {
-          return { id: parts[1].trim(), phone: parts[2].trim() };
+          return {
+            ok: true,
+            data: { id: parts[1].trim(), phone: parts[2].trim() },
+          };
         }
       }
-      return null;
-    } catch {
-      return null;
+      return {
+        ok: false,
+        rawError: text,
+        error: translateHeroSmsError(text),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'فشل الاتصال بـ Hero-SMS',
+      };
     }
+  }
+
+  async getNumber(service = 'wa', country = '0'): Promise<HeroSmsNumber | null> {
+    const res = await this.getNumberDetailed(service, country);
+    return res.ok && res.data ? res.data : null;
   }
 
   async getStatusAndCode(activationId: string): Promise<HeroSmsCodeStatus> {
@@ -111,8 +304,18 @@ class HeroSMSClient {
   }
 
   async setStatus(activationId: string, statusCode: number): Promise<boolean> {
+    const res = await this.setStatusDetailed(activationId, statusCode);
+    return res.ok;
+  }
+
+  async setStatusDetailed(
+    activationId: string,
+    statusCode: number
+  ): Promise<{ ok: boolean; raw: string; earlyCancel?: boolean; error?: string }> {
     const apiKey = this.getApiKey();
-    if (!apiKey) return false;
+    if (!apiKey) {
+      return { ok: false, raw: 'NO_KEY', error: 'HERO_SMS_API_KEY غير مضبوط في إعدادات السيرفر.' };
+    }
 
     const url = new URL(this.baseUrl);
     url.searchParams.set('api_key', apiKey);
@@ -123,10 +326,33 @@ class HeroSMSClient {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
       const text = (await res.text()).trim();
-      return text.includes('ACCESS');
-    } catch {
-      return false;
+      if (text.includes('ACCESS') || text.includes('NO_ACTIVATION')) {
+        return { ok: true, raw: text };
+      }
+      if (text.includes('EARLY_CANCEL_DENIED')) {
+        return {
+          ok: false,
+          raw: text,
+          earlyCancel: true,
+          error:
+            'مزود Hero-SMS يشترط مرور دقيقتين على الأقل من وقت الحجز قبل إلغاء أو استبدال هذا الرقم. حاول مرة أخرى بعد لحظات.',
+        };
+      }
+      return { ok: false, raw: text, error: translateHeroSmsError(text) };
+    } catch (err) {
+      return {
+        ok: false,
+        raw: 'NETWORK_ERROR',
+        error: err instanceof Error ? err.message : 'تعذر الاتصال بموقع Hero-SMS.',
+      };
     }
+  }
+
+  getCachedStats(): { appsCount: number; countriesCount: number } {
+    return {
+      appsCount: this.appsCache?.data.length ?? 0,
+      countriesCount: this.countriesCache?.data.size ?? 0,
+    };
   }
 }
 

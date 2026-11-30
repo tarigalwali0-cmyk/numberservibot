@@ -29,6 +29,19 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+// ---- Telegram Webhook Endpoint (for Vercel / Webhook mode) ----
+app.post('/api/telegram/webhook', async (req, res) => {
+  try {
+    if (req.body && typeof req.body === 'object') {
+      await telegramBot.handleUpdate(req.body);
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[TelegramWebhook] Failed processing update:', err);
+    res.status(200).json({ ok: false });
+  }
+});
+
 // ---- Bootstrap State ----
 app.get('/api/bootstrap', (req, res) => {
   const activeUserId = resolveUserId(req.query.userId);

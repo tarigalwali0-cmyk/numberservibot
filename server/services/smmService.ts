@@ -1,20 +1,28 @@
-import { JAP_API_KEY } from '../config.ts';
+import { JAP_API_KEY, isPlaceholderValue } from '../config.ts';
+import { db } from '../db.ts';
 
 class JustAnotherPanelClient {
   private readonly apiUrl = 'https://justanotherpanel.com/api/v2';
 
-  isConfigured(): boolean {
-    return Boolean(JAP_API_KEY);
+  getApiKey(): string {
+    const dbKey = db.getSetting('jap_api_key', '').trim();
+    if (dbKey && !isPlaceholderValue(dbKey)) return dbKey;
+    if (JAP_API_KEY && !isPlaceholderValue(JAP_API_KEY)) return JAP_API_KEY;
+    return '';
   }
 
-  private getApiKey(): string {
-    return JAP_API_KEY;
+  setApiKey(apiKey: string): void {
+    db.setSetting('jap_api_key', apiKey.trim());
+  }
+
+  isConfigured(): boolean {
+    return Boolean(this.getApiKey());
   }
 
   async getBalance(): Promise<{ ok: boolean; balance?: number; error?: string }> {
     const apiKey = this.getApiKey();
     if (!apiKey) {
-      return { ok: false, error: 'JAP_API_KEY غير مضبوط في متغيرات البيئة على السيرفر.' };
+      return { ok: false, error: 'JAP_API_KEY غير مضبوط في إعدادات السيرفر.' };
     }
 
     try {

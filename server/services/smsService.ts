@@ -1,4 +1,5 @@
-import { HERO_SMS_API_KEY } from '../config.ts';
+import { HERO_SMS_API_KEY, isPlaceholderValue } from '../config.ts';
+import { db } from '../db.ts';
 
 export interface HeroSmsNumber {
   id: string;
@@ -15,18 +16,25 @@ export interface HeroSmsCodeStatus {
 class HeroSMSClient {
   private readonly baseUrl = 'https://hero-sms.com/stubs/handler_api.php';
 
-  isConfigured(): boolean {
-    return Boolean(HERO_SMS_API_KEY);
+  getApiKey(): string {
+    const dbKey = db.getSetting('herosms_api_key', '').trim();
+    if (dbKey && !isPlaceholderValue(dbKey)) return dbKey;
+    if (HERO_SMS_API_KEY && !isPlaceholderValue(HERO_SMS_API_KEY)) return HERO_SMS_API_KEY;
+    return '';
   }
 
-  private getApiKey(): string {
-    return HERO_SMS_API_KEY;
+  setApiKey(apiKey: string): void {
+    db.setSetting('herosms_api_key', apiKey.trim());
+  }
+
+  isConfigured(): boolean {
+    return Boolean(this.getApiKey());
   }
 
   async getBalance(): Promise<{ ok: boolean; balance?: number; error?: string }> {
     const apiKey = this.getApiKey();
     if (!apiKey) {
-      return { ok: false, error: 'HERO_SMS_API_KEY غير مضبوط في متغيرات البيئة على السيرفر.' };
+      return { ok: false, error: 'HERO_SMS_API_KEY غير مضبوط في إعدادات السيرفر.' };
     }
     const url = new URL(this.baseUrl);
     url.searchParams.set('api_key', apiKey);

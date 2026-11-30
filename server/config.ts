@@ -1,7 +1,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-// Load local .env file if present (mirroring original config.py behavior)
+export function isPlaceholderValue(value: string): boolean {
+  const v = value.trim();
+  if (!v) return true;
+  return (
+    /^(your_|placeholder|example|changeme|-100x+|xxx+)/i.test(v) ||
+    /xxxxxx|your_channel|your_bot|your_api/i.test(v)
+  );
+}
+
+export function normalizeChannelId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  // Telegram channel/supergroup numeric IDs beginning with 100... require a leading minus sign
+  if (/^100\d{7,}$/.test(trimmed)) {
+    return `-${trimmed}`;
+  }
+  return trimmed;
+}
+
+// Load local .env file if present, overriding empty or placeholder env vars
 const envFile = path.resolve(process.cwd(), '.env');
 if (fs.existsSync(envFile)) {
   try {
@@ -12,7 +31,8 @@ if (fs.existsSync(envFile)) {
         const idx = trimmed.indexOf('=');
         const key = trimmed.slice(0, idx).trim();
         const val = trimmed.slice(idx + 1).trim();
-        if (!(key in process.env)) {
+        const existing = process.env[key];
+        if (!existing || isPlaceholderValue(existing)) {
           process.env[key] = val;
         }
       }
@@ -24,10 +44,18 @@ if (fs.existsSync(envFile)) {
 
 export const BOT_TOKEN = (process.env.BOT_TOKEN ?? '').trim();
 export const ADMIN_ID = Number.parseInt(process.env.ADMIN_ID || '1790537848', 10) || 1790537848;
-export const CHANNEL_ID = (process.env.CHANNEL_ID || '-1006030566028').trim();
-export const CHANNEL_USERNAME = (process.env.CHANNEL_USERNAME || 'numberservicbot').trim();
+export const CHANNEL_ID = normalizeChannelId(
+  !isPlaceholderValue(process.env.CHANNEL_ID || '') ? process.env.CHANNEL_ID! : '-1006030566028'
+);
+export const CHANNEL_USERNAME = (
+  !isPlaceholderValue(process.env.CHANNEL_USERNAME || '')
+    ? process.env.CHANNEL_USERNAME!
+    : 'numberservicbot'
+).trim();
 export const CHANNEL_INVITE_LINK = (
-  process.env.CHANNEL_INVITE_LINK || `https://t.me/${CHANNEL_USERNAME || 'numberservicbot'}`
+  !isPlaceholderValue(process.env.CHANNEL_INVITE_LINK || '')
+    ? process.env.CHANNEL_INVITE_LINK!
+    : `https://t.me/${CHANNEL_USERNAME || 'numberservicbot'}`
 ).trim();
 export const HERO_SMS_API_KEY = (process.env.HERO_SMS_API_KEY ?? '').trim();
 export const JAP_API_KEY = (process.env.JAP_API_KEY ?? '').trim();

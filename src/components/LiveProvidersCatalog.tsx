@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Globe, Loader2, RefreshCw, Search, ShieldCheck, Smartphone, X } from 'lucide-react';
 import { api } from '../api';
+import type { NotifyFn } from '../utils/toastQueue';
 import {
   calculateSmmTotalCost,
   type HeroAppItem,
@@ -13,7 +14,7 @@ interface Props {
   userId: number;
   userBalance: number;
   onOrderSuccess: () => Promise<void>;
-  onNotify: (msg: string, type?: 'success' | 'error') => void;
+  onNotify: NotifyFn;
 }
 
 export default function LiveProvidersCatalog({

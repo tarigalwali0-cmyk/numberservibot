@@ -1,5 +1,6 @@
 import { JAP_API_KEY, isPlaceholderValue } from '../config.ts';
 import { db } from '../db.ts';
+import { getActivePrimaryProvider, getProviderApiKey } from './providerRegistry.ts';
 import {
   parseJapServices,
   translateJapError,
@@ -26,14 +27,23 @@ export interface JapOrderStatusResult {
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
 class JustAnotherPanelClient {
-  private readonly apiUrl = 'https://justanotherpanel.com/api/v2';
-
   private servicesCache: { raw: unknown[]; fetchedAt: number } | null = null;
 
+  get apiUrl(): string {
+    return getActivePrimaryProvider('smm').endpointUrl;
+  }
+
+  getActiveProviderName(): string {
+    return getActivePrimaryProvider('smm').name;
+  }
+
   getApiKey(): string {
-    const dbKey = db.getSetting('jap_api_key', '').trim();
-    if (dbKey && !isPlaceholderValue(dbKey)) return dbKey;
-    if (JAP_API_KEY && !isPlaceholderValue(JAP_API_KEY)) return JAP_API_KEY;
+    const active = getActivePrimaryProvider('smm');
+    const resolved = getProviderApiKey(active);
+    if (resolved) return resolved;
+    if (active.id === 'jap' && JAP_API_KEY && !isPlaceholderValue(JAP_API_KEY)) {
+      return JAP_API_KEY;
+    }
     return '';
   }
 

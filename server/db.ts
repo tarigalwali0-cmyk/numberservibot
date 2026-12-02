@@ -12,6 +12,14 @@ import {
   buildDailyPerformanceSeries,
   type DailyPerformancePoint,
 } from '../src/utils/dailyMetrics.ts';
+import {
+  DEFAULT_BOT_MENU_BUTTONS,
+  type BotButtonRowWidth,
+  type BotButtonTargetType,
+  type BotMenuButtonRecord,
+} from './services/botMenuBuilder.ts';
+
+export type { BotButtonRowWidth, BotButtonTargetType, BotMenuButtonRecord };
 
 export interface UserRecord {
   telegram_id: number;
@@ -44,6 +52,7 @@ export interface ServiceRecord {
   max_amount: number;
   api_type: ServiceApiType;
   api_service_id: string | null;
+  provider_name?: string | null;
   is_active: boolean;
 }
 
@@ -78,6 +87,8 @@ export interface OrderRecord {
   sms_service_code?: string | null;
   sms_country_id?: string | null;
   external_order_id?: string | null;
+  provider_id?: string | null;
+  provider_name?: string | null;
   channel_notified?: boolean;
   channel_notification_error?: string | null;
   channel_message?: string | null;
@@ -118,6 +129,7 @@ class InMemoryDatabase {
   private broadcastLogs: BroadcastLogRecord[] = [];
   private paymentMethods: Record<string, PaymentMethod> = {};
   private providerOverrides = new Map<string, ProviderItemOverride>();
+  private botButtons = new Map<number, BotMenuButtonRecord>();
 
   private nextAccountId = 1001;
   private nextCategoryId = 1;
@@ -126,6 +138,7 @@ class InMemoryDatabase {
   private nextOrderId = 1;
   private nextChannelId = 1;
   private nextBroadcastId = 1;
+  private nextBotButtonId = 1;
 
   constructor() {
     this.seedDefaults();
@@ -133,6 +146,7 @@ class InMemoryDatabase {
 
   private seedDefaults() {
     this.paymentMethods = structuredClone(DEFAULT_PAYMENT_METHODS);
+    this.seedDefaultBotButtons();
 
     // Seed default text settings matching original Python defaults
     this.settings.set(
@@ -198,7 +212,7 @@ class InMemoryDatabase {
       referred_by: ADMIN_ID,
     });
 
-    // Seed exact 6 categories from database/db.py with customizable Arabic intro text
+    // Seed exact 6 original categories (IDs 1..6) followed by 4 new multi-provider categories (IDs 7..10)
     const catDefs: Array<[string, string, string]> = [
       [
         'أرقام واتساب وتفعيل SMS',
@@ -230,6 +244,26 @@ class InMemoryDatabase {
         '🎮',
         'شحن شدات ببجي موبايل وجواهر الألعاب بشكل رسمي وفوري عبر الـ ID.',
       ],
+      [
+        'أرقام Non-VoIP وحسابات عالمية',
+        '🛡️',
+        'أرقام شرائح حقيقية عالية القبول لتفعيل ChatGPT، PayPal، Google، و Discord عبر SMSPool و GrizzlySMS.',
+      ],
+      [
+        'أرقام اقتصادية وتفعيل سريع',
+        '⚡',
+        'أرقام افتراضية بأسعار اقتصادية وتوفر فوري عبر 5sim و Vak-SMS لمختلف التطبيقات العالمية.',
+      ],
+      [
+        'خدمات يوتيوب ومنصة X (تويتر)',
+        '🎬',
+        'مشاهدات ومشتركين يوتيوب ومتابعين وتفاعل منصة X بجودة وكالات وثبات عالٍ عبر Peakerr و SMMKings.',
+      ],
+      [
+        'خدمات فيسبوك وسناب شات والجملة',
+        '🌐',
+        'باقات جملة اقتصادية لمتابعين ولايكات فيسبوك ومشاهدات سناب شات وريلز إنستغرام عبر BulkFollows و Peakerr.',
+      ],
     ];
     const catMap = new Map<string, number>();
     for (const [name, icon, description] of catDefs) {
@@ -237,25 +271,53 @@ class InMemoryDatabase {
       catMap.set(name, id);
     }
 
-    // Seed exact 11 services from database/db.py
-    const svcDefs: Array<[string, string, string, number, number, number, ServiceApiType]> = [
-      ['أرقام واتساب وتفعيل SMS', 'رقم واتساب أمريكي (+1) مع كود تفعيل فوري', 'رقم مؤقت لاستلام كود واتساب لمرة واحدة', 0.5, 1, 1, 'sms'],
-      ['أرقام واتساب وتفعيل SMS', 'رقم تليجرام بريطاني (+44) كود فوري', 'رقم مؤقت لاستلام كود تليجرام لمرة واحدة', 0.75, 1, 1, 'sms'],
-      ['أرقام واتساب وتفعيل SMS', 'رقم واتساب روسي (+7) جاهز', 'رقم وهمي مخصص لواتساب', 0.6, 1, 1, 'sms'],
-      ['حسابات تليجرام جاهزة (Session/Tdata)', 'حساب تليجرام عمر شهر مع ملف Session', 'حساب جاهز ونظيف مفعل برقم دولي', 1.2, 1, 10, 'manual'],
-      ['خدمات إنستغرام (متابعين ولايكات)', 'متابعين إنستغرام مكس [ضمان 30 يوم]', 'سرعة 10K باليوم - حقيقي مكس', 0.8, 100, 50000, 'smm'],
-      ['خدمات إنستغرام (متابعين ولايكات)', 'لايكات إنستغرام فورية [سريعة جداً]', 'تبدأ فوراً بدون كلمة سر', 0.2, 50, 20000, 'smm'],
-      ['خدمات تيك توك (مشاهدات ومتابعين)', 'مشاهدات تيك توك فائقة السرعة [مليون مشاهدة]', 'السرعة: مليون خلال ساعة', 0.05, 1000, 1000000, 'smm'],
-      ['خدمات تيك توك (مشاهدات ومتابعين)', 'متابعين تيك توك حقيقيين', 'متابعين بجودة عالية مع ضمان', 1.5, 100, 20000, 'smm'],
-      ['خدمات تيليجرام (أعضاء ومشاهدات)', 'أعضاء قنوات ومجموعات تليجرام [ثابتين]', 'إضافة سريعة وأعضاء حسابات حقيقية', 0.9, 100, 25000, 'smm'],
-      ['شحن ألعاب (شدات ببجي وفري فاير)', 'شحن 60 شدة ببجي موبايل (UC)', 'الشحن فوري عبر الـ ID الرسمي', 0.95, 1, 1, 'manual'],
-      ['شحن ألعاب (شدات ببجي وفري فاير)', 'شحن 325 شدة ببجي موبايل (UC)', 'الشحن فوري عبر الـ ID الرسمي', 4.8, 1, 1, 'manual'],
+    // Seed exact 11 original services (IDs 1..11) followed by 16 new multi-provider services (IDs 12..27)
+    // Every API service is bound directly to its own provider name & API service ID
+    const svcDefs: Array<
+      [string, string, string, number, number, number, ServiceApiType, string | null, string | null]
+    > = [
+      // Original 11 services (IDs 1..11 preserved)
+      ['أرقام واتساب وتفعيل SMS', 'رقم واتساب أمريكي (+1) مع كود تفعيل فوري', 'رقم مؤقت لاستلام كود واتساب لمرة واحدة', 0.5, 1, 1, 'sms', 'wa:187', 'Hero-SMS'],
+      ['أرقام واتساب وتفعيل SMS', 'رقم تليجرام بريطاني (+44) كود فوري', 'رقم مؤقت لاستلام كود تليجرام لمرة واحدة', 0.75, 1, 1, 'sms', 'tg:16', 'Hero-SMS'],
+      ['أرقام واتساب وتفعيل SMS', 'رقم واتساب روسي (+7) جاهز', 'رقم وهمي مخصص لواتساب', 0.6, 1, 1, 'sms', 'wa:0', 'Hero-SMS'],
+      ['حسابات تليجرام جاهزة (Session/Tdata)', 'حساب تليجرام عمر شهر مع ملف Session', 'حساب جاهز ونظيف مفعل برقم دولي', 1.2, 1, 10, 'manual', null, 'تنفيذ مباشر'],
+      ['خدمات إنستغرام (متابعين ولايكات)', 'متابعين إنستغرام مكس [ضمان 30 يوم]', 'سرعة 10K باليوم - حقيقي مكس', 0.8, 100, 50000, 'smm', 'auto:instagram followers', 'JustAnotherPanel'],
+      ['خدمات إنستغرام (متابعين ولايكات)', 'لايكات إنستغرام فورية [سريعة جداً]', 'تبدأ فوراً بدون كلمة سر', 0.2, 50, 20000, 'smm', 'auto:instagram likes', 'JustAnotherPanel'],
+      ['خدمات تيك توك (مشاهدات ومتابعين)', 'مشاهدات تيك توك فائقة السرعة [مليون مشاهدة]', 'السرعة: مليون خلال ساعة', 0.05, 1000, 1000000, 'smm', 'auto:tiktok views', 'JustAnotherPanel'],
+      ['خدمات تيك توك (مشاهدات ومتابعين)', 'متابعين تيك توك حقيقيين', 'متابعين بجودة عالية مع ضمان', 1.5, 100, 20000, 'smm', 'auto:tiktok followers', 'JustAnotherPanel'],
+      ['خدمات تيليجرام (أعضاء ومشاهدات)', 'أعضاء قنوات ومجموعات تليجرام [ثابتين]', 'إضافة سريعة وأعضاء حسابات حقيقية', 0.9, 100, 25000, 'smm', 'auto:telegram members', 'JustAnotherPanel'],
+      ['شحن ألعاب (شدات ببجي وفري فاير)', 'شحن 60 شدة ببجي موبايل (UC)', 'الشحن فوري عبر الـ ID الرسمي', 0.95, 1, 1, 'manual', null, 'تنفيذ مباشر'],
+      ['شحن ألعاب (شدات ببجي وفري فاير)', 'شحن 325 شدة ببجي موبايل (UC)', 'الشحن فوري عبر الـ ID الرسمي', 4.8, 1, 1, 'manual', null, 'تنفيذ مباشر'],
+
+      // New SMS Services — SMSPool & GrizzlySMS (Non-VoIP & High-Acceptance)
+      ['أرقام Non-VoIP وحسابات عالمية', 'رقم أمريكي Non-VoIP لتفعيل ChatGPT / OpenAI', 'شريحة أمريكية حقيقية (SMSPool) بنسبة نجاح عالية لتفعيل OpenAI', 1.45, 1, 1, 'sms', 'openai:1', 'SMSPool'],
+      ['أرقام Non-VoIP وحسابات عالمية', 'رقم أمريكي Non-VoIP لتفعيل PayPal والبنوك', 'رقم شريحة أمريكية موثوقة (SMSPool) مخصص للخدمات المالية وPayPal', 2.1, 1, 1, 'sms', 'paypal:1', 'SMSPool'],
+      ['أرقام Non-VoIP وحسابات عالمية', 'رقم ألماني (+49) لتفعيل Google / Gmail', 'تفعيل فوري لحسابات جوجل ويوتيوب (GrizzlySMS) مع استبدال سريع', 0.95, 1, 1, 'sms', 'go:43', 'GrizzlySMS'],
+      ['أرقام Non-VoIP وحسابات عالمية', 'رقم بريطاني (+44) لتفعيل Discord ومنصة X', 'رقم بريطاني مستقر (GrizzlySMS) لاستقبال أكواد Discord وX فوراً', 0.85, 1, 1, 'sms', 'ds:16', 'GrizzlySMS'],
+
+      // New SMS Services — 5sim & Vak-SMS (Budget & Fast OTP)
+      ['أرقام اقتصادية وتفعيل سريع', 'رقم كندي (+1) لتفعيل واتساب وتليجرام', 'توفر كبير ووصول سريع للكود عبر مزود 5sim لأكثر من 180 دولة', 0.65, 1, 1, 'sms', 'whatsapp:canada', '5sim'],
+      ['أرقام اقتصادية وتفعيل سريع', 'رقم هولندي (+31) لتفعيل سناب شات وإنستغرام', 'رقم أوروبي نظيف وسريع عبر 5sim لتفعيل سناب شات وإنستغرام', 0.55, 1, 1, 'sms', 'snapchat:netherlands', '5sim'],
+      ['أرقام اقتصادية وتفعيل سريع', 'رقم اقتصادي لتفعيل تيك توك وفيسبوك', 'خيار اقتصادي فوري عبر Vak-SMS لإنشاء وتفعيل حسابات تيك توك وفيسبوك', 0.35, 1, 1, 'sms', 'tk:ru', 'Vak-SMS'],
+      ['أرقام اقتصادية وتفعيل سريع', 'رقم إندونيسي (+62) اقتصادي لتفعيل واتساب', 'أرخص رقم متاح لتفعيل واتساب فوراً عبر Vak-SMS مع استرداد تلقائي', 0.3, 1, 1, 'sms', 'wa:id', 'Vak-SMS'],
+
+      // New SMM Services — Peakerr & SMMKings (YouTube & X / Twitter)
+      ['خدمات يوتيوب ومنصة X (تويتر)', 'مشاهدات يوتيوب حقيقية سريعة [ضمان عدم نقص]', 'مشاهدات عالية الاحتفاظ مع تعويض تلقائي لمدة 30 يوماً عبر Peakerr', 1.35, 100, 100000, 'smm', 'auto:youtube views', 'Peakerr'],
+      ['خدمات يوتيوب ومنصة X (تويتر)', 'مشتركين قناة يوتيوب ثابتين [جودة وكالات]', 'مشتركين حقيقيين بثبات مرتفع ومناسب لتفعيل الربح عبر SMMKings', 6.5, 50, 10000, 'smm', 'auto:youtube subscribers', 'SMMKings'],
+      ['خدمات يوتيوب ومنصة X (تويتر)', 'متابعين منصة X (تويتر) حقيقيين مكس', 'زيادة متابعين منصة X بتسليم تدريجي آمن عبر Peakerr', 2.4, 100, 50000, 'smm', 'auto:twitter followers', 'Peakerr'],
+      ['خدمات يوتيوب ومنصة X (تويتر)', 'لايكات وإعادة تغريد X فورية', 'تعزيز تفاعل التغريدات فوراً وبجودة عالية عبر SMMKings', 0.9, 50, 25000, 'smm', 'auto:twitter likes', 'SMMKings'],
+
+      // New SMM Services — BulkFollows & Peakerr (Facebook, Snapchat & Wholesale Bundles)
+      ['خدمات فيسبوك وسناب شات والجملة', 'متابعين صفحات فيسبوك [جملة اقتصادية]', 'أسعار جملة منافسة لمتابعين صفحات وحسابات فيسبوك عبر BulkFollows', 1.1, 100, 100000, 'smm', 'auto:facebook followers', 'BulkFollows'],
+      ['خدمات فيسبوك وسناب شات والجملة', 'لايكات وتفاعل منشورات فيسبوك سريع', 'تفاعل فوري على منشورات وصور فيسبوك بأسعار جملة عبر BulkFollows', 0.45, 100, 50000, 'smm', 'auto:facebook likes', 'BulkFollows'],
+      ['خدمات فيسبوك وسناب شات والجملة', 'مشاهدات قصص وأضواء سناب شات فورية', 'رفع مشاهدات سناب شات سبوتلايت والقصص بسرعة عالية عبر Peakerr', 1.2, 500, 100000, 'smm', 'auto:snapchat', 'Peakerr'],
+      ['خدمات فيسبوك وسناب شات والجملة', 'باقة مشاهدات ولايكات ريلز إنستغرام [جملة]', 'باقة اقتصادية لتصدر الإكسبلور ورفع مشاهدات الريلز عبر BulkFollows', 0.35, 500, 250000, 'smm', 'auto:instagram reels views', 'BulkFollows'],
     ];
 
-    for (const [catName, name, desc, price, minAmount, maxAmount, apiType] of svcDefs) {
+    for (const [catName, name, desc, price, minAmount, maxAmount, apiType, apiServiceId, providerName] of svcDefs) {
       const catId = catMap.get(catName);
       if (catId !== undefined) {
-        this.addService(catId, name, desc, price, minAmount, maxAmount, apiType);
+        this.addService(catId, name, desc, price, minAmount, maxAmount, apiType, apiServiceId, providerName);
       }
     }
 
@@ -321,6 +383,7 @@ class InMemoryDatabase {
         service_id: svc.id,
         service_name: svc.name,
         api_type: svc.api_type,
+        provider_name: svc.provider_name ?? null,
         target_link: sample.targetLink,
         quantity: sample.quantity,
         cost: sample.cost,
@@ -586,7 +649,8 @@ class InMemoryDatabase {
     minAmount = 1,
     maxAmount = 100000,
     apiType: ServiceApiType = 'manual',
-    apiServiceId: string | null = null
+    apiServiceId: string | null = null,
+    providerName: string | null = null
   ): number {
     const id = this.nextServiceId++;
     this.services.set(id, {
@@ -599,6 +663,7 @@ class InMemoryDatabase {
       max_amount: maxAmount,
       api_type: apiType,
       api_service_id: apiServiceId,
+      provider_name: providerName,
       is_active: true,
     });
     return id;
@@ -613,10 +678,22 @@ class InMemoryDatabase {
 
   updateService(
     serviceId: number,
-    updates: { name?: string; description?: string; price?: number; is_active?: boolean }
+    updates: {
+      category_id?: number;
+      name?: string;
+      description?: string;
+      price?: number;
+      is_active?: boolean;
+      api_type?: ServiceApiType;
+      provider_name?: string | null;
+      api_service_id?: string | null;
+    }
   ): ServiceRecord | null {
     const svc = this.services.get(serviceId);
     if (!svc) return null;
+    if (updates.category_id !== undefined && this.categories.has(updates.category_id)) {
+      svc.category_id = updates.category_id;
+    }
     if (updates.name !== undefined && updates.name.trim()) {
       svc.name = updates.name.trim();
     }
@@ -628,6 +705,19 @@ class InMemoryDatabase {
     }
     if (updates.is_active !== undefined) {
       svc.is_active = Boolean(updates.is_active);
+    }
+    if (
+      updates.api_type === 'sms' ||
+      updates.api_type === 'smm' ||
+      updates.api_type === 'manual'
+    ) {
+      svc.api_type = updates.api_type;
+    }
+    if (updates.provider_name !== undefined) {
+      svc.provider_name = updates.provider_name?.trim() || null;
+    }
+    if (updates.api_service_id !== undefined) {
+      svc.api_service_id = updates.api_service_id?.trim() || null;
     }
     return svc;
   }
@@ -759,6 +849,8 @@ class InMemoryDatabase {
     smsServiceCode?: string | null;
     smsCountryId?: string | null;
     externalOrderId?: string | null;
+    providerId?: string | null;
+    providerName?: string | null;
     serviceNameOverride?: string;
     apiTypeOverride?: ServiceApiType;
   }): OrderRecord | null {
@@ -791,6 +883,8 @@ class InMemoryDatabase {
       sms_service_code: params.smsServiceCode ?? null,
       sms_country_id: params.smsCountryId ?? null,
       external_order_id: params.externalOrderId ?? null,
+      provider_id: params.providerId ?? null,
+      provider_name: params.providerName ?? svc?.provider_name ?? null,
       channel_notified: false,
       channel_notification_error: null,
       channel_message: null,
@@ -981,6 +1075,129 @@ class InMemoryDatabase {
 
   getBroadcastLogs(): BroadcastLogRecord[] {
     return this.broadcastLogs.slice(0, 20);
+  }
+
+  // ---- Custom & System Bot Menu Buttons ----
+  private seedDefaultBotButtons(): void {
+    this.botButtons.clear();
+    const now = new Date().toISOString();
+    for (const def of DEFAULT_BOT_MENU_BUTTONS) {
+      const id = this.nextBotButtonId++;
+      this.botButtons.set(id, {
+        id,
+        ...def,
+        created_at: now,
+      });
+    }
+  }
+
+  getBotButtons(includeInactive = false): BotMenuButtonRecord[] {
+    const all = Array.from(this.botButtons.values());
+    const list = includeInactive ? all : all.filter((b) => b.is_active);
+    return list.sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
+  }
+
+  getBotButtonById(id: number): BotMenuButtonRecord | null {
+    return this.botButtons.get(id) ?? null;
+  }
+
+  addBotButton(params: {
+    label: string;
+    target_type: BotButtonTargetType;
+    target_value: string;
+    row_width?: BotButtonRowWidth;
+    is_active?: boolean;
+  }): BotMenuButtonRecord {
+    const all = this.getBotButtons(true);
+    const maxSort = all.reduce((acc, b) => Math.max(acc, b.sort_order), 0);
+    const id = this.nextBotButtonId++;
+    const record: BotMenuButtonRecord = {
+      id,
+      label: params.label.trim(),
+      target_type: params.target_type,
+      target_value: params.target_value.trim(),
+      row_width: params.row_width === 'half' ? 'half' : 'full',
+      sort_order: maxSort + 10,
+      is_active: params.is_active ?? true,
+      is_system: false,
+      created_at: new Date().toISOString(),
+    };
+    this.botButtons.set(id, record);
+    return record;
+  }
+
+  updateBotButton(
+    id: number,
+    updates: Partial<
+      Pick<BotMenuButtonRecord, 'label' | 'target_type' | 'target_value' | 'row_width' | 'is_active' | 'sort_order'>
+    >
+  ): BotMenuButtonRecord | null {
+    const btn = this.botButtons.get(id);
+    if (!btn) return null;
+    if (updates.label !== undefined && updates.label.trim()) {
+      btn.label = updates.label.trim();
+      // Sync system Hero-SMS / JAP label setting if renamed via button manager
+      if (btn.is_system && btn.target_type === 'builtin') {
+        if (btn.target_value === 'herosms_apps_p_0') {
+          this.settings.set('herosms_section_label', btn.label);
+        } else if (btn.target_value === 'jap_cats_p_0') {
+          this.settings.set('jap_section_label', btn.label);
+        }
+      }
+    }
+    if (updates.target_type !== undefined) {
+      btn.target_type = updates.target_type;
+    }
+    if (updates.target_value !== undefined && updates.target_value.trim()) {
+      btn.target_value = updates.target_value.trim();
+    }
+    if (updates.row_width === 'full' || updates.row_width === 'half') {
+      btn.row_width = updates.row_width;
+    }
+    if (updates.is_active !== undefined) {
+      btn.is_active = Boolean(updates.is_active);
+    }
+    if (updates.sort_order !== undefined && Number.isFinite(updates.sort_order)) {
+      btn.sort_order = updates.sort_order;
+    }
+    return btn;
+  }
+
+  toggleBotButtonVisibility(id: number): BotMenuButtonRecord | null {
+    const btn = this.botButtons.get(id);
+    if (!btn) return null;
+    btn.is_active = !btn.is_active;
+    return btn;
+  }
+
+  moveBotButton(id: number, direction: 'up' | 'down'): BotMenuButtonRecord[] {
+    const ordered = this.getBotButtons(true);
+    const idx = ordered.findIndex((b) => b.id === id);
+    if (idx === -1) return ordered;
+    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (swapIdx < 0 || swapIdx >= ordered.length) return ordered;
+
+    const current = ordered[idx];
+    const neighbor = ordered[swapIdx];
+    const tempSort = current.sort_order;
+    current.sort_order = neighbor.sort_order;
+    neighbor.sort_order = tempSort;
+
+    // Normalize unique sort_order increments so consecutive swaps always work cleanly
+    const reordered = this.getBotButtons(true);
+    reordered.forEach((b, i) => {
+      b.sort_order = (i + 1) * 10;
+    });
+    return reordered;
+  }
+
+  deleteBotButton(id: number): boolean {
+    return this.botButtons.delete(id);
+  }
+
+  resetDefaultBotButtons(): BotMenuButtonRecord[] {
+    this.seedDefaultBotButtons();
+    return this.getBotButtons(true);
   }
 }
 

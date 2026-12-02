@@ -1,0 +1,283 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ADMIN_ID } from '../config.ts';
+import { db } from '../db.ts';
+import { telegramBot, type TelegramApiResponse } from '../telegramBot.ts';
+import {
+  buildTelegramMainMenuKeyboard,
+  DEFAULT_BOT_MENU_BUTTONS,
+  isValidExternalButtonUrl,
+  resolveTelegramInlineButton,
+  validateBotButtonInput,
+} from './botMenuBuilder.ts';
+import { fetchProviderServiceCountries } from './multiProviderCatalogService.ts';
+
+test('validateBotButtonInput enforces safe HTTPS/HTTP URLs and valid service/category/label inputs', () => {
+  assert.equal(isValidExternalButtonUrl('https://t.me/numberservicbot'), true);
+  assert.equal(isValidExternalButtonUrl('http://example.com'), true);
+  assert.equal(isValidExternalButtonUrl('javascript:alert(1)'), false);
+  assert.equal(isValidExternalButtonUrl('data:text/html,<script>'), false);
+  assert.equal(isValidExternalButtonUrl('not-a-url'), false);
+
+  const badUrl = validateBotButtonInput({
+    label: 'رابط خبيث',
+    target_type: 'url',
+    target_value: 'javascript:alert(1)',
+  });
+  assert.equal(badUrl.ok, false);
+
+  const badSvc = validateBotButtonInput({
+    label: 'زر خدمة',
+    target_type: 'service',
+    target_value: 'abc',
+  });
+  assert.equal(badSvc.ok, false);
+
+  const validSvc = validateBotButtonInput({
+    label: '🔥 واتساب أمريكي فوري',
+    target_type: 'service',
+    target_value: '1',
+    row_width: 'half',
+  });
+  assert.equal(validSvc.ok, true);
+  assert.equal(validSvc.normalized?.target_value, '1');
+  assert.equal(validSvc.normalized?.row_width, 'half');
+});
+
+test('buildTelegramMainMenuKeyboard packs full/half rows, maps service/category/url/text targets, and appends admin button only for admin', () => {
+  const buttons = [
+    {
+      id: 1,
+      label: 'زر عريض',
+      target_type: 'service' as const,
+      target_value: '1',
+      row_width: 'full' as const,
+      sort_order: 10,
+      is_active: true,
+      is_system: false,
+      created_at: '',
+    },
+    {
+      id: 2,
+      label: 'نصف 1',
+      target_type: 'category' as const,
+      target_value: '2',
+      row_width: 'half' as const,
+      sort_order: 20,
+      is_active: true,
+      is_system: false,
+      created_at: '',
+    },
+    {
+      id: 3,
+      label: 'نصف 2',
+      target_type: 'url' as const,
+      target_value: 'https://t.me/numberservicbot',
+      row_width: 'half' as const,
+      sort_order: 30,
+      is_active: true,
+      is_system: false,
+      created_at: '',
+    },
+    {
+      id: 4,
+      label: 'زر مخفي',
+      target_type: 'text' as const,
+      target_value: 'مخفي',
+      row_width: 'full' as const,
+      sort_order: 40,
+      is_active: false,
+      is_system: false,
+      created_at: '',
+    },
+  ];
+
+  const userKb = buildTelegramMainMenuKeyboard(buttons, { isAdmin: false });
+  assert.equal(userKb.length, 2);
+  assert.deepEqual(userKb[0], [{ text: 'زر عريض', callback_data: 'svc_1' }]);
+  assert.deepEqual(userKb[1], [
+    { text: 'نصف 1', callback_data: 'cat_2' },
+    { text: 'نصف 2', url: 'https://t.me/numberservicbot' },
+  ]);
+
+  const adminKb = buildTelegramMainMenuKeyboard(buttons, { isAdmin: true });
+  assert.equal(adminKb.length, 3);
+  assert.equal(adminKb[2][0].callback_data, 'admin_dashboard');
+});
+
+test('Telegram /admin can manually add a named button linked to a specific service, see it in /start, rename it, and delete it', async () => {
+  const calls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+  telegramBot.clearConversations();
+  telegramBot.setApiTransport(async (method, payload): Promise<TelegramApiResponse> => {
+    calls.push({ method, payload });
+    if (method === 'getChatMember') return { ok: true, result: { status: 'member' } };
+    return { ok: true, result: { message_id: calls.length } };
+  });
+
+  try {
+    // 1. Open buttons manager
+    await telegramBot.handleUpdate({
+      update_id: 900,
+      callback_query: {
+        id: 'cq_btn_mgr',
+        from: { id: ADMIN_ID, first_name: 'المشرف' },
+        data: 'adm_manage_buttons',
+        message: { message_id: 1, chat: { id: ADMIN_ID } },
+      },
+    });
+
+    // 2. Start adding a new button
+    await telegramBot.handleUpdate({
+      update_id: 901,
+      callback_query: {
+        id: 'cq_btn_add',
+        from: { id: ADMIN_ID, first_name: 'المشرف' },
+        data: 'adm_add_btn_start',
+        message: { message_id: 1, chat: { id: ADMIN_ID } },
+      },
+    });
+
+    // 3. Send button name
+    await telegramBot.handleUpdate({
+      update_id: 902,
+      message: {
+        message_id: 2,
+        chat: { id: ADMIN_ID },
+        from: { id: ADMIN_ID, first_name: 'المشرف' },
+        text: '🔥 واتساب أمريكي مباشر',
+      },
+    });
+
+    // 4. Bind it directly to Service #1
+    await telegramBot.handleUpdate({
+      update_id: 903,
+      callback_query: {
+        id: 'cq_btn_bind',
+        from: { id: ADMIN_ID, first_name: 'المشرف' },
+        data: 'adm_addbtn_bind_svc_1',
+        message: { message_id: 3, chat: { id: ADMIN_ID } },
+      },
+    });
+
+    const created = db
+      .getBotButtons(true)
+      .find((b) => b.label === '🔥 واتساب أمريكي مباشر');
+    assert.ok(created, 'Custom service-linked button should be persisted');
+    assert.equal(created.target_type, 'service');
+    assert.equal(created.target_value, '1');
+
+    // 5. Verify customer /start keyboard now contains the new custom button mapped to svc_1
+    const custId = 888999111;
+    await telegramBot.handleUpdate({
+      update_id: 904,
+      message: {
+        message_id: 4,
+        chat: { id: custId },
+        from: { id: custId, first_name: 'عميل' },
+        text: '/start',
+      },
+    });
+    const startMsg = [...calls]
+      .reverse()
+      .find((c) => c.method === 'sendMessage' && c.payload.chat_id === custId);
+    assert.ok(startMsg);
+    const kb = (
+      startMsg.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard;
+    const flatBtns = kb.flat();
+    const matched = flatBtns.find((b) => b.text === '🔥 واتساب أمريكي مباشر');
+    assert.ok(matched, 'New custom button must appear in customer /start menu');
+    assert.equal(matched.callback_data, 'svc_1');
+
+    // 6. Rename button via Telegram callback
+    await telegramBot.handleUpdate({
+      update_id: 905,
+      callback_query: {
+        id: 'cq_btn_ren',
+        from: { id: ADMIN_ID, first_name: 'المشرف' },
+        data: `adm_btn_rename_${created.id}`,
+        message: { message_id: 3, chat: { id: ADMIN_ID } },
+      },
+    });
+    await telegramBot.handleUpdate({
+      update_id: 906,
+      message: {
+        message_id: 5,
+        chat: { id: ADMIN_ID },
+        from: { id: ADMIN_ID, first_name: 'المشرف' },
+        text: '⚡ تفعيل واتساب VIP',
+      },
+    });
+    assert.equal(db.getBotButtonById(created.id)?.label, '⚡ تفعيل واتساب VIP');
+
+    // 7. Delete button via Telegram callback
+    await telegramBot.handleUpdate({
+      update_id: 907,
+      callback_query: {
+        id: 'cq_btn_del',
+        from: { id: ADMIN_ID, first_name: 'المشرف' },
+        data: `adm_btn_del_${created.id}`,
+        message: { message_id: 3, chat: { id: ADMIN_ID } },
+      },
+    });
+    assert.equal(db.getBotButtonById(created.id), null);
+  } finally {
+    db.resetDefaultBotButtons();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('DEFAULT_BOT_MENU_BUTTONS and provider targets route Grizzly SMS, SMSPool, and SMMKings directly to live catalogs', () => {
+  const builtinTargets = DEFAULT_BOT_MENU_BUTTONS.map((b) => b.target_value);
+  assert.ok(builtinTargets.includes('mp_sms_grizzlysms_p_0'));
+  assert.ok(builtinTargets.includes('mp_sms_smspool_p_0'));
+  assert.ok(builtinTargets.includes('mp_smm_smmkings_cats_p_0'));
+
+  const makeProvBtn = (providerId: string) =>
+    resolveTelegramInlineButton({
+      id: 99,
+      label: providerId,
+      target_type: 'provider',
+      target_value: providerId,
+      row_width: 'half',
+      sort_order: 10,
+      is_active: true,
+      is_system: false,
+      created_at: '',
+    });
+
+  assert.equal(makeProvBtn('grizzlysms')?.callback_data, 'mp_sms_grizzlysms_p_0');
+  assert.equal(makeProvBtn('smspool')?.callback_data, 'mp_sms_smspool_p_0');
+  assert.equal(makeProvBtn('smmkings')?.callback_data, 'mp_smm_smmkings_cats_p_0');
+});
+
+test('fetchProviderServiceCountries parses Grizzly SMS getPrices JSON cleanly even if getCountries returns BAD_ACTION', async () => {
+  const prevKey = process.env.GRIZZLY_SMS_API_KEY;
+  process.env.GRIZZLY_SMS_API_KEY = 'test-grizzly-key';
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('action=getPrices')) {
+      return new Response(
+        JSON.stringify({
+          '187': { wa: { count: 1200, cost: 0.55 } },
+          '16': { wa: { count: 450, cost: 0.42 } },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('BAD_ACTION', { status: 200, headers: { 'Content-Type': 'text/plain' } });
+  };
+
+  try {
+    const res = await fetchProviderServiceCountries('grizzlysms', 'wa', true, mockFetch);
+    assert.equal(res.ok, true);
+    assert.equal(res.countries.length, 2);
+    assert.ok(res.countries.some((c) => c.countryId === '187' && c.count === 1200 && c.sellPrice > 0.55));
+    assert.ok(res.countries.some((c) => c.countryId === '16' && c.count === 450 && c.sellPrice > 0.42));
+  } finally {
+    if (prevKey === undefined) delete process.env.GRIZZLY_SMS_API_KEY;
+    else process.env.GRIZZLY_SMS_API_KEY = prevKey;
+  }
+});

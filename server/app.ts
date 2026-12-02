@@ -3,13 +3,52 @@ import { ADMIN_ID } from './config.ts';
 import { db, type ServiceApiType } from './db.ts';
 import { smsClient } from './services/smsService.ts';
 import { smmClient } from './services/smmService.ts';
-import { cancelHeroSmsOrder, replaceHeroSmsOrderNumber } from './services/smsOrderActions.ts';
+import {
+  cancelHeroSmsOrder,
+  inferSmsCoordsFromName,
+  replaceHeroSmsOrderNumber,
+} from './services/smsOrderActions.ts';
+import {
+  checkProviderBalance,
+  getProviderApiKey,
+  getProviderDefinition,
+  listProviderDirectory,
+  setActivePrimaryProvider,
+  toggleProviderEnabled,
+} from './services/providerRegistry.ts';
+import {
+  fetchAllProvidersCatalogSummary,
+  fetchProviderFullCatalog,
+  fetchProviderServiceCountries,
+  importProviderServicesToBot,
+  importSmsCountryServiceToBot,
+  removeSmsCountryServiceFromBot,
+} from './services/multiProviderCatalogService.ts';
+import {
+  getSmsCountryRule,
+  isCountryVisibleToCustomers,
+  mutateSmsCountryRule,
+  saveSmsCountryRule,
+  type CountryRuleAction,
+  type SmsCountryRuleMode,
+} from './services/smsCountryRules.ts';
+import {
+  checkProviderSmmOrderStatus,
+  checkProviderSmsCode,
+  executeProviderSmmOrder,
+  executeProviderSmsOrder,
+  parseSmsApiServiceId,
+  resolveProviderForOrder,
+  resolveProviderForService,
+} from './services/providerOrderRouter.ts';
+import { validateBotButtonInput } from './services/botMenuBuilder.ts';
 import { telegramBot } from './telegramBot.ts';
 import {
   calculateSmmTotalCost,
   filterHeroApps,
   filterJapServices,
 } from '../src/utils/providerCatalog.ts';
+import { filterAndPaginateCatalog } from '../src/utils/multiProviderCatalog.ts';
 
 export const app = express();
 app.use(express.json({ limit: '2mb' }));
@@ -66,6 +105,7 @@ app.get('/api/bootstrap', (req, res) => {
     paymentMethods: db.getPaymentMethods(),
     requiredChannels: db.getRequiredChannels(),
     settings: db.getAllSettings(),
+    botButtons: db.getBotButtons(false),
     userOrders: db.getUserOrders(currentUser.telegram_id, 25),
     userDeposits: db.getDeposits(currentUser.telegram_id),
     bot: telegramBot.getStatus(),
@@ -129,34 +169,36 @@ app.post('/api/orders', async (req, res) => {
     return;
   }
 
-  // SMS virtual number order flow
+  // SMS virtual number order flow — routed to the service's exact provider API
   if (svc.api_type === 'sms') {
     if (user.balance < svc.price) {
       res.status(400).json({ error: 'رصيدك الحالي أقل من سعر هذه الخدمة. يرجى شحن الرصيد أولاً.' });
       return;
     }
 
-    const svcNameLower = svc.name.toLowerCase();
-    const smsCode = svc.name.includes('تليجرام') || svcNameLower.includes('telegram') ? 'tg' : 'wa';
-    let countryCode = '0';
-    let dialPrefix = '7';
-    if (svc.name.includes('أمريكي') || svcNameLower.includes('usa')) {
-      countryCode = '187';
-      dialPrefix = '1';
-    } else if (svc.name.includes('بريطاني') || svcNameLower.includes('uk')) {
-      countryCode = '16';
-      dialPrefix = '44';
-    }
+    const inferred = inferSmsCoordsFromName(svc.name);
+    const { serviceCode: smsCode, countryId: countryCode } = parseSmsApiServiceId(
+      svc.api_service_id,
+      inferred.smsCode,
+      inferred.countryId
+    );
+    const provider = resolveProviderForService(svc);
+    const providerId = provider?.id ?? 'herosms';
+    const providerName = provider?.name ?? svc.provider_name ?? 'Hero-SMS';
 
     let activationId: string;
     let phoneNumber: string;
     let providerLive = false;
+    let finalSmsCode = smsCode;
+    let finalCountryId = countryCode;
 
-    if (smsClient.isConfigured()) {
+    if (providerId === 'herosms' && smsClient.isConfigured()) {
       const liveRes = await smsClient.getNumberDetailed(smsCode, countryCode);
       if (!liveRes.ok || !liveRes.data) {
         res.status(503).json({
-          error: liveRes.error || 'لا تتوفر أرقام شاغرة لهذه الدولة حالياً في Hero-SMS. لم يتم خصم أي رصيد.',
+          error:
+            liveRes.error ||
+            `لا تتوفر أرقام شاغرة لهذه الدولة حالياً في ${providerName}. لم يتم خصم أي رصيد.`,
         });
         return;
       }
@@ -164,8 +206,24 @@ app.post('/api/orders', async (req, res) => {
       phoneNumber = liveRes.data.phone;
       providerLive = true;
     } else {
-      activationId = `SIM${Math.floor(100000 + Math.random() * 900000)}`;
-      phoneNumber = `${dialPrefix}${Math.floor(2000000000 + Math.random() * 7000000000)}`;
+      const execRes = await executeProviderSmsOrder(providerId, {
+        serviceCode: smsCode,
+        countryId: countryCode,
+        allowSimulationWhenUnconfigured: true,
+      });
+      if (!execRes.ok || !execRes.activationId || !execRes.phoneNumber) {
+        res.status(503).json({
+          error:
+            execRes.error ||
+            `لا تتوفر أرقام شاغرة لهذه الدولة حالياً في ${providerName}. لم يتم خصم أي رصيد.`,
+        });
+        return;
+      }
+      activationId = execRes.activationId;
+      phoneNumber = execRes.phoneNumber;
+      providerLive = execRes.providerLive;
+      finalSmsCode = execRes.smsServiceCode ?? smsCode;
+      finalCountryId = execRes.smsCountryId ?? countryCode;
     }
 
     const order = db.createOrder({
@@ -176,8 +234,10 @@ app.post('/api/orders', async (req, res) => {
       cost: svc.price,
       activationId,
       phoneNumber: `+${phoneNumber}`,
-      smsServiceCode: smsCode,
-      smsCountryId: countryCode,
+      smsServiceCode: finalSmsCode,
+      smsCountryId: finalCountryId,
+      providerId,
+      providerName,
     });
 
     if (!order) {
@@ -224,15 +284,31 @@ app.post('/api/orders', async (req, res) => {
   }
 
   let externalOrderId: string | null = null;
-  if (svc.api_type === 'smm' && smmClient.isConfigured() && svc.api_service_id) {
-    const japRes = await smmClient.addOrderDetailed(svc.api_service_id, cleanTarget, requestedQty);
-    if (!japRes.ok || !japRes.orderId) {
+  let providerId: string | null = null;
+  let providerName: string | null = svc.provider_name ?? null;
+  let providerLive = false;
+
+  if (svc.api_type === 'smm') {
+    const provider = resolveProviderForService(svc);
+    providerId = provider?.id ?? 'jap';
+    providerName = provider?.name ?? svc.provider_name ?? 'JustAnotherPanel';
+
+    const smmRes = await executeProviderSmmOrder(providerId, {
+      apiServiceId: svc.api_service_id,
+      serviceName: svc.name,
+      targetLink: cleanTarget,
+      quantity: requestedQty,
+      allowSimulationWhenUnconfigured: true,
+    });
+
+    if (!smmRes.ok) {
       res.status(502).json({
-        error: japRes.error || 'تعذر تنفيذ الطلب في JustAnotherPanel. لم يتم خصم أي رصيد.',
+        error: smmRes.error || `تعذر تنفيذ الطلب في ${providerName}. لم يتم خصم أي رصيد.`,
       });
       return;
     }
-    externalOrderId = japRes.orderId;
+    externalOrderId = smmRes.externalOrderId ?? null;
+    providerLive = smmRes.providerLive;
   }
 
   const order = db.createOrder({
@@ -242,6 +318,8 @@ app.post('/api/orders', async (req, res) => {
     quantity: requestedQty,
     cost: totalCost,
     externalOrderId,
+    providerId,
+    providerName,
   });
 
   if (!order) {
@@ -253,6 +331,7 @@ app.post('/api/orders', async (req, res) => {
 
   res.status(201).json({
     order: db.getOrderById(order.id) ?? order,
+    providerLive,
     channelNotification,
     remainingBalance: db.getUser(user.telegram_id)?.balance ?? 0,
   });
@@ -275,16 +354,33 @@ app.post('/api/orders/:id/check-sms', async (req, res) => {
     return;
   }
 
-  if (smsClient.isConfigured() && !order.activation_id.startsWith('SIM')) {
-    const statusRes = await smsClient.getStatusAndCode(order.activation_id);
-    if (statusRes.status === 'ok' && statusRes.code) {
-      await smsClient.setStatus(order.activation_id, 6);
-      db.completeSmsOrder(order.id, statusRes.code);
-      res.json({ status: 'ok', code: statusRes.code, order: db.getOrderById(order.id) });
+  const provider = resolveProviderForOrder(order);
+  const providerId = provider?.id ?? 'herosms';
+  const isSimulated = order.activation_id.startsWith('SIM');
+
+  if (!isSimulated) {
+    if (providerId === 'herosms' && smsClient.isConfigured()) {
+      const statusRes = await smsClient.getStatusAndCode(order.activation_id);
+      if (statusRes.status === 'ok' && statusRes.code) {
+        await smsClient.setStatus(order.activation_id, 6);
+        db.completeSmsOrder(order.id, statusRes.code);
+        res.json({ status: 'ok', code: statusRes.code, order: db.getOrderById(order.id) });
+        return;
+      }
+      res.json({ ...statusRes, order });
       return;
     }
-    res.json({ ...statusRes, order });
-    return;
+
+    if (provider && getProviderApiKey(provider)) {
+      const statusRes = await checkProviderSmsCode(provider.id, order.activation_id);
+      if (statusRes.status === 'ok' && statusRes.code) {
+        db.completeSmsOrder(order.id, statusRes.code);
+        res.json({ status: 'ok', code: statusRes.code, order: db.getOrderById(order.id) });
+        return;
+      }
+      res.json({ ...statusRes, order });
+      return;
+    }
   }
 
   const simulatedCode = String(Math.floor(100000 + Math.random() * 900000));
@@ -404,12 +500,14 @@ app.get('/api/admin/overview', (_req, res) => {
     channels: db.getRequiredChannels(),
     publicChannelId: telegramBot.getPublicChannelId(),
     settings: db.getAllSettings(),
+    botButtons: db.getBotButtons(true),
     broadcastLogs: db.getBroadcastLogs(),
     bot: telegramBot.getStatus(),
     providers: {
       heroSmsConfigured: smsClient.isConfigured(),
       japConfigured: smmClient.isConfigured(),
     },
+    providerDirectory: listProviderDirectory(),
   });
 });
 
@@ -483,15 +581,18 @@ app.delete('/api/admin/categories/:id', (req, res) => {
 });
 
 app.post('/api/admin/services', (req, res) => {
-  const { categoryId, name, description, price, minAmount, maxAmount, apiType } = req.body as {
-    categoryId?: number;
-    name?: string;
-    description?: string;
-    price?: number;
-    minAmount?: number;
-    maxAmount?: number;
-    apiType?: ServiceApiType;
-  };
+  const { categoryId, name, description, price, minAmount, maxAmount, apiType, providerName, apiServiceId } =
+    req.body as {
+      categoryId?: number;
+      name?: string;
+      description?: string;
+      price?: number;
+      minAmount?: number;
+      maxAmount?: number;
+      apiType?: ServiceApiType;
+      providerName?: string | null;
+      apiServiceId?: string | null;
+    };
   const catId = Number.parseInt(String(categoryId), 10);
   const parsedPrice = Number.parseFloat(String(price));
   if (!db.getCategoryById(catId) || !name?.trim() || !Number.isFinite(parsedPrice) || parsedPrice < 0) {
@@ -502,24 +603,47 @@ app.post('/api/admin/services', (req, res) => {
     apiType === 'sms' || apiType === 'smm' || apiType === 'manual' ? apiType : 'manual';
   const minAmt = Math.max(1, Number.parseInt(String(minAmount ?? 1), 10) || 1);
   const maxAmt = Math.max(minAmt, Number.parseInt(String(maxAmount ?? minAmt), 10) || minAmt);
+  const defaultProvider =
+    allowedType === 'sms' ? 'Hero-SMS' : allowedType === 'smm' ? 'JustAnotherPanel' : 'تنفيذ مباشر';
+  const resolvedProvider = providerName?.trim() || defaultProvider;
+  const resolvedApiId = apiServiceId?.trim() || null;
 
-  const id = db.addService(catId, name, description || 'تنفيذ فوري', parsedPrice, minAmt, maxAmt, allowedType);
+  const id = db.addService(
+    catId,
+    name,
+    description || 'تنفيذ فوري',
+    parsedPrice,
+    minAmt,
+    maxAmt,
+    allowedType,
+    resolvedApiId,
+    resolvedProvider
+  );
   res.status(201).json({ service: db.getServiceById(id) });
 });
 
 app.patch('/api/admin/services/:id', (req, res) => {
   const id = Number.parseInt(req.params.id, 10);
-  const { name, description, price, is_active } = req.body as {
-    name?: string;
-    description?: string;
-    price?: number;
-    is_active?: boolean;
-  };
+  const { category_id, name, description, price, is_active, api_type, provider_name, api_service_id } =
+    req.body as {
+      category_id?: number;
+      name?: string;
+      description?: string;
+      price?: number;
+      is_active?: boolean;
+      api_type?: ServiceApiType;
+      provider_name?: string | null;
+      api_service_id?: string | null;
+    };
   const updated = db.updateService(id, {
+    category_id: category_id !== undefined ? Number.parseInt(String(category_id), 10) : undefined,
     name,
     description,
     price: price !== undefined ? Number.parseFloat(String(price)) : undefined,
     is_active,
+    api_type,
+    provider_name,
+    api_service_id,
   });
   if (!updated) {
     res.status(404).json({ error: 'الخدمة غير موجودة.' });
@@ -560,6 +684,186 @@ app.delete('/api/admin/services/:id', (req, res) => {
     return;
   }
   res.json({ ok: true });
+});
+
+// ---- Admin Manual Bot Menu Buttons Management ----
+app.get('/api/admin/bot-buttons', (_req, res) => {
+  res.json({ botButtons: db.getBotButtons(true) });
+});
+
+app.post('/api/admin/bot-buttons', (req, res) => {
+  const body = req.body as {
+    label?: string;
+    target_type?: string;
+    target_value?: string;
+    row_width?: string;
+    is_active?: boolean;
+  };
+  const checked = validateBotButtonInput(body);
+  if (!checked.ok || !checked.normalized) {
+    res.status(400).json({ error: checked.error || 'بيانات الزر غير صالحة.' });
+    return;
+  }
+  const norm = checked.normalized;
+  if (norm.target_type === 'service' && !db.getServiceById(Number(norm.target_value))) {
+    res.status(400).json({ error: 'الخدمة المحددة غير موجودة في قاعدة البيانات.' });
+    return;
+  }
+  if (norm.target_type === 'category' && !db.getCategoryById(Number(norm.target_value))) {
+    res.status(400).json({ error: 'القسم المحدد غير موجود في قاعدة البيانات.' });
+    return;
+  }
+  if (norm.target_type === 'provider' && !getProviderDefinition(norm.target_value)) {
+    res.status(400).json({ error: 'مزود الخدمة المحدد غير معروف.' });
+    return;
+  }
+
+  const created = db.addBotButton(norm);
+  res.status(201).json({ button: created, botButtons: db.getBotButtons(true) });
+});
+
+app.post('/api/admin/bot-buttons/batch', (req, res) => {
+  const { buttons } = req.body as {
+    buttons?: Array<{
+      label?: string;
+      target_type?: string;
+      target_value?: string;
+      row_width?: string;
+      is_active?: boolean;
+    }>;
+  };
+  if (!Array.isArray(buttons) || buttons.length === 0) {
+    res.status(400).json({ error: 'يرجى تحديد زر واحد على الأقل للتطبيق.' });
+    return;
+  }
+  if (buttons.length > 40) {
+    res.status(400).json({ error: 'الحد الأقصى للدفعة الواحدة هو 40 زراً.' });
+    return;
+  }
+
+  const existing = db.getBotButtons(true);
+  const existingKeys = new Set(existing.map((b) => `${b.target_type}:${b.target_value.trim()}`));
+  let addedCount = 0;
+  let skippedCount = 0;
+
+  for (const item of buttons) {
+    const checked = validateBotButtonInput(item);
+    if (!checked.ok || !checked.normalized) {
+      skippedCount += 1;
+      continue;
+    }
+    const norm = checked.normalized;
+    const key = `${norm.target_type}:${norm.target_value.trim()}`;
+    if (existingKeys.has(key)) {
+      skippedCount += 1;
+      continue;
+    }
+    if (norm.target_type === 'service' && !db.getServiceById(Number(norm.target_value))) {
+      skippedCount += 1;
+      continue;
+    }
+    if (norm.target_type === 'category' && !db.getCategoryById(Number(norm.target_value))) {
+      skippedCount += 1;
+      continue;
+    }
+    if (norm.target_type === 'provider' && !getProviderDefinition(norm.target_value)) {
+      skippedCount += 1;
+      continue;
+    }
+    db.addBotButton(norm);
+    existingKeys.add(key);
+    addedCount += 1;
+  }
+
+  res.status(201).json({
+    ok: true,
+    addedCount,
+    skippedCount,
+    botButtons: db.getBotButtons(true),
+  });
+});
+
+app.patch('/api/admin/bot-buttons/:id', (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  const existing = db.getBotButtonById(id);
+  if (!existing) {
+    res.status(404).json({ error: 'الزر غير موجود.' });
+    return;
+  }
+  const body = req.body as {
+    label?: string;
+    target_type?: string;
+    target_value?: string;
+    row_width?: string;
+    is_active?: boolean;
+  };
+  const merged = {
+    label: body.label ?? existing.label,
+    target_type: body.target_type ?? existing.target_type,
+    target_value: body.target_value ?? existing.target_value,
+    row_width: body.row_width ?? existing.row_width,
+    is_active: body.is_active ?? existing.is_active,
+  };
+  const checked = validateBotButtonInput(merged);
+  if (!checked.ok || !checked.normalized) {
+    res.status(400).json({ error: checked.error || 'بيانات تحديث الزر غير صالحة.' });
+    return;
+  }
+  const norm = checked.normalized;
+  if (norm.target_type === 'service' && !db.getServiceById(Number(norm.target_value))) {
+    res.status(400).json({ error: 'الخدمة المحددة غير موجودة.' });
+    return;
+  }
+  if (norm.target_type === 'category' && !db.getCategoryById(Number(norm.target_value))) {
+    res.status(400).json({ error: 'القسم المحدد غير موجود.' });
+    return;
+  }
+  if (norm.target_type === 'provider' && !getProviderDefinition(norm.target_value)) {
+    res.status(400).json({ error: 'مزود الخدمة المحدد غير معروف.' });
+    return;
+  }
+
+  const updated = db.updateBotButton(id, norm);
+  res.json({ button: updated, botButtons: db.getBotButtons(true) });
+});
+
+app.post('/api/admin/bot-buttons/:id/toggle', (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  const updated = db.toggleBotButtonVisibility(id);
+  if (!updated) {
+    res.status(404).json({ error: 'الزر غير موجود.' });
+    return;
+  }
+  res.json({ button: updated, botButtons: db.getBotButtons(true) });
+});
+
+app.post('/api/admin/bot-buttons/:id/move', (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  const { direction } = req.body as { direction?: string };
+  if (direction !== 'up' && direction !== 'down') {
+    res.status(400).json({ error: 'اتجاه التحريك غير صالح (up أو down).' });
+    return;
+  }
+  if (!db.getBotButtonById(id)) {
+    res.status(404).json({ error: 'الزر غير موجود.' });
+    return;
+  }
+  const botButtons = db.moveBotButton(id, direction);
+  res.json({ botButtons });
+});
+
+app.delete('/api/admin/bot-buttons/:id', (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  if (!db.deleteBotButton(id)) {
+    res.status(404).json({ error: 'الزر غير موجود.' });
+    return;
+  }
+  res.json({ ok: true, botButtons: db.getBotButtons(true) });
+});
+
+app.post('/api/admin/bot-buttons/reset-defaults', (_req, res) => {
+  const botButtons = db.resetDefaultBotButtons();
+  res.json({ ok: true, botButtons });
 });
 
 app.put('/api/admin/payment-methods/:key', (req, res) => {
@@ -679,12 +983,12 @@ app.post('/api/admin/broadcast', async (req, res) => {
 });
 
 app.post('/api/admin/providers/herosms/balance', async (_req, res) => {
-  const result = await smsClient.getBalance();
+  const result = await checkProviderBalance('herosms');
   res.json(result);
 });
 
 app.post('/api/admin/providers/jap/balance', async (_req, res) => {
-  const result = await smmClient.getBalance();
+  const result = await checkProviderBalance('jap');
   res.json(result);
 });
 
@@ -713,13 +1017,20 @@ app.get('/api/providers/herosms/apps', async (req, res) => {
 app.get('/api/providers/herosms/countries', async (req, res) => {
   const serviceCode = String(req.query.service ?? '').trim().toLowerCase();
   const forceRefresh = req.query.refresh === '1';
+  const includeHidden = req.query.includeHidden === '1';
   if (!serviceCode) {
     res.status(400).json({ ok: false, countries: [], error: 'يرجى تحديد كود البرنامج أولاً.' });
     return;
   }
   const result = await smsClient.getCountriesForService(serviceCode, forceRefresh);
+  const rule = getSmsCountryRule('herosms', serviceCode);
+  const filtered = includeHidden
+    ? result.countries
+    : result.countries.filter((c) => isCountryVisibleToCustomers(c.countryId, rule));
   res.json({
     ...result,
+    countries: filtered,
+    countryRule: rule,
     serviceCode,
     marginPercent: smsClient.getProfitMargin(),
   });
@@ -794,6 +1105,8 @@ app.post('/api/providers/herosms/order', async (req, res) => {
     phoneNumber: `+${liveRes.data.phone}`,
     smsServiceCode: cleanCode,
     smsCountryId: cleanCountry,
+    providerId: 'herosms',
+    providerName: smsClient.getActiveProviderName(),
   });
 
   if (!order) {
@@ -903,6 +1216,8 @@ app.post('/api/providers/jap/order', async (req, res) => {
     quantity: parsedQty,
     cost: totalCost,
     externalOrderId: japRes.orderId,
+    providerId: 'jap',
+    providerName: smmClient.getActiveProviderName(),
   });
 
   if (!order) {
@@ -923,12 +1238,20 @@ app.post('/api/orders/:id/check-smm', async (req, res) => {
   const orderId = Number.parseInt(req.params.id, 10);
   const order = db.getOrderById(orderId);
   if (!order || !order.external_order_id) {
-    res.status(404).json({ error: 'هذا الطلب غير مرتبط بمعرف طلب خارجي في JustAnotherPanel.' });
+    res.status(404).json({ error: 'هذا الطلب غير مرتبط بمعرف طلب خارجي لدى مزود السوشيال.' });
     return;
   }
-  const statusRes = await smmClient.getOrderStatus(order.external_order_id);
+  const provider = resolveProviderForOrder(order);
+  const providerId = provider?.id ?? 'jap';
+  const statusRes =
+    providerId === 'jap'
+      ? await smmClient.getOrderStatus(order.external_order_id)
+      : await checkProviderSmmOrderStatus(providerId, order.external_order_id);
+
   if (!statusRes.ok) {
-    res.status(502).json({ error: statusRes.error || 'تعذر فحص حالة الطلب من JustAnotherPanel.' });
+    res.status(502).json({
+      error: statusRes.error || `تعذر فحص حالة الطلب من ${provider?.name ?? 'مزود السوشيال'}.`,
+    });
     return;
   }
 
@@ -977,3 +1300,380 @@ app.post('/api/admin/providers/sync', async (req, res) => {
     },
   });
 });
+
+// ---- Multi-Provider Directory, Live Balance Check, Activation & Toggle ----
+app.get('/api/admin/providers', (_req, res) => {
+  res.json({ providers: listProviderDirectory() });
+});
+
+app.post('/api/admin/providers/:id/balance', async (req, res) => {
+  const providerId = String(req.params.id ?? '').trim().toLowerCase();
+  const result = await checkProviderBalance(providerId);
+  res.json(result);
+});
+
+app.post('/api/admin/providers/:id/activate', (req, res) => {
+  const providerId = String(req.params.id ?? '').trim().toLowerCase();
+  const result = setActivePrimaryProvider(providerId);
+  if (!result.ok) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+  if (result.provider.category === 'sms') {
+    smsClient.clearCache();
+  } else {
+    smmClient.clearCache();
+  }
+  res.json({
+    ok: true,
+    provider: result.provider,
+    providerDirectory: listProviderDirectory(),
+  });
+});
+
+app.post('/api/admin/providers/:id/toggle', (req, res) => {
+  const providerId = String(req.params.id ?? '').trim().toLowerCase();
+  const updated = toggleProviderEnabled(providerId);
+  if (!updated) {
+    res.status(404).json({ error: 'المزود غير موجود.' });
+    return;
+  }
+  res.json({
+    ok: true,
+    provider: updated,
+    providerDirectory: listProviderDirectory(),
+  });
+});
+
+// ---- Unified Multi-Provider Live API Catalogs (All 9 API-Linked Websites) ----
+app.get('/api/providers/catalog-summary', async (req, res) => {
+  const forceRefresh = req.query.refresh === '1';
+  const summary = await fetchAllProvidersCatalogSummary(forceRefresh);
+  const totalLiveServices = summary.reduce((acc, s) => acc + s.totalServices, 0);
+  res.json({ ok: true, totalLiveServices, providers: summary });
+});
+
+app.get('/api/providers/catalog/:providerId', async (req, res) => {
+  const providerId = String(req.params.providerId ?? '').trim().toLowerCase();
+  const category = String(req.query.category ?? 'all');
+  const q = String(req.query.q ?? '');
+  const forceRefresh = req.query.refresh === '1';
+  const page = Math.max(1, Number.parseInt(String(req.query.page ?? '1'), 10) || 1);
+  const limit = Math.min(100, Math.max(10, Number.parseInt(String(req.query.limit ?? '24'), 10) || 24));
+
+  const catalog = await fetchProviderFullCatalog(providerId, forceRefresh);
+  const paged = filterAndPaginateCatalog(catalog.items, { category, q, page, limit });
+
+  res.json({
+    ok: catalog.ok,
+    providerId: catalog.providerId,
+    providerName: catalog.providerName,
+    categoryType: catalog.categoryType,
+    configured: catalog.configured,
+    publicCatalogAvailable: catalog.publicCatalogAvailable,
+    envVar: catalog.envVar,
+    marginPercent: catalog.marginPercent,
+    error: catalog.error,
+    ...paged,
+  });
+});
+
+app.get('/api/providers/catalog/:providerId/countries', async (req, res) => {
+  const providerId = String(req.params.providerId ?? '').trim().toLowerCase();
+  const serviceId = String(req.query.service ?? '').trim();
+  const forceRefresh = req.query.refresh === '1';
+  const includeHidden = req.query.includeHidden === '1';
+
+  const result = await fetchProviderServiceCountries(
+    providerId,
+    serviceId,
+    forceRefresh,
+    fetch,
+    includeHidden
+  );
+  res.json({
+    ...result,
+    providerId,
+    serviceId,
+  });
+});
+
+app.post('/api/providers/catalog/:providerId/order', async (req, res) => {
+  const providerId = String(req.params.providerId ?? '').trim().toLowerCase();
+  const def = getProviderDefinition(providerId);
+  if (!def) {
+    res.status(404).json({ error: 'المزود غير معروف.' });
+    return;
+  }
+
+  const { userId, serviceId, serviceName, countryId, countryName, targetLink, quantity, unitPrice } =
+    req.body as {
+      userId?: number;
+      serviceId?: string;
+      serviceName?: string;
+      countryId?: string;
+      countryName?: string;
+      targetLink?: string;
+      quantity?: number;
+      unitPrice?: number;
+    };
+
+  const uid = resolveUserId(userId);
+  const user = db.getUser(uid);
+  if (!user) {
+    res.status(404).json({ error: 'المستخدم غير موجود.' });
+    return;
+  }
+  if (user.is_banned) {
+    res.status(403).json({ error: 'تم حظر هذا الحساب من تنفيذ الطلبات.' });
+    return;
+  }
+
+  const cleanServiceId = String(serviceId ?? '').trim();
+  const cleanServiceName = String(serviceName ?? cleanServiceId).trim();
+  if (!cleanServiceId || !cleanServiceName) {
+    res.status(400).json({ error: 'يرجى تحديد الخدمة المطلوبة.' });
+    return;
+  }
+
+  const safePrice = Math.max(0.05, Number(unitPrice) || 0.5);
+
+  if (def.category === 'sms') {
+    if (user.balance < safePrice) {
+      res.status(400).json({
+        error: `رصيدك غير كافٍ! سعر الرقم $${safePrice.toFixed(2)} ورصيدك $${user.balance.toFixed(2)}.`,
+      });
+      return;
+    }
+
+    const inferred = inferSmsCoordsFromName(`${cleanServiceName} ${countryName ?? ''}`);
+    const resolvedCountryId = String(countryId ?? '').trim() || inferred.countryId;
+
+    if (uid !== ADMIN_ID) {
+      const countryRule = getSmsCountryRule(def.id, cleanServiceId);
+      if (!isCountryVisibleToCustomers(resolvedCountryId, countryRule)) {
+        res.status(403).json({
+          error: 'هذه الدولة غير مفعّلة حالياً من قبل الإدارة لهذا التطبيق.',
+        });
+        return;
+      }
+    }
+
+    const execRes = await executeProviderSmsOrder(def.id, {
+      serviceCode: cleanServiceId.toLowerCase(),
+      countryId: resolvedCountryId,
+      allowSimulationWhenUnconfigured: true,
+    });
+    if (!execRes.ok || !execRes.activationId || !execRes.phoneNumber) {
+      res.status(502).json({
+        error: execRes.error || `تعذر حجز الرقم من ${def.name} حالياً. لم يتم خصم أي رصيد.`,
+      });
+      return;
+    }
+
+    const label = countryName
+      ? `[${def.name}] رقم ${cleanServiceName} — ${countryName}`
+      : `[${def.name}] رقم ${cleanServiceName}`;
+
+    const order = db.createOrder({
+      userId: user.telegram_id,
+      serviceId: 0,
+      serviceNameOverride: label,
+      apiTypeOverride: 'sms',
+      targetLink: `+${execRes.phoneNumber} (Act: ${execRes.activationId})`,
+      quantity: 1,
+      cost: safePrice,
+      activationId: execRes.activationId,
+      phoneNumber: `+${execRes.phoneNumber}`,
+      smsServiceCode: execRes.smsServiceCode ?? cleanServiceId.toLowerCase(),
+      smsCountryId: execRes.smsCountryId ?? resolvedCountryId,
+      providerId: def.id,
+      providerName: def.name,
+    });
+    if (!order) {
+      res.status(400).json({ error: 'فشل إنشاء الطلب بسبب عدم كفاية الرصيد.' });
+      return;
+    }
+    const channelNotification = await telegramBot.notifyPublicChannelOfPurchase(order);
+    res.status(201).json({
+      order: db.getOrderById(order.id) ?? order,
+      providerLive: execRes.providerLive,
+      channelNotification,
+      remainingBalance: db.getUser(user.telegram_id)?.balance ?? 0,
+    });
+    return;
+  }
+
+  // SMM direct order (real API v2 execution across JAP, Peakerr, SMMKings, BulkFollows)
+  const cleanTarget = String(targetLink ?? '').trim();
+  if (!cleanTarget) {
+    res.status(400).json({ error: 'يرجى إدخال الرابط أو الحساب المستهدف.' });
+    return;
+  }
+  const parsedQty = Math.max(1, Number.parseInt(String(quantity ?? 100), 10) || 100);
+  const totalCost = Math.max(0.01, Number(((safePrice / 1000) * parsedQty).toFixed(2)));
+  if (user.balance < totalCost) {
+    res.status(400).json({
+      error: `رصيدك غير كافٍ! التكلفة المطلوبة $${totalCost.toFixed(2)} ورصيدك $${user.balance.toFixed(2)}.`,
+    });
+    return;
+  }
+
+  const smmRes = await executeProviderSmmOrder(def.id, {
+    apiServiceId: cleanServiceId,
+    serviceName: cleanServiceName,
+    targetLink: cleanTarget,
+    quantity: parsedQty,
+    allowSimulationWhenUnconfigured: true,
+  });
+  if (!smmRes.ok) {
+    res.status(502).json({
+      error: smmRes.error || `تعذر إرسال الطلب إلى ${def.name}. لم يتم خصم أي رصيد.`,
+    });
+    return;
+  }
+
+  const order = db.createOrder({
+    userId: user.telegram_id,
+    serviceId: 0,
+    serviceNameOverride: `[${def.name} #${cleanServiceId}] ${cleanServiceName}`,
+    apiTypeOverride: 'smm',
+    targetLink: cleanTarget,
+    quantity: parsedQty,
+    cost: totalCost,
+    externalOrderId: smmRes.externalOrderId ?? null,
+    providerId: def.id,
+    providerName: def.name,
+  });
+  if (!order) {
+    res.status(400).json({ error: 'فشل تسجيل الطلب.' });
+    return;
+  }
+  const channelNotification = await telegramBot.notifyPublicChannelOfPurchase(order);
+  res.status(201).json({
+    order: db.getOrderById(order.id) ?? order,
+    providerLive: smmRes.providerLive,
+    externalOrderId: smmRes.externalOrderId ?? null,
+    channelNotification,
+    remainingBalance: db.getUser(user.telegram_id)?.balance ?? 0,
+  });
+});
+
+app.post('/api/admin/providers/catalog/:providerId/import', async (req, res) => {
+  const providerId = String(req.params.providerId ?? '').trim().toLowerCase();
+  const { items, importTopCount } = (req.body ?? {}) as {
+    items?: Array<{ id: string; name: string; category?: string; price: number; min?: number; max?: number }>;
+    importTopCount?: number;
+  };
+
+  let targetItems = items;
+  if ((!targetItems || targetItems.length === 0) && importTopCount && importTopCount > 0) {
+    const catalog = await fetchProviderFullCatalog(providerId, false);
+    if (!catalog.ok || catalog.items.length === 0) {
+      res.status(400).json({ error: catalog.error || 'لا توجد خدمات متاحة للاستيراد من هذا المزود حالياً.' });
+      return;
+    }
+    const count = Math.min(50, Math.max(1, Number.parseInt(String(importTopCount), 10) || 15));
+    targetItems = catalog.items.slice(0, count).map((it) => ({
+      id: it.id,
+      name: it.name,
+      category: it.category,
+      price: it.sellPrice > 0 ? it.sellPrice : 0.65,
+      min: it.min,
+      max: it.max,
+    }));
+  }
+
+  const result = importProviderServicesToBot(providerId, targetItems ?? []);
+  if (!result.ok) {
+    res.status(400).json({ error: result.error || 'تعذر استيراد الخدمات.' });
+    return;
+  }
+  res.status(201).json(result);
+});
+
+app.put('/api/admin/providers/catalog/:providerId/country-rules', (req, res) => {
+  const providerId = String(req.params.providerId ?? '').trim().toLowerCase();
+  const def = getProviderDefinition(providerId);
+  if (!def || def.category !== 'sms') {
+    res.status(404).json({ error: 'مزود الأرقام غير معروف.' });
+    return;
+  }
+
+  const { serviceId, action, countryId, mode } = (req.body ?? {}) as {
+    serviceId?: string;
+    action?: CountryRuleAction;
+    countryId?: string;
+    mode?: SmsCountryRuleMode;
+  };
+  const cleanSvc = String(serviceId ?? '').trim().toLowerCase();
+  if (!cleanSvc) {
+    res.status(400).json({ error: 'يرجى تحديد التطبيق (serviceId).' });
+    return;
+  }
+
+  const allowedActions: CountryRuleAction[] = [
+    'set_mode',
+    'allow',
+    'allow_only_this',
+    'remove',
+    'restore',
+    'reset',
+  ];
+  const safeAction: CountryRuleAction =
+    action && allowedActions.includes(action) ? action : 'set_mode';
+
+  const current = getSmsCountryRule(def.id, cleanSvc);
+  const next = mutateSmsCountryRule(current, {
+    action: safeAction,
+    countryId,
+    mode,
+  });
+  const saved = saveSmsCountryRule(def.id, cleanSvc, next);
+  res.json({ ok: true, providerId: def.id, serviceId: cleanSvc, countryRule: saved });
+});
+
+app.post('/api/admin/providers/catalog/:providerId/import-country', (req, res) => {
+  const providerId = String(req.params.providerId ?? '').trim().toLowerCase();
+  const { serviceId, serviceName, countryId, countryName, price, customName, categoryId } = (req.body ??
+    {}) as {
+    serviceId?: string;
+    serviceName?: string;
+    countryId?: string;
+    countryName?: string;
+    price?: number;
+    customName?: string;
+    categoryId?: number;
+  };
+
+  const result = importSmsCountryServiceToBot(providerId, {
+    serviceId: String(serviceId ?? ''),
+    serviceName: String(serviceName ?? ''),
+    countryId: String(countryId ?? ''),
+    countryName: String(countryName ?? ''),
+    price: Number(price),
+    customName,
+    categoryId: categoryId !== undefined ? Number(categoryId) : undefined,
+  });
+  if (!result.ok) {
+    res.status(400).json({ error: result.error || 'تعذر إضافة الخدمة.' });
+    return;
+  }
+  res.status(201).json(result);
+});
+
+app.delete('/api/admin/providers/catalog/:providerId/import-country', (req, res) => {
+  const providerId = String(req.params.providerId ?? '').trim().toLowerCase();
+  const serviceId = String(req.query.serviceId ?? req.body?.serviceId ?? '').trim();
+  const countryId = String(req.query.countryId ?? req.body?.countryId ?? '').trim();
+
+  const result = removeSmsCountryServiceFromBot(providerId, serviceId, countryId);
+  if (!result.ok) {
+    res.status(404).json({ error: result.error || 'تعذر إزالة الخدمة.' });
+    return;
+  }
+  res.json(result);
+});
+
+
+

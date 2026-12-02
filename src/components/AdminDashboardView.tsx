@@ -16,26 +16,48 @@ import {
   Save,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   Users,
+  Wand2,
   X,
 } from 'lucide-react';
 import { api } from '../api';
 import type { AdminOverviewData, ServiceApiType } from '../types';
+import type { NotifyFn } from '../utils/toastQueue';
 import AdminAnalyticsChart from './AdminAnalyticsChart';
+import BotBuilderStudio from './BotBuilderStudio';
+import { BotButtonsManager } from './BotButtonsManager';
+import ProviderHubSection from './ProviderHubSection';
 import TransactionHistoryTable from './TransactionHistoryTable';
 
-type AdminTab = 'transactions' | 'deposits' | 'catalog' | 'users' | 'texts' | 'channels' | 'providers';
+export type AdminTab =
+  | 'studio'
+  | 'transactions'
+  | 'deposits'
+  | 'catalog'
+  | 'buttons'
+  | 'users'
+  | 'texts'
+  | 'channels'
+  | 'providers';
 
 interface Props {
   onRefreshParent: () => Promise<void>;
-  onNotify: (msg: string, type?: 'success' | 'error') => void;
+  onNotify: NotifyFn;
+  initialTab?: AdminTab;
 }
 
-export default function AdminDashboardView({ onRefreshParent, onNotify }: Props) {
+export default function AdminDashboardView({ onRefreshParent, onNotify, initialTab }: Props) {
   const [overview, setOverview] = useState<AdminOverviewData | null>(null);
-  const [tab, setTab] = useState<AdminTab>('transactions');
+  const [tab, setTab] = useState<AdminTab>(initialTab ?? 'studio');
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (initialTab) {
+      setTab(initialTab);
+    }
+  }, [initialTab]);
 
   // Category & Service form states
   const [catName, setCatName] = useState('');
@@ -48,9 +70,16 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
     description: '',
   });
   const [editingSvcId, setEditingSvcId] = useState<number | null>(null);
-  const [editSvcDraft, setEditSvcDraft] = useState<{ name: string; description: string }>({
+  const [editSvcDraft, setEditSvcDraft] = useState<{
+    name: string;
+    description: string;
+    provider_name: string;
+    api_service_id: string;
+  }>({
     name: '',
     description: '',
+    provider_name: '',
+    api_service_id: '',
   });
   const [svcCatId, setSvcCatId] = useState<string>('');
   const [svcName, setSvcName] = useState('');
@@ -59,6 +88,8 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
   const [svcMin, setSvcMin] = useState('1');
   const [svcMax, setSvcMax] = useState('1');
   const [svcType, setSvcType] = useState<ServiceApiType>('manual');
+  const [svcProviderName, setSvcProviderName] = useState('تنفيذ مباشر');
+  const [svcApiId, setSvcApiId] = useState('');
   const [priceDrafts, setPriceDrafts] = useState<Record<number, string>>({});
 
   // Users balance/search states
@@ -76,17 +107,8 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
   const [chanLink, setChanLink] = useState('https://t.me/');
   const [broadcastMsg, setBroadcastMsg] = useState('');
 
-  // Provider balance & catalog sync results
-  const [heroSmsResult, setHeroSmsResult] = useState<string | null>(null);
-  const [japResult, setJapResult] = useState<string | null>(null);
+  // Provider hub profit margin
   const [profitMarginDraft, setProfitMarginDraft] = useState('20');
-  const [syncingProviders, setSyncingProviders] = useState(false);
-  const [syncSummary, setSyncSummary] = useState<{
-    heroApps: number;
-    heroCountries: number;
-    japServices: number;
-    japCategories: number;
-  } | null>(null);
 
   const loadOverview = async () => {
     setLoading(true);
@@ -145,9 +167,11 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
   });
 
   const tabs: Array<{ id: AdminTab; label: string; icon: typeof CreditCard }> = [
+    { id: 'studio', label: 'استوديو الخدمات والدول والأزرار', icon: Wand2 },
     { id: 'transactions', label: `سجل العمليات (${overview.orders.length})`, icon: History },
     { id: 'deposits', label: `الإيداعات (${overview.stats.pending_deposits})`, icon: CreditCard },
     { id: 'catalog', label: 'الأقسام والخدمات', icon: FolderPlus },
+    { id: 'buttons', label: `أزرار البوت (${overview.botButtons?.length ?? 0})`, icon: SlidersHorizontal },
     { id: 'users', label: 'المستخدمون والأرصدة', icon: Users },
     { id: 'texts', label: 'النصوص وطرق الدفع', icon: MessageSquareText },
     { id: 'channels', label: 'القنوات والإذاعة', icon: Megaphone },
@@ -211,17 +235,44 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
         })}
       </div>
 
+      {/* TAB: WEB CONTROL PANEL STUDIO */}
+      {tab === 'studio' && (
+        <BotBuilderStudio
+          categories={overview.categories}
+          services={overview.services}
+          botButtons={overview.botButtons ?? []}
+          providers={overview.providerDirectory ?? []}
+          settings={overview.settings}
+          botUsername={overview.bot?.username || 'numberservicbot'}
+          onRefresh={syncAll}
+          onNotify={onNotify}
+        />
+      )}
+
       {/* TAB: TRANSACTION HISTORY */}
       {tab === 'transactions' && (
         <TransactionHistoryTable
           orders={overview.orders}
           publicChannelId={overview.publicChannelId}
           onRefresh={syncAll}
+          onNotify={onNotify}
           onSavePublicChannelId={async (channelId) => {
             await api.updateSettings({ public_channel_id: channelId });
             await syncAll();
             onNotify(`تم تحديث القناة العامة لإشعارات الشراء إلى ${channelId}.`);
           }}
+        />
+      )}
+
+      {/* TAB: BOT MENU BUTTONS MANAGER */}
+      {tab === 'buttons' && (
+        <BotButtonsManager
+          buttons={overview.botButtons ?? []}
+          services={overview.services}
+          categories={overview.categories}
+          providers={overview.providerDirectory ?? []}
+          onRefresh={syncAll}
+          onNotify={onNotify}
         />
       )}
 
@@ -285,7 +336,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
                             try {
                               await api.rejectDeposit(dep.id);
                               await syncAll();
-                              onNotify(`تم رفض طلب الشحن #${dep.id}.`);
+                              onNotify(`تم رفض طلب الشحن #${dep.id}.`, 'warning', { title: 'تم رفض الطلب' });
                             } catch (err) {
                               onNotify(err instanceof Error ? err.message : 'فشل الرفض.', 'error');
                             }
@@ -504,7 +555,11 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
                           onClick={async () => {
                             await api.toggleCategoryVisibility(c.id);
                             await syncAll();
-                            onNotify(c.is_active ? 'تم إخفاء القسم عن المستخدمين.' : 'تم إظهار القسم للمستخدمين.');
+                            onNotify(
+                              c.is_active ? 'تم إخفاء القسم عن المستخدمين.' : 'تم إظهار القسم للمستخدمين.',
+                              c.is_active ? 'info' : 'success',
+                              { title: c.is_active ? 'تم الإخفاء' : 'تم الإظهار' }
+                            );
                           }}
                           className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold ${
                             c.is_active
@@ -615,11 +670,14 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
                     minAmount: Number.parseInt(svcMin, 10) || 1,
                     maxAmount: Number.parseInt(svcMax, 10) || 1,
                     apiType: svcType,
+                    providerName: svcProviderName,
+                    apiServiceId: svcType === 'manual' ? null : svcApiId.trim() || null,
                   });
                   setSvcName('');
                   setSvcDesc('');
+                  setSvcApiId('');
                   await syncAll();
-                  onNotify('تمت إضافة الخدمة الجديدة.');
+                  onNotify('تمت إضافة الخدمة الجديدة وربطها بالمزود.');
                 } catch (err) {
                   onNotify(err instanceof Error ? err.message : 'تعذر إضافة الخدمة.', 'error');
                 }
@@ -640,14 +698,55 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
                 </select>
                 <select
                   value={svcType}
-                  onChange={(e) => setSvcType(e.target.value as ServiceApiType)}
+                  onChange={(e) => {
+                    const nextType = e.target.value as ServiceApiType;
+                    setSvcType(nextType);
+                    if (nextType === 'sms') setSvcProviderName('Hero-SMS');
+                    else if (nextType === 'smm') setSvcProviderName('JustAnotherPanel');
+                    else setSvcProviderName('تنفيذ مباشر');
+                  }}
                   className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                 >
                   <option value="manual">تنفيذ يدوي/مباشر (manual)</option>
-                  <option value="sms">رقم افتراضي Hero-SMS (sms)</option>
-                  <option value="smm">سوشيال JAP (smm)</option>
+                  <option value="sms">رقم افتراضي API (sms)</option>
+                  <option value="smm">سوشيال ميديا API (smm)</option>
                 </select>
               </div>
+              {svcType !== 'manual' && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <select
+                    aria-label="المزود المرتبط بالخدمة"
+                    value={svcProviderName}
+                    onChange={(e) => setSvcProviderName(e.target.value)}
+                    className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  >
+                    {svcType === 'sms' ? (
+                      <>
+                        <option value="Hero-SMS">Hero-SMS (API)</option>
+                        <option value="GrizzlySMS">GrizzlySMS (API)</option>
+                        <option value="5sim">5sim (API)</option>
+                        <option value="SMSPool">SMSPool (API)</option>
+                        <option value="Vak-SMS">Vak-SMS (API)</option>
+                      </>
+                    ) : (
+                      <>
+                        <option value="JustAnotherPanel">JustAnotherPanel (API v2)</option>
+                        <option value="SMMKings">SMMKings (API v2)</option>
+                        <option value="BulkFollows">BulkFollows (API v2)</option>
+                        <option value="Peakerr">Peakerr (API v2)</option>
+                      </>
+                    )}
+                  </select>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    placeholder={svcType === 'sms' ? 'كود API (مثل: wa:187 أو go:43)' : 'رقم خدمة API (مثل: 7677)'}
+                    value={svcApiId}
+                    onChange={(e) => setSvcApiId(e.target.value)}
+                    className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white placeholder:text-slate-500"
+                  />
+                </div>
+              )}
               <input
                 type="text"
                 required
@@ -707,6 +806,14 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
             <div className="space-y-2">
               {overview.services.map((s) => {
                 const isEditingSvc = editingSvcId === s.id;
+                const matchedProv =
+                  s.api_type !== 'manual'
+                    ? overview.providerDirectory.find(
+                        (p) =>
+                          p.name.toLowerCase().includes((s.provider_name || '').toLowerCase()) ||
+                          (s.provider_name || '').toLowerCase().includes(p.id)
+                      )
+                    : undefined;
                 return (
                   <div
                     key={s.id}
@@ -716,8 +823,8 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
                         : 'border-rose-500/30 bg-rose-950/10 opacity-85'
                     }`}
                   >
-                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                      <div>
+                    <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                      <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-white">
                           <span>
                             {s.category_icon} {s.name}
@@ -731,13 +838,40 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
                           >
                             {s.is_active ? 'ظاهرة' : 'مخفية'}
                           </span>
+                          {matchedProv && (
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                                matchedProv.configured
+                                  ? 'bg-sky-500/15 text-sky-300'
+                                  : 'bg-amber-500/15 text-amber-300'
+                              }`}
+                            >
+                              {matchedProv.configured ? 'API متصل' : `بانتظار ${matchedProv.envVar}`}
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-slate-400">
                           {s.category_name} • النوع: <span className="font-mono text-sky-400">{s.api_type}</span>
+                          {s.provider_name ? (
+                            <>
+                              {' '}
+                              • المزود:{' '}
+                              <span className="font-semibold text-emerald-300">{s.provider_name}</span>
+                            </>
+                          ) : null}
+                          {s.api_service_id ? (
+                            <>
+                              {' '}
+                              • كود API:{' '}
+                              <span className="font-mono text-slate-300" dir="ltr">
+                                {s.api_service_id}
+                              </span>
+                            </>
+                          ) : null}
                           {s.description ? ` • ${s.description}` : ''}
                         </div>
                       </div>
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex shrink-0 flex-wrap items-center gap-2">
                         <button
                           type="button"
                           onClick={async () => {
@@ -761,12 +895,17 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
                               setEditingSvcId(null);
                             } else {
                               setEditingSvcId(s.id);
-                              setEditSvcDraft({ name: s.name, description: s.description || '' });
+                              setEditSvcDraft({
+                                name: s.name,
+                                description: s.description || '',
+                                provider_name: s.provider_name || '',
+                                api_service_id: s.api_service_id || '',
+                              });
                             }
                           }}
                           className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-sky-300 hover:bg-slate-700"
                         >
-                          <Pencil className="h-3.5 w-3.5" /> تعديل النص
+                          <Pencil className="h-3.5 w-3.5" /> تعديل والربط
                         </button>
                         <input
                           type="number"
@@ -817,6 +956,44 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
                           placeholder="وصف / نص الخدمة..."
                           className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
                         />
+                        {s.api_type !== 'manual' && (
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            <select
+                              value={editSvcDraft.provider_name}
+                              onChange={(e) =>
+                                setEditSvcDraft((p) => ({ ...p, provider_name: e.target.value }))
+                              }
+                              className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+                            >
+                              {s.api_type === 'sms' ? (
+                                <>
+                                  <option value="Hero-SMS">Hero-SMS</option>
+                                  <option value="GrizzlySMS">GrizzlySMS</option>
+                                  <option value="5sim">5sim</option>
+                                  <option value="SMSPool">SMSPool</option>
+                                  <option value="Vak-SMS">Vak-SMS</option>
+                                </>
+                              ) : (
+                                <>
+                                  <option value="JustAnotherPanel">JustAnotherPanel</option>
+                                  <option value="SMMKings">SMMKings</option>
+                                  <option value="BulkFollows">BulkFollows</option>
+                                  <option value="Peakerr">Peakerr</option>
+                                </>
+                              )}
+                            </select>
+                            <input
+                              type="text"
+                              dir="ltr"
+                              value={editSvcDraft.api_service_id}
+                              onChange={(e) =>
+                                setEditSvcDraft((p) => ({ ...p, api_service_id: e.target.value }))
+                              }
+                              placeholder="كود API (مثل: wa:187 أو 7677)"
+                              className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-xs text-white"
+                            />
+                          </div>
+                        )}
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
@@ -824,7 +1001,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
                               await api.updateService(s.id, editSvcDraft);
                               setEditingSvcId(null);
                               await syncAll();
-                              onNotify('تم تحديث اسم ووصف الخدمة بنجاح.');
+                              onNotify('تم تحديث بيانات وربط الخدمة بنجاح.');
                             }}
                             className="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400"
                           >
@@ -943,7 +1120,11 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
                     onClick={async () => {
                       await api.toggleUserBan(u.telegram_id);
                       await syncAll();
-                      onNotify(u.is_banned ? 'تم فك حظر المستخدم.' : 'تم حظر المستخدم.');
+                      onNotify(
+                        u.is_banned ? 'تم فك حظر المستخدم.' : 'تم حظر المستخدم.',
+                        u.is_banned ? 'success' : 'warning',
+                        { title: u.is_banned ? 'تم فك الحظر' : 'تم حظر الحساب' }
+                      );
                     }}
                     className={`flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold ${
                       u.is_banned
@@ -1160,168 +1341,15 @@ export default function AdminDashboardView({ onRefreshParent, onNotify }: Props)
 
       {/* TAB: PROVIDERS */}
       {tab === 'providers' && (
-        <div className="space-y-6">
-          {/* Unified Live Catalog Sync & Profit Margin Bar */}
-          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <h3 className="text-base font-bold text-white">
-                  مزامنة جميع خدمات وبرمجيات Hero-SMS و JustAnotherPanel
-                </h3>
-                <p className="mt-1 text-xs text-slate-400">
-                  يتم ربط جميع برمجيات ودول Hero-SMS وجميع أقسام وخدمات JustAnotherPanel مباشرة مع البوت والمتجر
-                  تلقائياً مع إضافة نسبة الربح المحددة أدناه.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <label className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-950 px-3 py-1.5 text-xs text-slate-300">
-                  <span>هامش الربح (%):</span>
-                  <input
-                    type="number"
-                    min="0"
-                    max="500"
-                    step="1"
-                    value={profitMarginDraft}
-                    onChange={(e) => setProfitMarginDraft(e.target.value)}
-                    className="w-16 bg-transparent font-mono font-bold text-emerald-400 focus:outline-none"
-                    dir="ltr"
-                  />
-                </label>
-                <button
-                  type="button"
-                  disabled={syncingProviders}
-                  onClick={async () => {
-                    setSyncingProviders(true);
-                    try {
-                      const res = await api.syncProviders(Number.parseFloat(profitMarginDraft));
-                      setSyncSummary({
-                        heroApps: res.heroSms.appsCount,
-                        heroCountries: res.heroSms.countriesCount,
-                        japServices: res.jap.servicesCount,
-                        japCategories: res.jap.categoriesCount,
-                      });
-                      await syncAll();
-                      onNotify(
-                        `تمت المزامنة: ${res.heroSms.appsCount} برنامج في Hero-SMS و ${res.jap.servicesCount} خدمة في JustAnotherPanel.`
-                      );
-                    } catch (err) {
-                      onNotify(err instanceof Error ? err.message : 'تعذرت المزامنة.', 'error');
-                    } finally {
-                      setSyncingProviders(false);
-                    }
-                  }}
-                  className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${syncingProviders ? 'animate-spin' : ''}`} />
-                  <span>{syncingProviders ? 'جاري المزامنة...' : 'مزامنة الكتالوج الكامل الآن'}</span>
-                </button>
-              </div>
-            </div>
-
-            {syncSummary && (
-              <div className="grid gap-3 border-t border-slate-800 pt-4 sm:grid-cols-4">
-                <div className="rounded-xl border border-slate-800 bg-slate-950 p-3">
-                  <div className="text-[11px] text-slate-400">برمجيات Hero-SMS المتصلة</div>
-                  <div className="mt-1 font-mono text-lg font-bold tabular-nums text-sky-400">
-                    {syncSummary.heroApps.toLocaleString()}
-                  </div>
-                </div>
-                <div className="rounded-xl border border-slate-800 bg-slate-950 p-3">
-                  <div className="text-[11px] text-slate-400">دول Hero-SMS المدعومة</div>
-                  <div className="mt-1 font-mono text-lg font-bold tabular-nums text-emerald-400">
-                    {syncSummary.heroCountries.toLocaleString()}
-                  </div>
-                </div>
-                <div className="rounded-xl border border-slate-800 bg-slate-950 p-3">
-                  <div className="text-[11px] text-slate-400">خدمات JustAnotherPanel</div>
-                  <div className="mt-1 font-mono text-lg font-bold tabular-nums text-emerald-400">
-                    {syncSummary.japServices.toLocaleString()}
-                  </div>
-                </div>
-                <div className="rounded-xl border border-slate-800 bg-slate-950 p-3">
-                  <div className="text-[11px] text-slate-400">أقسام JustAnotherPanel</div>
-                  <div className="mt-1 font-mono text-lg font-bold tabular-nums text-amber-400">
-                    {syncSummary.japCategories.toLocaleString()}
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="grid gap-6 md:grid-cols-2">
-            <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
-              <div className="flex items-center justify-between">
-                <h3 className="text-base font-bold text-white">Hero-SMS (جميع البرمجيات والأرقام)</h3>
-                <span
-                  className={`rounded-md px-2.5 py-0.5 text-xs font-semibold ${
-                    overview.providers.heroSmsConfigured
-                      ? 'bg-emerald-500/15 text-emerald-300'
-                      : 'bg-amber-500/15 text-amber-300'
-                  }`}
-                >
-                  {overview.providers.heroSmsConfigured ? 'متصل ومفعّل' : 'غير مضبوط'}
-                </span>
-              </div>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                يقرأ السيرفر المتغير <code className="font-mono text-sky-300">HERO_SMS_API_KEY</code> بأمان ويجلب
-                جميع البرمجيات والدول والأسعار المباشرة من{' '}
-                <code className="font-mono">hero-sms.com/stubs/handler_api.php</code>.
-              </p>
-              <button
-                type="button"
-                onClick={async () => {
-                  const res = await api.checkHeroSmsBalance();
-                  setHeroSmsResult(
-                    res.ok ? `الرصيد المتاح: $${res.balance?.toFixed(2)}` : res.error || 'تعذر الفحص'
-                  );
-                }}
-                className="rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400"
-              >
-                فحص رصيد Hero-SMS
-              </button>
-              {heroSmsResult && (
-                <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-200">
-                  {heroSmsResult}
-                </div>
-              )}
-            </div>
-
-            <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
-              <div className="flex items-center justify-between">
-                <h3 className="text-base font-bold text-white">JustAnotherPanel (جميع خدمات SMM)</h3>
-                <span
-                  className={`rounded-md px-2.5 py-0.5 text-xs font-semibold ${
-                    overview.providers.japConfigured
-                      ? 'bg-emerald-500/15 text-emerald-300'
-                      : 'bg-amber-500/15 text-amber-300'
-                  }`}
-                >
-                  {overview.providers.japConfigured ? 'متصل ومفعّل' : 'غير مضبوط'}
-                </span>
-              </div>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                يقرأ السيرفر المتغير <code className="font-mono text-sky-300">JAP_API_KEY</code> بأمان ويجلب جميع
-                أقسام وخدمات السوشيال ميديا وتنفيذها المباشر عبر{' '}
-                <code className="font-mono">justanotherpanel.com/api/v2</code>.
-              </p>
-              <button
-                type="button"
-                onClick={async () => {
-                  const res = await api.checkJapBalance();
-                  setJapResult(res.ok ? `الرصيد المتاح: $${res.balance?.toFixed(2)}` : res.error || 'تعذر الفحص');
-                }}
-                className="rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400"
-              >
-                فحص رصيد JustAnotherPanel
-              </button>
-              {japResult && (
-                <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-200">
-                  {japResult}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <ProviderHubSection
+          providers={overview.providerDirectory ?? []}
+          adminUserId={overview.users[0]?.telegram_id ?? 1}
+          adminBalance={overview.users[0]?.balance ?? 0}
+          profitMarginDraft={profitMarginDraft}
+          onProfitMarginChange={setProfitMarginDraft}
+          onSyncComplete={syncAll}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

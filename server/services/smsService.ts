@@ -1,5 +1,6 @@
 import { HERO_SMS_API_KEY, isPlaceholderValue } from '../config.ts';
 import { db } from '../db.ts';
+import { getActivePrimaryProvider, getProviderApiKey } from './providerRegistry.ts';
 import {
   parseHeroCountries,
   parseHeroServiceCountries,
@@ -32,16 +33,25 @@ export interface HeroSmsCodeStatus {
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
 class HeroSMSClient {
-  private readonly baseUrl = 'https://hero-sms.com/stubs/handler_api.php';
-
   private appsCache: { data: HeroAppItem[]; fetchedAt: number } | null = null;
   private countriesCache: { data: Map<string, HeroCountryItem>; fetchedAt: number } | null = null;
   private pricesCache = new Map<string, { raw: unknown; fetchedAt: number }>();
 
+  get baseUrl(): string {
+    return getActivePrimaryProvider('sms').endpointUrl;
+  }
+
+  getActiveProviderName(): string {
+    return getActivePrimaryProvider('sms').name;
+  }
+
   getApiKey(): string {
-    const dbKey = db.getSetting('herosms_api_key', '').trim();
-    if (dbKey && !isPlaceholderValue(dbKey)) return dbKey;
-    if (HERO_SMS_API_KEY && !isPlaceholderValue(HERO_SMS_API_KEY)) return HERO_SMS_API_KEY;
+    const active = getActivePrimaryProvider('sms');
+    const resolved = getProviderApiKey(active);
+    if (resolved) return resolved;
+    if (active.id === 'herosms' && HERO_SMS_API_KEY && !isPlaceholderValue(HERO_SMS_API_KEY)) {
+      return HERO_SMS_API_KEY;
+    }
     return '';
   }
 

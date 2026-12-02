@@ -5,8 +5,37 @@ import { smsClient } from './services/smsService.ts';
 import { smmClient } from './services/smmService.ts';
 import {
   cancelHeroSmsOrder,
+  inferSmsCoordsFromName,
   replaceHeroSmsOrderNumber,
 } from './services/smsOrderActions.ts';
+import {
+  checkProviderSmmOrderStatus,
+  checkProviderSmsCode,
+  executeProviderSmmOrder,
+  executeProviderSmsOrder,
+  parseSmsApiServiceId,
+  resolveProviderForOrder,
+  resolveProviderForService,
+} from './services/providerOrderRouter.ts';
+import {
+  getProviderDefinition,
+  isProviderConfigured,
+  PROVIDER_REGISTRY,
+} from './services/providerRegistry.ts';
+import {
+  fetchAllProvidersCatalogSummary,
+  fetchProviderFullCatalog,
+  fetchProviderServiceCountries,
+} from './services/multiProviderCatalogService.ts';
+import {
+  getSmsCountryRule,
+  isCountryVisibleToCustomers,
+} from './services/smsCountryRules.ts';
+import {
+  buildTelegramMainMenuKeyboard,
+  isValidExternalButtonUrl,
+  type BotMenuButtonRecord,
+} from './services/botMenuBuilder.ts';
 import {
   calculateSmmTotalCost,
   filterHeroApps,
@@ -106,7 +135,17 @@ type ConversationState =
   | { type: 'herosms_search' }
   | { type: 'jap_search' }
   | { type: 'jap_order_link'; japServiceId: string }
-  | { type: 'jap_order_qty'; japServiceId: string; targetLink: string };
+  | { type: 'jap_order_qty'; japServiceId: string; targetLink: string }
+  | { type: 'mp_sms_search'; providerId: string }
+  | { type: 'mp_smm_search'; providerId: string }
+  | { type: 'mp_smm_link'; providerId: string; serviceId: string }
+  | { type: 'mp_smm_qty'; providerId: string; serviceId: string; targetLink: string }
+  | { type: 'adm_add_btn_label' }
+  | { type: 'adm_add_btn_text'; label: string }
+  | { type: 'adm_add_btn_url'; label: string }
+  | { type: 'adm_btn_rename'; btnId: number }
+  | { type: 'adm_btn_edit_text'; btnId: number }
+  | { type: 'adm_btn_edit_url'; btnId: number };
 
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -121,6 +160,7 @@ class TelegramBotBridge {
     number,
     { catId: number; name: string; price: number; description: string }
   >();
+  private pendingNewButtonLabel = new Map<number, string>();
   private channelCache = new Map<number, Map<string, number>>();
   private customTransport: TelegramTransport | null = null;
 
@@ -444,33 +484,18 @@ class TelegramBotBridge {
     const heroLabel = db.getSetting('herosms_section_label', '📱 جميع برمجيات Hero-SMS');
     const japLabel = db.getSetting('jap_section_label', '🚀 جميع خدمات JAP');
 
-    const kb: InlineKeyboard = [
-      [{ text: '🛍️ تصفح الأقسام والخدمات', callback_data: 'categories_menu' }],
-    ];
-    const providerRow: Array<{ text: string; callback_data: string }> = [];
-    if (showHero) providerRow.push({ text: heroLabel, callback_data: 'herosms_apps_p_0' });
-    if (showJap) providerRow.push({ text: japLabel, callback_data: 'jap_cats_p_0' });
-    if (providerRow.length > 0) kb.push(providerRow);
-
-    kb.push(
-      [
-        { text: '💳 شحن الرصيد', callback_data: 'deposit_menu' },
-        { text: '👤 حسابي ومحفظتي', callback_data: 'my_profile' },
-      ],
-      [
-        { text: '📦 طلباتي الأخيرة', callback_data: 'my_orders' },
-        { text: '👥 رابط الإحالة والأرباح', callback_data: 'my_referral' },
-      ],
-      [{ text: '💬 الدعم الفني والاستفسارات', callback_data: 'contact_support' }]
-    );
-    if (userId === ADMIN_ID) {
-      kb.push([{ text: '⚙️ لوحة تحكم الإدارة (Admin)', callback_data: 'admin_dashboard' }]);
-    }
-    return kb;
+    return buildTelegramMainMenuKeyboard(db.getBotButtons(false), {
+      isAdmin: userId === ADMIN_ID,
+      showHero,
+      showJap,
+      heroLabel,
+      japLabel,
+    });
   }
 
   private getAdminDashboardKeyboard(): InlineKeyboard {
     return [
+      [{ text: '🎛️ إدارة أزرار البوت (إضافة / حذف / ربط خدمة)', callback_data: 'adm_manage_buttons' }],
       [
         { text: '📁 إدارة الأقسام', callback_data: 'adm_manage_cats' },
         { text: '🏷️ إدارة الخدمات والأسعار', callback_data: 'adm_manage_services' },
@@ -869,6 +894,12 @@ class TelegramBotBridge {
       if (showJap) providerRow.push({ text: japLabel, callback_data: 'jap_cats_p_0' });
       if (providerRow.length > 0) kb.push(providerRow);
 
+      kb.push([
+        { text: '🐻 برمجيات Grizzly SMS', callback_data: 'mp_sms_grizzlysms_p_0' },
+        { text: '🛡️ برمجيات SMSPool', callback_data: 'mp_sms_smspool_p_0' },
+      ]);
+      kb.push([{ text: '👑 جميع خدمات SMMKings', callback_data: 'mp_smm_smmkings_cats_p_0' }]);
+
       kb.push(
         ...categories.map((c) => [{ text: `${c.icon} ${c.name}`, callback_data: `cat_${c.id}` }]),
         [{ text: '🔙 العودة للقائمة الرئيسية', callback_data: 'main_menu' }]
@@ -879,6 +910,242 @@ class TelegramBotBridge {
           ? '\n\n⚠️ لا توجد أقسام ظاهرة حالياً.'
           : '';
       await this.editMessage(chatId, msgId, `${menuHeader}${emptyNote}`, kb, 'Markdown');
+      return;
+    }
+
+    if (data === 'all_api_providers') {
+      await this.answerCallback(cq.id, 'جاري جلب حالة المزودين...');
+      const summary = await fetchAllProvidersCatalogSummary(false);
+      const total = summary.reduce((acc, s) => acc + s.totalServices, 0);
+      let text =
+        '🌐 *المواقع والمزودين المرتبطين عبر API*\n' +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        `📊 *إجمالي الخدمات الحية:* \`${total.toLocaleString()}\` خدمة\n\n`;
+      for (const p of summary) {
+        const icon = p.category === 'sms' ? '📱' : '🚀';
+        const status =
+          p.configured
+            ? `✅ متصل (${p.totalServices.toLocaleString()} خدمة)`
+            : p.publicCatalogAvailable
+              ? `🌐 كتالوج عام (${p.totalServices.toLocaleString()} خدمة)`
+              : '⏳ بانتظار المفتاح';
+        text += `${icon} *${p.providerName}:* ${status}\n`;
+      }
+      text += '\n💡 اضغط على أي مزود أدناه لتصفح جميع برمجياته وخدماته الحية والطلب مباشرة عبر API:';
+      await this.editMessage(
+        chatId,
+        msgId,
+        text,
+        [
+          [
+            { text: '🐻 برمجيات Grizzly SMS', callback_data: 'mp_sms_grizzlysms_p_0' },
+            { text: '🛡️ برمجيات SMSPool', callback_data: 'mp_sms_smspool_p_0' },
+          ],
+          [
+            { text: '👑 جميع خدمات SMMKings', callback_data: 'mp_smm_smmkings_cats_p_0' },
+            { text: '🌐 برمجيات 5sim', callback_data: 'mp_sms_fivesim_p_0' },
+          ],
+          [
+            { text: '📱 برمجيات Hero-SMS', callback_data: 'herosms_apps_p_0' },
+            { text: '🚀 خدمات JAP', callback_data: 'jap_cats_p_0' },
+          ],
+          [{ text: '🛍️ تصفح أقسام البوت', callback_data: 'categories_menu' }],
+          [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu' }],
+        ],
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('custom_btn_')) {
+      const btnId = Number.parseInt(data.replace('custom_btn_', ''), 10);
+      const btn = db.getBotButtonById(btnId);
+      if (!btn || !btn.is_active) {
+        await this.answerCallback(cq.id, '⚠️ هذا الزر غير متاح حالياً.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      await this.editMessage(
+        chatId,
+        msgId,
+        `*${btn.label}*\n━━━━━━━━━━━━━━━━━━\n${btn.target_value}`,
+        [[{ text: '🔙 العودة للقائمة الرئيسية', callback_data: 'main_menu' }]],
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('prov_open_')) {
+      const provId = data.replace('prov_open_', '').trim().toLowerCase();
+      const provDef = getProviderDefinition(provId);
+      if (!provDef) {
+        await this.answerCallback(cq.id, '⚠️ المزود غير موجود.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      if (provDef.id === 'herosms') {
+        await this.showHeroSmsAppsPage(chatId, msgId, 0, '');
+        return;
+      }
+      if (provDef.id === 'jap') {
+        await this.showJapCategoriesPage(chatId, msgId, 0);
+        return;
+      }
+      if (provDef.category === 'sms') {
+        await this.showMultiProviderSmsAppsPage(chatId, msgId, provDef.id, 0, '');
+        return;
+      }
+      await this.showMultiProviderSmmCategoriesPage(chatId, msgId, provDef.id, 0);
+      return;
+    }
+
+    // ---- LIVE MULTI-PROVIDER SMS (Grizzly SMS, SMSPool, 5sim, VAK-SMS) ----
+    if (data.startsWith('mp_sms_s_')) {
+      const provId = data.replace('mp_sms_s_', '').trim().toLowerCase();
+      const provDef = getProviderDefinition(provId);
+      if (!provDef || provDef.category !== 'sms') {
+        await this.answerCallback(cq.id, '⚠️ مزود الأرقام غير موجود.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      this.conversations.set(from.id, { type: 'mp_sms_search', providerId: provDef.id });
+      await this.sendMessage(
+        chatId,
+        `🔍 *البحث في جميع برمجيات ${provDef.name}:*\nأرسل اسم البرنامج بالعربي أو الإنجليزي (مثلاً: واتساب، تليجرام، Google، OpenAI، Uber، PayPal)\n\nللإلغاء أرسل /cancel`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('mp_sms_a_')) {
+      const rest = data.replace('mp_sms_a_', '');
+      const [provId, appId, pageRaw] = rest.split('|');
+      if (!provId || !appId) {
+        await this.answerCallback(cq.id, '⚠️ بيانات البرنامج غير مكتملة.', true);
+        return;
+      }
+      await this.answerCallback(cq.id, 'جاري جلب الدول والأسعار الحية...');
+      const page = Math.max(0, Number.parseInt(pageRaw || '0', 10) || 0);
+      await this.showMultiProviderSmsCountriesPage(chatId, msgId, provId, appId, page);
+      return;
+    }
+
+    if (data.startsWith('mp_sms_b_')) {
+      const rest = data.replace('mp_sms_b_', '');
+      const [provId, appId, countryId] = rest.split('|');
+      if (!provId || !appId || !countryId) {
+        await this.answerCallback(cq.id, '⚠️ بيانات الشراء غير مكتملة.', true);
+        return;
+      }
+      await this.answerCallback(cq.id, 'جاري حجز الرقم الفوري عبر API...');
+      await this.buyLiveMultiProviderSmsNumber(chatId, from, provId, appId, countryId);
+      return;
+    }
+
+    if (data.startsWith('mp_sms_')) {
+      const rest = data.replace('mp_sms_', '');
+      const [provId, pageRaw] = rest.split('_p_');
+      const provDef = getProviderDefinition((provId || '').trim().toLowerCase());
+      if (!provDef || provDef.category !== 'sms') {
+        await this.answerCallback(cq.id, '⚠️ مزود الأرقام غير مدعوم.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      const page = Math.max(0, Number.parseInt(pageRaw || '0', 10) || 0);
+      await this.showMultiProviderSmsAppsPage(chatId, msgId, provDef.id, page, '');
+      return;
+    }
+
+    // ---- LIVE MULTI-PROVIDER SMM (SMMKings, BulkFollows, Peakerr) ----
+    if (data.startsWith('mp_smm_s_')) {
+      const provId = data.replace('mp_smm_s_', '').trim().toLowerCase();
+      const provDef = getProviderDefinition(provId);
+      if (!provDef || provDef.category !== 'smm') {
+        await this.answerCallback(cq.id, '⚠️ مزود السوشيال غير موجود.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      this.conversations.set(from.id, { type: 'mp_smm_search', providerId: provDef.id });
+      await this.sendMessage(
+        chatId,
+        `🔍 *البحث في جميع خدمات ${provDef.name}:*\nأرسل كلمة البحث أو رقم الخدمة (مثلاً: Instagram Followers أو TikTok Views أو YouTube أو 7677)\n\nللإلغاء أرسل /cancel`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('mp_smm_c_')) {
+      const rest = data.replace('mp_smm_c_', '');
+      const [provId, catIdxRaw, pageRaw] = rest.split('|');
+      if (!provId) {
+        await this.answerCallback(cq.id, '⚠️ بيانات القسم غير مكتملة.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      const catIdx = Math.max(0, Number.parseInt(catIdxRaw || '0', 10) || 0);
+      const page = Math.max(0, Number.parseInt(pageRaw || '0', 10) || 0);
+      await this.showMultiProviderSmmCategoryServicesPage(chatId, msgId, provId, catIdx, page);
+      return;
+    }
+
+    if (data.startsWith('mp_smm_v_')) {
+      const rest = data.replace('mp_smm_v_', '');
+      const [provId, svcId] = rest.split('|');
+      if (!provId || !svcId) {
+        await this.answerCallback(cq.id, '⚠️ بيانات الخدمة غير مكتملة.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      await this.showMultiProviderSmmServiceDetails(chatId, msgId, provId, svcId);
+      return;
+    }
+
+    if (data.startsWith('mp_smm_o_')) {
+      const rest = data.replace('mp_smm_o_', '');
+      const [provId, svcId] = rest.split('|');
+      const provDef = getProviderDefinition((provId || '').trim().toLowerCase());
+      if (!provDef || provDef.category !== 'smm' || !svcId) {
+        await this.answerCallback(cq.id, '⚠️ بيانات الخدمة غير مكتملة.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      const catalog = await fetchProviderFullCatalog(provDef.id, false);
+      const svc = catalog.items.find((s) => s.id === svcId);
+      if (!svc) {
+        await this.sendMessage(chatId, `⚠️ تعذر العثور على هذه الخدمة في ${provDef.name}.`);
+        return;
+      }
+      this.conversations.set(from.id, {
+        type: 'mp_smm_link',
+        providerId: provDef.id,
+        serviceId: svc.id,
+      });
+      await this.sendMessage(
+        chatId,
+        `👑 *طلب خدمة ${provDef.name} #${svc.id}*\n` +
+          `🏷️ ${svc.name}\n` +
+          `💵 السعر لكل 1000: \`$${svc.sellPrice.toFixed(2)}\`\n` +
+          `📊 الحد: من \`${svc.min ?? 10}\` إلى \`${svc.max ?? 100000}\`\n\n` +
+          '🎯 *أرسل الآن الرابط أو المعرف المستهدف:*\n⚠️ للإلغاء أرسل /cancel',
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('mp_smm_')) {
+      const rest = data.replace('mp_smm_', '');
+      const [provId, pageRaw] = rest.split('_cats_p_');
+      const provDef = getProviderDefinition((provId || '').trim().toLowerCase());
+      if (!provDef || provDef.category !== 'smm') {
+        await this.answerCallback(cq.id, '⚠️ مزود السوشيال غير مدعوم.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      const page = Math.max(0, Number.parseInt(pageRaw || '0', 10) || 0);
+      await this.showMultiProviderSmmCategoriesPage(chatId, msgId, provDef.id, page);
       return;
     }
 
@@ -1008,10 +1275,16 @@ class TelegramBotBridge {
       const orderId = Number.parseInt(data.replace('check_smm_', ''), 10);
       const order = db.getOrderById(orderId);
       if (!order || !order.external_order_id) {
-        await this.sendMessage(chatId, '⚠️ هذا الطلب غير مرتبط بـ JustAnotherPanel.');
+        await this.sendMessage(chatId, '⚠️ هذا الطلب غير مرتبط بمزود سوشيال ميديا خارجي.');
         return;
       }
-      const statusRes = await smmClient.getOrderStatus(order.external_order_id);
+      const provider = resolveProviderForOrder(order);
+      const providerId = provider?.id ?? 'jap';
+      const providerName = provider?.name ?? order.provider_name ?? 'JustAnotherPanel';
+      const statusRes =
+        providerId === 'jap'
+          ? await smmClient.getOrderStatus(order.external_order_id)
+          : await checkProviderSmmOrderStatus(providerId, order.external_order_id);
       if (!statusRes.ok) {
         await this.sendMessage(chatId, `⚠️ ${statusRes.error || 'تعذر فحص حالة الطلب.'}`);
         return;
@@ -1021,7 +1294,7 @@ class TelegramBotBridge {
       else if (remote.includes('cancel')) db.updateOrderStatus(order.id, 'cancelled');
       await this.sendMessage(
         chatId,
-        `🔄 *تحديث حالة طلب JAP #${order.external_order_id}:*\n` +
+        `🔄 *تحديث حالة طلب ${providerName} #${order.external_order_id}:*\n` +
           `📌 الحالة: \`${statusRes.status || 'غير معروفة'}\`\n` +
           `📉 المتبقي: \`${statusRes.remains ?? '-'}\`\n` +
           `🎯 عدد البداية: \`${statusRes.startCount ?? '-'}\``,
@@ -1066,9 +1339,16 @@ class TelegramBotBridge {
         return;
       }
       await this.answerCallback(cq.id);
+      const linkedProvider = resolveProviderForService(svc);
+      const providerLine = linkedProvider
+        ? `🔌 *المزود (API):* ${linkedProvider.name}${svc.api_service_id ? ` (\`${svc.api_service_id}\`)` : ''}\n`
+        : svc.provider_name
+          ? `🔌 *المزود:* ${svc.provider_name}\n`
+          : '';
       let text =
         `🏷️ *الخدمة:* ${svc.name}\n` +
         '━━━━━━━━━━━━━━━━━━\n' +
+        providerLine +
         `📝 *الوصف:* ${svc.description || 'تنفيذ تلقائي وسريع'}\n` +
         `💰 *السعر:* \`$${svc.price.toFixed(2)}\`\n` +
         `📊 *الحد الأدنى / الأقصى:* \`${svc.min_amount}\` — \`${svc.max_amount}\`\n` +
@@ -1103,39 +1383,70 @@ class TelegramBotBridge {
       }
 
       if (svc.api_type === 'sms') {
-        if (!smsClient.isConfigured()) {
-          await this.sendMessage(
-            chatId,
-            '⚠️ مزود خدمة الأرقام (Hero-SMS) قيد التجهيز من قبل الإدارة حالياً.\nيرجى التواصل مع الدعم الفني أو المحاولة لاحقاً.'
-          );
-          return;
-        }
-        const lower = svc.name.toLowerCase();
-        const smsCode = svc.name.includes('تليجرام') || lower.includes('telegram') ? 'tg' : 'wa';
-        let countryCode = '0';
-        if (svc.name.includes('أمريكي') || lower.includes('usa')) countryCode = '187';
-        else if (svc.name.includes('بريطاني') || lower.includes('uk')) countryCode = '16';
+        const provider = resolveProviderForService(svc);
+        const providerId = provider?.id ?? 'herosms';
+        const providerName = provider?.name ?? svc.provider_name ?? 'Hero-SMS';
+        const inferred = inferSmsCoordsFromName(svc.name);
+        const { serviceCode: smsCode, countryId: countryCode } = parseSmsApiServiceId(
+          svc.api_service_id,
+          inferred.smsCode,
+          inferred.countryId
+        );
 
-        const numberRes = await smsClient.getNumberDetailed(smsCode, countryCode);
-        if (!numberRes.ok || !numberRes.data) {
-          await this.sendMessage(
-            chatId,
-            `⚠️ ${numberRes.error || 'لا تتوفر أرقام شاغرة لهذه الدولة حالياً في Hero-SMS.'}\nلم يتم خصم أي رصيد من حسابك.`
-          );
-          return;
+        let activationId: string;
+        let phoneNumber: string;
+        let finalSmsCode = smsCode;
+        let finalCountryId = countryCode;
+
+        if (providerId === 'herosms') {
+          if (!smsClient.isConfigured()) {
+            await this.sendMessage(
+              chatId,
+              `⚠️ مزود خدمة الأرقام (${providerName}) قيد التجهيز من قبل الإدارة حالياً.\nيرجى التواصل مع الدعم الفني أو المحاولة لاحقاً.`
+            );
+            return;
+          }
+          const numberRes = await smsClient.getNumberDetailed(smsCode, countryCode);
+          if (!numberRes.ok || !numberRes.data) {
+            await this.sendMessage(
+              chatId,
+              `⚠️ ${numberRes.error || `لا تتوفر أرقام شاغرة لهذه الدولة حالياً في ${providerName}.`}\nلم يتم خصم أي رصيد من حسابك.`
+            );
+            return;
+          }
+          activationId = numberRes.data.id;
+          phoneNumber = numberRes.data.phone;
+        } else {
+          const execRes = await executeProviderSmsOrder(providerId, {
+            serviceCode: smsCode,
+            countryId: countryCode,
+            allowSimulationWhenUnconfigured: false,
+          });
+          if (!execRes.ok || !execRes.activationId || !execRes.phoneNumber) {
+            await this.sendMessage(
+              chatId,
+              `⚠️ ${execRes.error || `لا تتوفر أرقام شاغرة لهذه الدولة حالياً في ${providerName}.`}\nلم يتم خصم أي رصيد من حسابك.`
+            );
+            return;
+          }
+          activationId = execRes.activationId;
+          phoneNumber = execRes.phoneNumber;
+          finalSmsCode = execRes.smsServiceCode ?? smsCode;
+          finalCountryId = execRes.smsCountryId ?? countryCode;
         }
-        const numberData = numberRes.data;
 
         const order = db.createOrder({
           userId: user.telegram_id,
           serviceId: svc.id,
-          targetLink: `+${numberData.phone} (Act: ${numberData.id})`,
+          targetLink: `+${phoneNumber} (Act: ${activationId})`,
           quantity: 1,
           cost: svc.price,
-          activationId: numberData.id,
-          phoneNumber: `+${numberData.phone}`,
-          smsServiceCode: smsCode,
-          smsCountryId: countryCode,
+          activationId,
+          phoneNumber: `+${phoneNumber}`,
+          smsServiceCode: finalSmsCode,
+          smsCountryId: finalCountryId,
+          providerId,
+          providerName,
         });
         if (!order) {
           await this.sendMessage(chatId, '⚠️ فشل تنفيذ الطلب بسبب عدم كفاية الرصيد.');
@@ -1147,10 +1458,10 @@ class TelegramBotBridge {
 
         await this.sendMessage(
           chatId,
-          '📱 *تم استخراج الرقم بنجاح من Hero-SMS!*\n' +
+          `📱 *تم استخراج الرقم بنجاح من ${providerName}!*\n` +
             '━━━━━━━━━━━━━━━━━━\n' +
             `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
-            `📞 *الرقم:* \`+${numberData.phone}\`\n` +
+            `📞 *الرقم:* \`+${phoneNumber}\`\n` +
             `🏷️ *الخدمة:* ${svc.name}\n` +
             `💰 *المبلغ المخصوم:* \`$${svc.price.toFixed(2)}\` (المتبقي: \`$${remBal.toFixed(2)}\`)\n` +
             '⏱️ *مهلة الاستلام:* 20 دقيقة\n' +
@@ -1158,9 +1469,9 @@ class TelegramBotBridge {
             '⏳ *كود التفعيل (SMS):* `بانتظار وصول الكود...`\n' +
             '💡 إذا لم يصل الكود يمكنك استبدال الرقم برقم جديد فوراً أو إلغاء الشراء واسترداد رصيدك.',
           [
-            [{ text: '📩 تحديث واستلام الكود (SMS)', callback_data: `chk_sms_${numberData.id}_${order.id}` }],
+            [{ text: '📩 تحديث واستلام الكود (SMS)', callback_data: `chk_sms_${activationId}_${order.id}` }],
             [{ text: '🔄 استبدال الرقم برقم جديد فوراً', callback_data: `swap_sms_${order.id}` }],
-            [{ text: '❌ إلغاء الشراء واسترداد الرصيد', callback_data: `cncl_sms_${numberData.id}_${order.id}` }],
+            [{ text: '❌ إلغاء الشراء واسترداد الرصيد', callback_data: `cncl_sms_${activationId}_${order.id}` }],
           ],
           'Markdown'
         );
@@ -1177,7 +1488,7 @@ class TelegramBotBridge {
       return;
     }
 
-    // ---- SMS OTP Check, Instant Replace & Cancel ----
+    // ---- SMS OTP Check, Instant Replace & Cancel (All Providers) ----
     if (data.startsWith('chk_sms_') || data.startsWith('check_sms_')) {
       const raw = data.replace(/^chk_sms_/, '').replace(/^check_sms_/, '');
       const parts = raw.split('_');
@@ -1194,9 +1505,20 @@ class TelegramBotBridge {
         return;
       }
 
-      const res = await smsClient.getStatusAndCode(activationId);
+      const provider = order ? resolveProviderForOrder(order) : null;
+      const providerId = provider?.id ?? 'herosms';
+      let res: { status: 'ok' | 'waiting' | 'cancelled' | 'error'; code?: string; message?: string };
+
+      if (providerId === 'herosms') {
+        res = await smsClient.getStatusAndCode(activationId);
+        if (res.status === 'ok' && res.code) {
+          await smsClient.setStatus(activationId, 6);
+        }
+      } else {
+        res = await checkProviderSmsCode(providerId, activationId);
+      }
+
       if (res.status === 'ok' && res.code) {
-        await smsClient.setStatus(activationId, 6);
         db.completeSmsOrder(orderId, res.code);
         await this.answerCallback(cq.id, '🎉 وصل كود التفعيل!');
         await this.sendMessage(
@@ -1220,13 +1542,14 @@ class TelegramBotBridge {
     if (data.startsWith('swap_sms_')) {
       const orderId = Number.parseInt(data.replace('swap_sms_', ''), 10);
       const result = await replaceHeroSmsOrderNumber(orderId);
+      const provLabel = result.providerName || 'Hero-SMS';
 
       if (result.status === 'replaced' && result.order && result.newActivationId && result.newPhone) {
         await this.answerCallback(cq.id, '🔄 تم إلغاء الرقم القديم وحجز رقم جديد فوراً!');
         await this.editMessage(
           chatId,
           msgId,
-          '🔄 *تم استبدال الرقم بنجاح من Hero-SMS!*\n' +
+          `🔄 *تم استبدال الرقم بنجاح من ${provLabel}!*\n` +
             '━━━━━━━━━━━━━━━━━━\n' +
             `🔢 *رقم الطلب:* \`#${result.order.id}\`\n` +
             `🚫 *الرقم السابق (ملغي):* ~\`${result.oldPhone || '-'}\`~\n` +
@@ -1262,7 +1585,7 @@ class TelegramBotBridge {
           chatId,
           msgId,
           `⚠️ *تم إلغاء الرقم القديم واسترداد الرصيد (#${orderId})*\n━━━━━━━━━━━━━━━━━━\n${result.error || 'لا تتوفر أرقام بديلة حالياً.'}\n\n💰 *المبلغ المسترد:* \`$${(result.refundedAmount ?? 0).toFixed(2)}\`\n💵 *رصيدك الحالي:* \`$${(result.newBalance ?? 0).toFixed(2)}\``,
-          [[{ text: '📱 تصفح برمجيات Hero-SMS', callback_data: 'herosms_apps_p_0' }]],
+          [[{ text: '📱 تصفح برمجيات الأرقام', callback_data: 'herosms_apps_p_0' }]],
           'Markdown'
         );
         return;
@@ -1281,13 +1604,14 @@ class TelegramBotBridge {
       const parts = raw.split('_');
       const orderId = Number.parseInt(parts[1] || '0', 10);
       const result = await cancelHeroSmsOrder(orderId);
+      const provLabel = result.providerName || 'Hero-SMS';
 
       if (result.status === 'cancelled') {
         await this.answerCallback(cq.id, '✅ تم إلغاء الرقم واسترداد الرصيد بنجاح!', true);
         await this.editMessage(
           chatId,
           msgId,
-          `❌ *تم إلغاء طلب الرقم #${orderId} من Hero-SMS بنجاح!*\n\n💰 *المبلغ المسترد:* \`$${(result.refundedAmount ?? 0).toFixed(2)}\`\n💵 *رصيدك الحالي:* \`$${(result.newBalance ?? 0).toFixed(2)}\``,
+          `❌ *تم إلغاء طلب الرقم #${orderId} من ${provLabel} بنجاح!*\n\n💰 *المبلغ المسترد:* \`$${(result.refundedAmount ?? 0).toFixed(2)}\`\n💵 *رصيدك الحالي:* \`$${(result.newBalance ?? 0).toFixed(2)}\``,
           [[{ text: '📱 شراء رقم جديد', callback_data: 'herosms_apps_p_0' }]],
           'Markdown'
         );
@@ -1368,6 +1692,281 @@ class TelegramBotBridge {
         undefined,
         'Markdown'
       );
+      return;
+    }
+
+    if (data === 'adm_manage_buttons') {
+      await this.answerCallback(cq.id);
+      await this.showManageBotButtons(chatId, msgId);
+      return;
+    }
+
+    if (data === 'adm_add_btn_start') {
+      await this.answerCallback(cq.id);
+      this.pendingNewButtonLabel.delete(from.id);
+      this.conversations.set(from.id, { type: 'adm_add_btn_label' });
+      await this.sendMessage(
+        chatId,
+        '➕ *إضافة زر جديد للقائمة الرئيسية (خطوة 1 من 2):*\n\n✏️ أرسل الآن *اسم الزر الجديد* كما تريد أن يظهر للمستخدمين (يمكنك إضافة إيموجي، مثال: `🔥 واتساب أمريكي فوري`)\n\nللإلغاء أرسل /cancel',
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_addbtn_pick_svc_p_')) {
+      const label = this.pendingNewButtonLabel.get(from.id);
+      if (!label) {
+        await this.answerCallback(cq.id, '⚠️ انتهت الجلسة، اضغط إضافة زر جديد مرة أخرى.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      const page = Math.max(0, Number.parseInt(data.replace('adm_addbtn_pick_svc_p_', ''), 10) || 0);
+      await this.showPickServiceForButton(chatId, msgId, { mode: 'create', label, page });
+      return;
+    }
+
+    if (data.startsWith('adm_addbtn_bind_svc_')) {
+      const label = this.pendingNewButtonLabel.get(from.id);
+      const svcId = Number.parseInt(data.replace('adm_addbtn_bind_svc_', ''), 10);
+      const svc = db.getServiceById(svcId);
+      if (!label || !svc) {
+        await this.answerCallback(cq.id, '⚠️ تعذر ربط الخدمة بالزر.', true);
+        return;
+      }
+      const created = db.addBotButton({
+        label,
+        target_type: 'service',
+        target_value: String(svc.id),
+        row_width: 'full',
+      });
+      this.pendingNewButtonLabel.delete(from.id);
+      await this.answerCallback(cq.id, '✅ تمت إضافة الزر وربطه بالخدمة!', true);
+      await this.showManageBotButtonDetail(chatId, msgId, created.id);
+      return;
+    }
+
+    if (data === 'adm_addbtn_pick_cat') {
+      const label = this.pendingNewButtonLabel.get(from.id);
+      if (!label) {
+        await this.answerCallback(cq.id, '⚠️ انتهت الجلسة، ابدأ من جديد.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      const cats = db.getAllCategoriesAdmin();
+      const kb: InlineKeyboard = cats.map((c) => [
+        { text: `${c.icon} ${c.name}`, callback_data: `adm_addbtn_bind_cat_${c.id}` },
+      ]);
+      kb.push([{ text: '🔙 إلغاء والعودة لإدارة الأزرار', callback_data: 'adm_manage_buttons' }]);
+      await this.editMessage(
+        chatId,
+        msgId,
+        `📂 *اختر القسم الذي تريد ربطه بالزر (${label}):*`,
+        kb,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_addbtn_bind_cat_')) {
+      const label = this.pendingNewButtonLabel.get(from.id);
+      const catId = Number.parseInt(data.replace('adm_addbtn_bind_cat_', ''), 10);
+      const cat = db.getCategoryById(catId);
+      if (!label || !cat) {
+        await this.answerCallback(cq.id, '⚠️ تعذر ربط القسم بالزر.', true);
+        return;
+      }
+      const created = db.addBotButton({
+        label,
+        target_type: 'category',
+        target_value: String(cat.id),
+        row_width: 'full',
+      });
+      this.pendingNewButtonLabel.delete(from.id);
+      await this.answerCallback(cq.id, '✅ تمت إضافة الزر وربطه بالقسم!', true);
+      await this.showManageBotButtonDetail(chatId, msgId, created.id);
+      return;
+    }
+
+    if (data === 'adm_addbtn_pick_prov') {
+      const label = this.pendingNewButtonLabel.get(from.id);
+      if (!label) {
+        await this.answerCallback(cq.id, '⚠️ انتهت الجلسة، ابدأ من جديد.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      const kb: InlineKeyboard = PROVIDER_REGISTRY.map((p) => [
+        { text: `${p.category === 'sms' ? '📱' : '🚀'} ${p.name}`, callback_data: `adm_addbtn_bind_prov_${p.id}` },
+      ]);
+      kb.push([{ text: '🔙 إلغاء والعودة لإدارة الأزرار', callback_data: 'adm_manage_buttons' }]);
+      await this.editMessage(
+        chatId,
+        msgId,
+        `🌐 *اختر مزود API الذي تريد ربطه بالزر (${label}):*`,
+        kb,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_addbtn_bind_prov_')) {
+      const label = this.pendingNewButtonLabel.get(from.id);
+      const provId = data.replace('adm_addbtn_bind_prov_', '').trim();
+      const prov = PROVIDER_REGISTRY.find((p) => p.id === provId);
+      if (!label || !prov) {
+        await this.answerCallback(cq.id, '⚠️ المزود غير معروف.', true);
+        return;
+      }
+      const created = db.addBotButton({
+        label,
+        target_type: 'provider',
+        target_value: prov.id,
+        row_width: 'full',
+      });
+      this.pendingNewButtonLabel.delete(from.id);
+      await this.answerCallback(cq.id, '✅ تمت إضافة الزر وربطه بالمزود!', true);
+      await this.showManageBotButtonDetail(chatId, msgId, created.id);
+      return;
+    }
+
+    if (data === 'adm_addbtn_type_text') {
+      const label = this.pendingNewButtonLabel.get(from.id);
+      if (!label) {
+        await this.answerCallback(cq.id, '⚠️ انتهت الجلسة، ابدأ من جديد.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      this.conversations.set(from.id, { type: 'adm_add_btn_text', label });
+      await this.sendMessage(
+        chatId,
+        `📝 *أرسل النص الذي سيظهر للمستخدم عند الضغط على الزر (${label}):*\n\nللإلغاء أرسل /cancel`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data === 'adm_addbtn_type_url') {
+      const label = this.pendingNewButtonLabel.get(from.id);
+      if (!label) {
+        await this.answerCallback(cq.id, '⚠️ انتهت الجلسة، ابدأ من جديد.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      this.conversations.set(from.id, { type: 'adm_add_btn_url', label });
+      await this.sendMessage(
+        chatId,
+        `🔗 *أرسل الرابط الخارجي للزر (${label}):*\nيجب أن يبدأ بـ \`https://\` (مثال: \`https://t.me/numberservicbot\`)\n\nللإلغاء أرسل /cancel`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_btn_opts_')) {
+      await this.answerCallback(cq.id);
+      const btnId = Number.parseInt(data.replace('adm_btn_opts_', ''), 10);
+      await this.showManageBotButtonDetail(chatId, msgId, btnId);
+      return;
+    }
+
+    if (data.startsWith('adm_btn_toggle_')) {
+      const btnId = Number.parseInt(data.replace('adm_btn_toggle_', ''), 10);
+      const updated = db.toggleBotButtonVisibility(btnId);
+      await this.answerCallback(
+        cq.id,
+        updated?.is_active ? '👁️ تم إظهار الزر في القائمة الرئيسية!' : '🙈 تم إخفاء الزر!',
+        true
+      );
+      await this.showManageBotButtonDetail(chatId, msgId, btnId);
+      return;
+    }
+
+    if (data.startsWith('adm_btn_width_')) {
+      const btnId = Number.parseInt(data.replace('adm_btn_width_', ''), 10);
+      const existing = db.getBotButtonById(btnId);
+      if (existing) {
+        const nextWidth = existing.row_width === 'full' ? 'half' : 'full';
+        db.updateBotButton(btnId, { row_width: nextWidth });
+        await this.answerCallback(
+          cq.id,
+          nextWidth === 'full' ? '↔️ عرض الزر: كامل الصف' : '↔️ عرض الزر: نصف صف (زرّان)',
+          true
+        );
+      }
+      await this.showManageBotButtonDetail(chatId, msgId, btnId);
+      return;
+    }
+
+    if (data.startsWith('adm_btn_up_') || data.startsWith('adm_btn_down_')) {
+      const isUp = data.startsWith('adm_btn_up_');
+      const btnId = Number.parseInt(data.replace(isUp ? 'adm_btn_up_' : 'adm_btn_down_', ''), 10);
+      db.moveBotButton(btnId, isUp ? 'up' : 'down');
+      await this.answerCallback(cq.id, isUp ? '⬆️ تم تحريك الزر لأعلى' : '⬇️ تم تحريك الزر لأسفل');
+      await this.showManageBotButtonDetail(chatId, msgId, btnId);
+      return;
+    }
+
+    if (data.startsWith('adm_btn_rename_')) {
+      await this.answerCallback(cq.id);
+      const btnId = Number.parseInt(data.replace('adm_btn_rename_', ''), 10);
+      const btn = db.getBotButtonById(btnId);
+      if (!btn) return;
+      this.conversations.set(from.id, { type: 'adm_btn_rename', btnId });
+      await this.sendMessage(
+        chatId,
+        `✏️ *تغيير اسم الزر:*\nالاسم الحالي: ${btn.label}\n\nأرسل الاسم الجديد الآن (أو /cancel للإلغاء):`,
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    if (data.startsWith('adm_btn_relink_svc_')) {
+      await this.answerCallback(cq.id);
+      const rest = data.replace('adm_btn_relink_svc_', '');
+      const [btnIdRaw, pageRaw] = rest.split('_p_');
+      const btnId = Number.parseInt(btnIdRaw, 10);
+      const page = Math.max(0, Number.parseInt(pageRaw || '0', 10) || 0);
+      const btn = db.getBotButtonById(btnId);
+      if (!btn) return;
+      await this.showPickServiceForButton(chatId, msgId, {
+        mode: 'relink',
+        btnId,
+        label: btn.label,
+        page,
+      });
+      return;
+    }
+
+    if (data.startsWith('adm_relink_bind_svc_')) {
+      const rest = data.replace('adm_relink_bind_svc_', '');
+      const [btnIdRaw, svcIdRaw] = rest.split('_');
+      const btnId = Number.parseInt(btnIdRaw, 10);
+      const svcId = Number.parseInt(svcIdRaw, 10);
+      const svc = db.getServiceById(svcId);
+      if (!svc) {
+        await this.answerCallback(cq.id, '⚠️ الخدمة غير موجودة.', true);
+        return;
+      }
+      db.updateBotButton(btnId, { target_type: 'service', target_value: String(svc.id) });
+      await this.answerCallback(cq.id, '✅ تم ربط الزر بالخدمة الجديدة بنجاح!', true);
+      await this.showManageBotButtonDetail(chatId, msgId, btnId);
+      return;
+    }
+
+    if (data.startsWith('adm_btn_del_')) {
+      const btnId = Number.parseInt(data.replace('adm_btn_del_', ''), 10);
+      const ok = db.deleteBotButton(btnId);
+      await this.answerCallback(cq.id, ok ? '🗑️ تم حذف الزر من البوت نهائياً.' : '⚠️ الزر غير موجود.', true);
+      await this.showManageBotButtons(chatId, msgId);
+      return;
+    }
+
+    if (data === 'adm_btn_reset_defaults') {
+      db.resetDefaultBotButtons();
+      await this.answerCallback(cq.id, '🔄 تم استعادة الأزرار الافتراضية بنجاح!', true);
+      await this.showManageBotButtons(chatId, msgId);
       return;
     }
 
@@ -2757,6 +3356,88 @@ class TelegramBotBridge {
       return;
     }
 
+    if (state.type === 'adm_add_btn_label') {
+      if (!text) return;
+      if (text.length > 64) {
+        await this.sendMessage(chatId, '⚠️ اسم الزر طويل جداً (الحد الأقصى 64 حرفاً). أرسل اسماً أقصر:');
+        return;
+      }
+      this.conversations.delete(from.id);
+      this.pendingNewButtonLabel.set(from.id, text);
+      await this.sendMessage(
+        chatId,
+        `✅ *تم حفظ اسم الزر:* ${text}\n\n🔗 *خطوة 2 من 2:* اختر الخدمة أو الوجهة التي تريد ربط هذا الزر بها:`,
+        [
+          [{ text: '🏷️ ربط بخدمة محددة من البوت', callback_data: 'adm_addbtn_pick_svc_p_0' }],
+          [{ text: '📂 ربط بقسم خدمات كامل', callback_data: 'adm_addbtn_pick_cat' }],
+          [{ text: '🌐 ربط بمزود API مباشر', callback_data: 'adm_addbtn_pick_prov' }],
+          [
+            { text: '📝 رسالة نصية مخصصة', callback_data: 'adm_addbtn_type_text' },
+            { text: '🔗 رابط خارجي (URL)', callback_data: 'adm_addbtn_type_url' },
+          ],
+          [{ text: '🔙 إلغاء والعودة لإدارة الأزرار', callback_data: 'adm_manage_buttons' }],
+        ],
+        'Markdown'
+      );
+      return;
+    }
+
+    if (state.type === 'adm_add_btn_text') {
+      if (!text) return;
+      const created = db.addBotButton({
+        label: state.label,
+        target_type: 'text',
+        target_value: text,
+        row_width: 'full',
+      });
+      this.conversations.delete(from.id);
+      this.pendingNewButtonLabel.delete(from.id);
+      await this.sendMessage(
+        chatId,
+        `✅ تم إنشاء الزر (${created.label}) وربطه بالرسالة النصية بنجاح!`,
+        [[{ text: '🎛️ العودة لإدارة أزرار البوت', callback_data: 'adm_manage_buttons' }]]
+      );
+      return;
+    }
+
+    if (state.type === 'adm_add_btn_url') {
+      if (!isValidExternalButtonUrl(text)) {
+        await this.sendMessage(chatId, '⚠️ يرجى إرسال رابط صحيح يبدأ بـ https:// أو http:// (أو /cancel للإلغاء).');
+        return;
+      }
+      const created = db.addBotButton({
+        label: state.label,
+        target_type: 'url',
+        target_value: text.trim(),
+        row_width: 'full',
+      });
+      this.conversations.delete(from.id);
+      this.pendingNewButtonLabel.delete(from.id);
+      await this.sendMessage(
+        chatId,
+        `✅ تم إنشاء زر الرابط (${created.label}) وإضافته للقائمة الرئيسية بنجاح!`,
+        [[{ text: '🎛️ العودة لإدارة أزرار البوت', callback_data: 'adm_manage_buttons' }]]
+      );
+      return;
+    }
+
+    if (state.type === 'adm_btn_rename') {
+      if (!text || text.length > 64) {
+        await this.sendMessage(chatId, '⚠️ يرجى إرسال اسم صالح (من 1 إلى 64 حرفاً).');
+        return;
+      }
+      const updated = db.updateBotButton(state.btnId, { label: text });
+      this.conversations.delete(from.id);
+      await this.sendMessage(
+        chatId,
+        updated
+          ? `✅ تم تغيير اسم الزر بنجاح إلى: ${updated.label}`
+          : '⚠️ الزر غير موجود.',
+        [[{ text: '🎛️ العودة لإعدادات الزر', callback_data: `adm_btn_opts_${state.btnId}` }]]
+      );
+      return;
+    }
+
     if (state.type === 'adm_cats_menu_text') {
       if (!text) return;
       db.setSetting('categories_menu_text', text);
@@ -3237,6 +3918,8 @@ class TelegramBotBridge {
         quantity: qty,
         cost: totalCost,
         externalOrderId: japRes.orderId,
+        providerId: 'jap',
+        providerName: smmClient.getActiveProviderName(),
       });
 
       if (!order) {
@@ -3260,6 +3943,189 @@ class TelegramBotBridge {
         [[{ text: '🔄 فحص حالة الطلب في JAP', callback_data: `check_smm_${order.id}` }]],
         'Markdown'
       );
+      return;
+    }
+
+    // ---- Live Multi-Provider SMS Search (Grizzly SMS / SMSPool / 5sim / VAK-SMS) ----
+    if (state.type === 'mp_sms_search') {
+      this.conversations.delete(from.id);
+      await this.showMultiProviderSmsAppsPage(chatId, undefined, state.providerId, 0, text);
+      return;
+    }
+
+    // ---- Live Multi-Provider SMM Search (SMMKings / BulkFollows / Peakerr) ----
+    if (state.type === 'mp_smm_search') {
+      this.conversations.delete(from.id);
+      const provDef = getProviderDefinition(state.providerId);
+      const provName = provDef?.name ?? state.providerId;
+      const catalog = await fetchProviderFullCatalog(state.providerId, false);
+      if (!catalog.ok) {
+        await this.sendMessage(chatId, `⚠️ ${catalog.error || `تعذر جلب خدمات ${provName}.`}`);
+        return;
+      }
+      const q = text.trim().toLowerCase();
+      const matches = catalog.items
+        .filter(
+          (s) =>
+            s.id.toLowerCase().includes(q) ||
+            s.name.toLowerCase().includes(q) ||
+            s.category.toLowerCase().includes(q)
+        )
+        .slice(0, 12);
+      if (matches.length === 0) {
+        await this.sendMessage(
+          chatId,
+          `لم يتم العثور على خدمات مطابقة لـ "${text}" في ${provName}.`,
+          [
+            [{ text: `🔍 بحث جديد في ${provName}`, callback_data: `mp_smm_s_${state.providerId}` }],
+            [
+              {
+                text: `👑 تصفح جميع أقسام ${provName}`,
+                callback_data: `mp_smm_${state.providerId}_cats_p_0`,
+              },
+            ],
+          ]
+        );
+        return;
+      }
+      const kb: InlineKeyboard = matches.map((s) => [
+        {
+          text: `#${s.id} | ${s.name.slice(0, 34)} — $${s.sellPrice.toFixed(2)}/1K`,
+          callback_data: `mp_smm_v_${state.providerId}|${s.id}`.slice(0, 64),
+        },
+      ]);
+      kb.push([
+        { text: '🔍 بحث جديد', callback_data: `mp_smm_s_${state.providerId}` },
+        { text: `🔙 أقسام ${provName}`, callback_data: `mp_smm_${state.providerId}_cats_p_0` },
+      ]);
+      await this.sendMessage(
+        chatId,
+        `🔎 *نتائج البحث في ${provName} عن "${text}"* (أول ${matches.length} نتيجة):`,
+        kb,
+        'Markdown'
+      );
+      return;
+    }
+
+    // ---- Live Multi-Provider SMM Order: Step 1 Link ----
+    if (state.type === 'mp_smm_link') {
+      const provDef = getProviderDefinition(state.providerId);
+      const provName = provDef?.name ?? state.providerId;
+      const catalog = await fetchProviderFullCatalog(state.providerId, false);
+      const svc = catalog.items.find((s) => s.id === state.serviceId);
+      if (!svc) {
+        this.conversations.delete(from.id);
+        await this.sendMessage(chatId, `⚠️ الخدمة غير متوفرة حالياً في ${provName}.`);
+        return;
+      }
+      this.conversations.set(from.id, {
+        type: 'mp_smm_qty',
+        providerId: state.providerId,
+        serviceId: svc.id,
+        targetLink: text,
+      });
+      await this.sendMessage(
+        chatId,
+        `📊 *أرسل الآن الكمية المطلوبة (${provName}):*\n` +
+          `الحد الأدنى: \`${svc.min ?? 10}\` | الحد الأقصى: \`${svc.max ?? 100000}\`\n` +
+          `السعر لكل 1000: \`$${svc.sellPrice.toFixed(2)}\`\n\n` +
+          '⚠️ للإلغاء أرسل /cancel',
+        undefined,
+        'Markdown'
+      );
+      return;
+    }
+
+    // ---- Live Multi-Provider SMM Order: Step 2 Quantity & Live API Execution ----
+    if (state.type === 'mp_smm_qty') {
+      const qty = Number.parseInt(text, 10);
+      const provDef = getProviderDefinition(state.providerId);
+      const provName = provDef?.name ?? state.providerId;
+      const catalog = await fetchProviderFullCatalog(state.providerId, false);
+      const svc = catalog.items.find((s) => s.id === state.serviceId);
+      if (!svc) {
+        this.conversations.delete(from.id);
+        await this.sendMessage(chatId, `⚠️ الخدمة غير متوفرة حالياً في ${provName}.`);
+        return;
+      }
+      const minQty = svc.min ?? 10;
+      const maxQty = svc.max ?? 100000;
+      if (!Number.isFinite(qty) || qty < minQty || qty > maxQty) {
+        await this.sendMessage(chatId, `⚠️ الكمية يجب أن تكون بين ${minQty} و ${maxQty}.`);
+        return;
+      }
+      const marginRaw = Number.parseFloat(db.getSetting('provider_profit_margin', '20'));
+      const margin = Number.isFinite(marginRaw) && marginRaw >= 0 ? marginRaw : 20;
+      const totalCost = calculateSmmTotalCost(svc.basePrice, qty, margin);
+      const user = db.getUser(from.id);
+      if (!user || user.balance < totalCost) {
+        this.conversations.delete(from.id);
+        await this.sendMessage(
+          chatId,
+          `⚠️ رصيدك غير كافٍ! التكلفة المطلوبة \`$${totalCost.toFixed(2)}\` ورصيدك \`$${(user?.balance ?? 0).toFixed(2)}\`.`,
+          undefined,
+          'Markdown'
+        );
+        return;
+      }
+
+      const apiRes = await executeProviderSmmOrder(state.providerId, {
+        apiServiceId: svc.id,
+        serviceName: svc.name,
+        targetLink: state.targetLink,
+        quantity: qty,
+        allowSimulationWhenUnconfigured: false,
+      });
+      this.conversations.delete(from.id);
+      if (!apiRes.ok || !apiRes.externalOrderId) {
+        await this.sendMessage(
+          chatId,
+          `⚠️ ${apiRes.error || `تعذر تنفيذ الطلب في ${provName}.`}\nلم يتم خصم أي رصيد من حسابك.`
+        );
+        return;
+      }
+
+      const order = db.createOrder({
+        userId: from.id,
+        serviceId: 0,
+        serviceNameOverride: `[${provName} #${svc.id}] ${svc.name}`,
+        apiTypeOverride: 'smm',
+        targetLink: state.targetLink,
+        quantity: qty,
+        cost: totalCost,
+        externalOrderId: apiRes.externalOrderId,
+        providerId: state.providerId,
+        providerName: provName,
+      });
+
+      if (!order) {
+        await this.sendMessage(chatId, '⚠️ فشل تسجيل الطلب بسبب عدم كفاية الرصيد.');
+        return;
+      }
+
+      await this.notifyPublicChannelOfPurchase(order);
+      const remaining = db.getUser(from.id)?.balance ?? 0;
+      await this.sendMessage(
+        chatId,
+        `✅ *تم تنفيذ طلبك الحقيقي عبر ${provName} بنجاح!*\n` +
+          '━━━━━━━━━━━━━━━━━━\n' +
+          `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
+          `🌐 *${provName} Order ID:* \`#${apiRes.externalOrderId}\`\n` +
+          `🏷️ *الخدمة:* ${svc.name}\n` +
+          `🎯 *الرابط:* \`${state.targetLink}\`\n` +
+          `📊 *الكمية:* \`${qty}\`\n` +
+          `💰 *المبلغ المخصوم:* \`$${totalCost.toFixed(2)}\`\n` +
+          `💵 *الرصيد المتبقي:* \`$${remaining.toFixed(2)}\``,
+        [[{ text: `🔄 فحص حالة الطلب في ${provName}`, callback_data: `check_smm_${order.id}` }]],
+        'Markdown'
+      );
+      await this.sendMessage(
+        ADMIN_ID,
+        `👑 *طلب ${provName} مباشر جديد!*\n🔢 طلب \`#${order.id}\` | API: \`#${apiRes.externalOrderId}\`\n👤 ${from.first_name || 'مستخدم'} (\`${from.id}\`)\n🏷️ ${svc.name}\n🎯 \`${state.targetLink}\`\n📊 الكمية: \`${qty}\` | 💰 \`$${totalCost.toFixed(2)}\``,
+        undefined,
+        'Markdown'
+      );
+      return;
     }
   }
 
@@ -3337,8 +4203,13 @@ class TelegramBotBridge {
     const app = appsRes.apps.find((a) => a.code === code);
     const appLabel = app?.arabicName || code.toUpperCase();
 
-    if (!countriesRes.ok || countriesRes.countries.length === 0) {
-      const errText = `⚠️ ${countriesRes.error || 'لا تتوفر دول متاحة حالياً لهذا البرنامج في Hero-SMS.'}`;
+    const rule = getSmsCountryRule('herosms', code);
+    const visibleCountries = countriesRes.countries.filter((c) =>
+      isCountryVisibleToCustomers(c.countryId, rule)
+    );
+
+    if (!countriesRes.ok || visibleCountries.length === 0) {
+      const errText = `⚠️ ${countriesRes.error || 'لا تتوفر دول مفعّلة حالياً لهذا البرنامج في Hero-SMS.'}`;
       const kb: InlineKeyboard = [[{ text: '🔙 العودة لقائمة البرمجيات', callback_data: 'herosms_apps_p_0' }]];
       if (msgId) await this.editMessage(chatId, msgId, errText, kb);
       else await this.sendMessage(chatId, errText, kb);
@@ -3346,9 +4217,9 @@ class TelegramBotBridge {
     }
 
     const perPage = 10;
-    const totalPages = Math.max(1, Math.ceil(countriesRes.countries.length / perPage));
+    const totalPages = Math.max(1, Math.ceil(visibleCountries.length / perPage));
     const safePage = Math.min(page, totalPages - 1);
-    const slice = countriesRes.countries.slice(safePage * perPage, (safePage + 1) * perPage);
+    const slice = visibleCountries.slice(safePage * perPage, (safePage + 1) * perPage);
 
     const kb: InlineKeyboard = slice.map((c) => [
       {
@@ -3370,7 +4241,7 @@ class TelegramBotBridge {
 
     const text =
       `📱 *البرنامج:* ${appLabel} (\`${code}\`)\n` +
-      `🌍 *الدول المتوفرة:* ${countriesRes.countries.length} دولة (صفحة ${safePage + 1}/${totalPages})\n` +
+      `🌍 *الدول المتوفرة:* ${visibleCountries.length} دولة (صفحة ${safePage + 1}/${totalPages})\n` +
       'اختر الدولة لشراء الرقم الفوري الآن:';
 
     if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
@@ -3386,6 +4257,10 @@ class TelegramBotBridge {
     const user = db.getUser(from.id);
     if (!user) {
       await this.sendMessage(chatId, 'يرجى إرسال /start أولاً.');
+      return;
+    }
+    if (from.id !== ADMIN_ID && !isCountryVisibleToCustomers(countryId, getSmsCountryRule('herosms', code))) {
+      await this.sendMessage(chatId, '⚠️ هذه الدولة غير مفعّلة حالياً من قبل الإدارة لهذا التطبيق.');
       return;
     }
     const [appsRes, countriesRes] = await Promise.all([
@@ -3429,6 +4304,8 @@ class TelegramBotBridge {
       phoneNumber: `+${liveRes.data.phone}`,
       smsServiceCode: code,
       smsCountryId: countryId,
+      providerId: 'herosms',
+      providerName: smsClient.getActiveProviderName(),
     });
 
     if (!order) {
@@ -3598,8 +4475,31 @@ class TelegramBotBridge {
     if (!svc) return;
 
     let externalOrderId: string | null = null;
-    if (svc.api_type === 'smm' && smmClient.isConfigured()) {
-      externalOrderId = await smmClient.addOrder(svc.api_service_id || '1', targetLink, quantity);
+    let providerId: string | null = null;
+    let providerName: string | null = svc.provider_name ?? null;
+
+    if (svc.api_type === 'smm') {
+      const provider = resolveProviderForService(svc);
+      providerId = provider?.id ?? 'jap';
+      providerName = provider?.name ?? svc.provider_name ?? 'JustAnotherPanel';
+
+      if (provider && isProviderConfigured(provider)) {
+        const smmRes = await executeProviderSmmOrder(provider.id, {
+          apiServiceId: svc.api_service_id,
+          serviceName: svc.name,
+          targetLink,
+          quantity,
+          allowSimulationWhenUnconfigured: false,
+        });
+        if (!smmRes.ok) {
+          await this.sendMessage(
+            chatId,
+            `⚠️ ${smmRes.error || `تعذر إرسال الطلب إلى ${providerName}.`}\nلم يتم خصم أي رصيد من حسابك.`
+          );
+          return;
+        }
+        externalOrderId = smmRes.externalOrderId ?? null;
+      }
     }
 
     const order = db.createOrder({
@@ -3609,6 +4509,8 @@ class TelegramBotBridge {
       quantity,
       cost,
       externalOrderId,
+      providerId,
+      providerName,
     });
 
     if (!order) {
@@ -3625,22 +4527,642 @@ class TelegramBotBridge {
       '━━━━━━━━━━━━━━━━━━\n' +
       `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
       `🏷️ *الخدمة:* ${svc.name}\n` +
+      (providerName ? `🔌 *المزود:* ${providerName}\n` : '') +
       `🎯 *الرابط / المعرف:* \`${targetLink}\`\n` +
       `📊 *الكمية:* \`${quantity}\`\n` +
       `💰 *المبلغ المخصوم:* \`$${cost.toFixed(2)}\`\n` +
       `💵 *الرصيد المتبقي:* \`$${remaining.toFixed(2)}\`\n`;
     if (externalOrderId) {
-      successText += `🌐 *JAP Order ID:* \`#${externalOrderId}\`\n`;
+      successText += `🌐 *${providerName || 'API'} Order ID:* \`#${externalOrderId}\`\n`;
     }
     await this.sendMessage(chatId, successText, undefined, 'Markdown');
 
     // Notify Admin
     await this.sendMessage(
       ADMIN_ID,
-      `📦 *طلب خدمة جديد!*\n🔢 طلب \`#${order.id}\`\n👤 ${from.first_name || 'مستخدم'} (\`${from.id}\`)\n🏷️ ${svc.name}\n🎯 \`${targetLink}\`\n📊 الكمية: \`${quantity}\` | 💰 \`$${cost.toFixed(2)}\``,
+      `📦 *طلب خدمة جديد!*\n🔢 طلب \`#${order.id}\`\n👤 ${from.first_name || 'مستخدم'} (\`${from.id}\`)\n🏷️ ${svc.name}\n🔌 المزود: ${providerName || 'تنفيذ مباشر'}\n🎯 \`${targetLink}\`\n📊 الكمية: \`${quantity}\` | 💰 \`$${cost.toFixed(2)}\``,
       undefined,
       'Markdown'
     );
+  }
+
+  // ==================== Admin Bot Buttons Management Views ====================
+  private describeBotButtonTarget(btn: BotMenuButtonRecord): string {
+    if (btn.target_type === 'service') {
+      const svc = db.getServiceById(Number(btn.target_value));
+      return svc ? `خدمة: ${svc.name} ($${svc.price.toFixed(2)})` : `خدمة #${btn.target_value}`;
+    }
+    if (btn.target_type === 'category') {
+      const cat = db.getCategoryById(Number(btn.target_value));
+      return cat ? `قسم: ${cat.name}` : `قسم #${btn.target_value}`;
+    }
+    if (btn.target_type === 'provider') {
+      const prov = PROVIDER_REGISTRY.find((p) => p.id === btn.target_value);
+      return prov ? `مزود API: ${prov.name}` : `مزود: ${btn.target_value}`;
+    }
+    if (btn.target_type === 'url') {
+      return `رابط: ${btn.target_value}`;
+    }
+    if (btn.target_type === 'text') {
+      return 'رسالة نصية مخصصة';
+    }
+    return `إجراء افتراضي (${btn.target_value})`;
+  }
+
+  private async showManageBotButtons(chatId: number, editMessageId?: number): Promise<void> {
+    const buttons = db.getBotButtons(true);
+    const kb: InlineKeyboard = [
+      [{ text: '➕ إضافة زر جديد وربطه بخدمة', callback_data: 'adm_add_btn_start' }],
+    ];
+
+    for (const btn of buttons) {
+      const badge = btn.is_active ? '🟢' : '🔴';
+      const widthIcon = btn.row_width === 'full' ? '▬' : '▪▪';
+      kb.push([
+        {
+          text: `${badge} ${widthIcon} ${btn.label}`,
+          callback_data: `adm_btn_opts_${btn.id}`,
+        },
+      ]);
+    }
+
+    kb.push([
+      { text: '🔄 استعادة الأزرار الافتراضية', callback_data: 'adm_btn_reset_defaults' },
+    ]);
+    kb.push([{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard' }]);
+
+    const text =
+      '🎛️ *إدارة أزرار القائمة الرئيسية للبوت*\n' +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `📊 إجمالي الأزرار: \`${buttons.length}\` (ظاهرة: \`${buttons.filter((b) => b.is_active).length}\`)\n\n` +
+      '• اضغط على *➕ إضافة زر جديد وربطه بخدمة* لإنشاء زر مخصص وتسميته وربطه بأي خدمة.\n' +
+      '• اضغط على أي زر بالأسفل لتغيير اسمه، أو تبديل الخدمة المرتبطة به، أو ترتيبه، أو إخفائه/حذفه:';
+
+    if (editMessageId) {
+      await this.editMessage(chatId, editMessageId, text, kb, 'Markdown');
+    } else {
+      await this.sendMessage(chatId, text, kb, 'Markdown');
+    }
+  }
+
+  private async showManageBotButtonDetail(
+    chatId: number,
+    editMessageId: number,
+    btnId: number
+  ): Promise<void> {
+    const btn = db.getBotButtonById(btnId);
+    if (!btn) {
+      await this.showManageBotButtons(chatId, editMessageId);
+      return;
+    }
+    const targetDesc = this.describeBotButtonTarget(btn);
+    const text =
+      `🎛️ *إعدادات الزر:* ${btn.label}\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `🔗 *الوجهة المرتبطة:* ${targetDesc}\n` +
+      `👁️ *الحالة:* ${btn.is_active ? '🟢 ظاهر في القائمة الرئيسية' : '🔴 مخفي'}\n` +
+      `↔️ *العرض:* ${btn.row_width === 'full' ? 'عرض كامل (زر واحد بالصف)' : 'نصف صف (زرّان متجاوران)'}\n`;
+
+    const kb: InlineKeyboard = [
+      [
+        { text: '✏️ تغيير اسم الزر', callback_data: `adm_btn_rename_${btn.id}` },
+        { text: '🔗 ربط بخدمة أخرى', callback_data: `adm_btn_relink_svc_${btn.id}_p_0` },
+      ],
+      [
+        {
+          text: btn.is_active ? '🙈 إخفاء الزر' : '👁️ إظهار الزر',
+          callback_data: `adm_btn_toggle_${btn.id}`,
+        },
+        {
+          text: btn.row_width === 'full' ? '↔️ جعله نصف صف' : '↔️ جعله عرض كامل',
+          callback_data: `adm_btn_width_${btn.id}`,
+        },
+      ],
+      [
+        { text: '⬆️ تحريك لأعلى', callback_data: `adm_btn_up_${btn.id}` },
+        { text: '⬇️ تحريك لأسفل', callback_data: `adm_btn_down_${btn.id}` },
+      ],
+      [{ text: '🗑️ حذف الزر نهائياً', callback_data: `adm_btn_del_${btn.id}` }],
+      [{ text: '🔙 العودة لإدارة الأزرار', callback_data: 'adm_manage_buttons' }],
+    ];
+
+    await this.editMessage(chatId, editMessageId, text, kb, 'Markdown');
+  }
+
+  private async showPickServiceForButton(
+    chatId: number,
+    editMessageId: number,
+    opts: { mode: 'create' | 'relink'; btnId?: number; label: string; page: number }
+  ): Promise<void> {
+    const allServices = db.getAllServicesAdmin(true);
+    const pageSize = 8;
+    const totalPages = Math.max(1, Math.ceil(allServices.length / pageSize));
+    const safePage = Math.min(Math.max(0, opts.page), totalPages - 1);
+    const slice = allServices.slice(safePage * pageSize, (safePage + 1) * pageSize);
+
+    const kb: InlineKeyboard = slice.map((s) => [
+      {
+        text: `${s.name} — $${s.price.toFixed(2)}`,
+        callback_data:
+          opts.mode === 'create'
+            ? `adm_addbtn_bind_svc_${s.id}`
+            : `adm_relink_bind_svc_${opts.btnId}_${s.id}`,
+      },
+    ]);
+
+    const navRow: InlineKeyboardButton[] = [];
+    if (safePage > 0) {
+      navRow.push({
+        text: '◀️ السابق',
+        callback_data:
+          opts.mode === 'create'
+            ? `adm_addbtn_pick_svc_p_${safePage - 1}`
+            : `adm_btn_relink_svc_${opts.btnId}_p_${safePage - 1}`,
+      });
+    }
+    if (safePage < totalPages - 1) {
+      navRow.push({
+        text: 'التالي ▶️',
+        callback_data:
+          opts.mode === 'create'
+            ? `adm_addbtn_pick_svc_p_${safePage + 1}`
+            : `adm_btn_relink_svc_${opts.btnId}_p_${safePage + 1}`,
+      });
+    }
+    if (navRow.length > 0) kb.push(navRow);
+
+    kb.push([
+      {
+        text: '🔙 رجوع',
+        callback_data: opts.mode === 'create' ? 'adm_manage_buttons' : `adm_btn_opts_${opts.btnId}`,
+      },
+    ]);
+
+    await this.editMessage(
+      chatId,
+      editMessageId,
+      `🏷️ *اختر الخدمة التي تريد ربطها بالزر (${opts.label}):*\nصفحة ${safePage + 1} من ${totalPages}`,
+      kb,
+      'Markdown'
+    );
+  }
+
+  // ==================== Live Multi-Provider (Grizzly SMS / SMSPool / SMMKings / 5sim) Telegram Helpers ====================
+
+  private async showMultiProviderSmsAppsPage(
+    chatId: number,
+    msgId: number | undefined,
+    providerId: string,
+    page: number,
+    searchQuery: string
+  ): Promise<void> {
+    const provDef = getProviderDefinition(providerId);
+    const provName = provDef?.name ?? providerId;
+    const icon = providerId === 'grizzlysms' ? '🐻' : providerId === 'smspool' ? '🛡️' : '📱';
+
+    const catalog = await fetchProviderFullCatalog(providerId, false);
+    if (!catalog.ok || catalog.items.length === 0) {
+      const errText =
+        `⚠️ *${provName}*\n` +
+        `${catalog.error || 'تعذر جلب قائمة البرمجيات من المزود حالياً.'}`;
+      const kb: InlineKeyboard = [
+        [{ text: '🌐 جميع المزودين', callback_data: 'all_api_providers' }],
+        [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu' }],
+      ];
+      if (msgId) await this.editMessage(chatId, msgId, errText, kb, 'Markdown');
+      else await this.sendMessage(chatId, errText, kb, 'Markdown');
+      return;
+    }
+
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = q
+      ? catalog.items.filter(
+          (item) =>
+            item.name.toLowerCase().includes(q) ||
+            (item.englishName || '').toLowerCase().includes(q) ||
+            item.id.toLowerCase().includes(q)
+        )
+      : catalog.items;
+
+    const perPage = 16;
+    const totalPages = Math.max(1, Math.ceil(filtered.length / perPage));
+    const safePage = Math.min(Math.max(0, page), totalPages - 1);
+    const slice = filtered.slice(safePage * perPage, (safePage + 1) * perPage);
+
+    const kb: InlineKeyboard = [
+      [{ text: `🔍 بحث سريع في برمجيات ${provName}`, callback_data: `mp_sms_s_${providerId}` }],
+    ];
+
+    for (let i = 0; i < slice.length; i += 2) {
+      const row: InlineKeyboardButton[] = [];
+      const first = slice[i];
+      const cb1 = `mp_sms_a_${providerId}|${first.id}|0`;
+      if (Buffer.byteLength(cb1, 'utf8') <= 64) {
+        row.push({ text: first.name.slice(0, 26), callback_data: cb1 });
+      }
+      const second = slice[i + 1];
+      if (second) {
+        const cb2 = `mp_sms_a_${providerId}|${second.id}|0`;
+        if (Buffer.byteLength(cb2, 'utf8') <= 64) {
+          row.push({ text: second.name.slice(0, 26), callback_data: cb2 });
+        }
+      }
+      if (row.length > 0) kb.push(row);
+    }
+
+    if (!searchQuery && totalPages > 1) {
+      const navRow: InlineKeyboardButton[] = [];
+      if (safePage > 0) {
+        navRow.push({ text: '➡️ السابق', callback_data: `mp_sms_${providerId}_p_${safePage - 1}` });
+      }
+      navRow.push({
+        text: `${safePage + 1}/${totalPages}`,
+        callback_data: `mp_sms_${providerId}_p_${safePage}`,
+      });
+      if (safePage < totalPages - 1) {
+        navRow.push({ text: 'التالي ⬅️', callback_data: `mp_sms_${providerId}_p_${safePage + 1}` });
+      }
+      kb.push(navRow);
+    }
+
+    kb.push([
+      { text: '🌐 جميع المزودين', callback_data: 'all_api_providers' },
+      { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu' },
+    ]);
+
+    const header = searchQuery
+      ? `🔎 *نتائج البحث في ${provName} عن "${searchQuery}":* (${filtered.length} برنامج)`
+      : `${icon} *جميع برمجيات وتطبيقات ${provName} المباشرة*\n` +
+        `━━━━━━━━━━━━━━━━━━\n` +
+        `📊 *إجمالي البرمجيات الحية:* \`${catalog.items.length.toLocaleString()}\` تطبيق\n` +
+        `📄 *الصفحة:* \`${safePage + 1} / ${totalPages}\`\n\n` +
+        'اختر التطبيق المطلوب لعرض الدول المتوفرة والأسعار الحية والشراء الفوري:';
+
+    if (msgId) await this.editMessage(chatId, msgId, header, kb, 'Markdown');
+    else await this.sendMessage(chatId, header, kb, 'Markdown');
+  }
+
+  private async showMultiProviderSmsCountriesPage(
+    chatId: number,
+    msgId: number | undefined,
+    providerId: string,
+    appId: string,
+    page: number
+  ): Promise<void> {
+    const provDef = getProviderDefinition(providerId);
+    const provName = provDef?.name ?? providerId;
+    const catalog = await fetchProviderFullCatalog(providerId, false);
+    const app = catalog.items.find((i) => i.id.toLowerCase() === appId.toLowerCase());
+    const appLabel = app ? app.name : appId.toUpperCase();
+
+    const res = await fetchProviderServiceCountries(providerId, appId, false);
+    if (!res.ok || res.countries.length === 0) {
+      const kb: InlineKeyboard = [
+        [{ text: `🔙 العودة لبرمجيات ${provName}`, callback_data: `mp_sms_${providerId}_p_0` }],
+      ];
+      const msg =
+        `⚠️ *${provName} — ${appLabel}*\n` +
+        `${res.error || 'لا توجد دول متوفرة حالياً لهذا التطبيق. جرّب تطبيقاً آخر أو مزوداً آخر.'}`;
+      if (msgId) await this.editMessage(chatId, msgId, msg, kb, 'Markdown');
+      else await this.sendMessage(chatId, msg, kb, 'Markdown');
+      return;
+    }
+
+    const perPage = 10;
+    const totalPages = Math.max(1, Math.ceil(res.countries.length / perPage));
+    const safePage = Math.min(Math.max(0, page), totalPages - 1);
+    const slice = res.countries.slice(safePage * perPage, (safePage + 1) * perPage);
+
+    const kb: InlineKeyboard = [];
+    for (const c of slice) {
+      const cb = `mp_sms_b_${providerId}|${appId}|${c.countryId}`;
+      if (Buffer.byteLength(cb, 'utf8') > 64) continue;
+      const stockTxt = c.count > 0 ? ` (${c.count.toLocaleString()})` : '';
+      kb.push([
+        {
+          text: `${c.countryName.slice(0, 26)}${stockTxt} — $${c.sellPrice.toFixed(2)}`,
+          callback_data: cb,
+        },
+      ]);
+    }
+
+    if (totalPages > 1) {
+      const navRow: InlineKeyboardButton[] = [];
+      const prevCb = `mp_sms_a_${providerId}|${appId}|${safePage - 1}`;
+      const currCb = `mp_sms_a_${providerId}|${appId}|${safePage}`;
+      const nextCb = `mp_sms_a_${providerId}|${appId}|${safePage + 1}`;
+      if (safePage > 0 && Buffer.byteLength(prevCb, 'utf8') <= 64) {
+        navRow.push({ text: '➡️ السابق', callback_data: prevCb });
+      }
+      if (Buffer.byteLength(currCb, 'utf8') <= 64) {
+        navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: currCb });
+      }
+      if (safePage < totalPages - 1 && Buffer.byteLength(nextCb, 'utf8') <= 64) {
+        navRow.push({ text: 'التالي ⬅️', callback_data: nextCb });
+      }
+      if (navRow.length > 0) kb.push(navRow);
+    }
+
+    kb.push([{ text: `🔙 العودة لبرمجيات ${provName}`, callback_data: `mp_sms_${providerId}_p_0` }]);
+
+    const text =
+      `📱 *تطبيق:* ${appLabel} (${provName})\n` +
+      `🌍 *الدول المتوفرة:* \`${res.countries.length}\` دولة (صفحة ${safePage + 1}/${totalPages})\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      'اضغط على الدولة المطلوبة لحجز رقم افتراضي فوري عبر API:';
+
+    if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
+    else await this.sendMessage(chatId, text, kb, 'Markdown');
+  }
+
+  private async buyLiveMultiProviderSmsNumber(
+    chatId: number,
+    from: TelegramUser,
+    providerId: string,
+    appId: string,
+    countryId: string
+  ): Promise<void> {
+    const provDef = getProviderDefinition(providerId);
+    const provName = provDef?.name ?? providerId;
+    const user = db.getUser(from.id);
+    if (!user || user.is_banned) {
+      await this.sendMessage(chatId, '⚠️ حسابك غير مفعل أو محظور.');
+      return;
+    }
+
+    if (from.id !== ADMIN_ID && !isCountryVisibleToCustomers(countryId, getSmsCountryRule(providerId, appId))) {
+      await this.sendMessage(chatId, '⚠️ هذه الدولة غير مفعّلة حالياً من قبل الإدارة لهذا التطبيق.');
+      return;
+    }
+
+    const catalog = await fetchProviderFullCatalog(providerId, false);
+    const app = catalog.items.find((i) => i.id.toLowerCase() === appId.toLowerCase());
+    const appLabel = app ? app.name : appId.toUpperCase();
+
+    const countriesRes = await fetchProviderServiceCountries(providerId, appId, false);
+    const country = countriesRes.countries.find(
+      (c) => c.countryId.toLowerCase() === countryId.toLowerCase()
+    );
+    const sellPrice = country ? country.sellPrice : Math.max(0.25, app?.sellPrice ?? 1.0);
+    const countryLabel = country ? country.countryName : countryId;
+
+    if (user.balance < sellPrice) {
+      await this.sendMessage(
+        chatId,
+        `⚠️ *رصيدك غير كافٍ!*\nالسعر المطلوب: \`$${sellPrice.toFixed(2)}\`\nرصيدك الحالي: \`$${user.balance.toFixed(2)}\``,
+        [[{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu' }]],
+        'Markdown'
+      );
+      return;
+    }
+
+    const buyRes = await executeProviderSmsOrder(providerId, {
+      serviceCode: appId,
+      countryId,
+      allowSimulationWhenUnconfigured: false,
+    });
+
+    if (!buyRes.ok || !buyRes.activationId || !buyRes.phoneNumber) {
+      await this.sendMessage(
+        chatId,
+        `⚠️ ${buyRes.error || `تعذر حجز الرقم من ${provName} حالياً.`}\nلم يتم خصم أي رصيد من حسابك.`
+      );
+      return;
+    }
+
+    const order = db.createOrder({
+      userId: from.id,
+      serviceId: 0,
+      serviceNameOverride: `${appLabel} (${countryLabel}) — ${provName}`,
+      apiTypeOverride: 'sms',
+      targetLink: buyRes.phoneNumber,
+      quantity: 1,
+      cost: sellPrice,
+      activationId: buyRes.activationId,
+      phoneNumber: buyRes.phoneNumber,
+      smsServiceCode: buyRes.smsServiceCode ?? appId,
+      smsCountryId: buyRes.smsCountryId ?? countryId,
+      providerId,
+      providerName: provName,
+    });
+
+    if (!order) {
+      await this.sendMessage(chatId, '⚠️ فشل تسجيل الطلب بسبب عدم كفاية الرصيد.');
+      return;
+    }
+
+    await this.notifyPublicChannelOfPurchase(order);
+    const remaining = db.getUser(from.id)?.balance ?? 0;
+
+    await this.sendMessage(
+      chatId,
+      `✅ *تم حجز الرقم الفوري عبر ${provName} بنجاح!*\n` +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
+        `📱 *التطبيق:* ${appLabel}\n` +
+        `🌍 *الدولة:* ${countryLabel}\n` +
+        `📞 *الرقم:* \`+${buyRes.phoneNumber.replace(/^\+/, '')}\`\n` +
+        `💰 *المبلغ المخصوم:* \`$${sellPrice.toFixed(2)}\`\n` +
+        `💵 *الرصيد المتبقي:* \`$${remaining.toFixed(2)}\`\n\n` +
+        '⏳ اطلب كود التفعيل على هذا الرقم ثم اضغط *فحص كود التفعيل*، أو اضغط *استبدال الرقم فوراً* إذا لم يصلك الكود:',
+      [
+        [{ text: '🔄 فحص كود التفعيل الآن', callback_data: `chk_sms_${order.id}` }],
+        [{ text: '🔁 استبدال الرقم فوراً (رقم جديد)', callback_data: `swap_sms_${order.id}` }],
+        [{ text: '❌ إلغاء الرقم واسترداد الرصيد', callback_data: `cncl_sms_${order.id}` }],
+      ],
+      'Markdown'
+    );
+
+    await this.sendMessage(
+      ADMIN_ID,
+      `📱 *طلب رقم ${provName} جديد!*\n🔢 طلب \`#${order.id}\`\n👤 ${from.first_name || 'مستخدم'} (\`${from.id}\`)\n🏷️ ${appLabel} (${countryLabel})\n📞 \`+${buyRes.phoneNumber.replace(/^\+/, '')}\` | 💰 \`$${sellPrice.toFixed(2)}\``,
+      undefined,
+      'Markdown'
+    );
+  }
+
+  private async showMultiProviderSmmCategoriesPage(
+    chatId: number,
+    msgId: number | undefined,
+    providerId: string,
+    page: number
+  ): Promise<void> {
+    const provDef = getProviderDefinition(providerId);
+    const provName = provDef?.name ?? providerId;
+    const catalog = await fetchProviderFullCatalog(providerId, false);
+    if (!catalog.ok || catalog.items.length === 0) {
+      const msg =
+        `⚠️ *${provName}*\n` +
+        `${catalog.error || 'تعذر جلب الخدمات من المزود حالياً.'}`;
+      const kb: InlineKeyboard = [
+        [{ text: '🌐 جميع المزودين', callback_data: 'all_api_providers' }],
+        [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu' }],
+      ];
+      if (msgId) await this.editMessage(chatId, msgId, msg, kb, 'Markdown');
+      else await this.sendMessage(chatId, msg, kb, 'Markdown');
+      return;
+    }
+
+    const categories = Array.from(new Set(catalog.items.map((s) => s.category)));
+    const perPage = 10;
+    const totalPages = Math.max(1, Math.ceil(categories.length / perPage));
+    const safePage = Math.min(Math.max(0, page), totalPages - 1);
+    const slice = categories.slice(safePage * perPage, (safePage + 1) * perPage);
+
+    const kb: InlineKeyboard = [
+      [{ text: `🔍 بحث في جميع خدمات ${provName}`, callback_data: `mp_smm_s_${providerId}` }],
+    ];
+
+    slice.forEach((cat, idx) => {
+      const globalIdx = safePage * perPage + idx;
+      kb.push([
+        {
+          text: `📂 ${cat.slice(0, 44)}`,
+          callback_data: `mp_smm_c_${providerId}|${globalIdx}|0`,
+        },
+      ]);
+    });
+
+    if (totalPages > 1) {
+      const navRow: InlineKeyboardButton[] = [];
+      if (safePage > 0) {
+        navRow.push({
+          text: '➡️ السابق',
+          callback_data: `mp_smm_${providerId}_cats_p_${safePage - 1}`,
+        });
+      }
+      navRow.push({
+        text: `${safePage + 1}/${totalPages}`,
+        callback_data: `mp_smm_${providerId}_cats_p_${safePage}`,
+      });
+      if (safePage < totalPages - 1) {
+        navRow.push({
+          text: 'التالي ⬅️',
+          callback_data: `mp_smm_${providerId}_cats_p_${safePage + 1}`,
+        });
+      }
+      kb.push(navRow);
+    }
+
+    kb.push([
+      { text: '🌐 جميع المزودين', callback_data: 'all_api_providers' },
+      { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu' },
+    ]);
+
+    const text =
+      `👑 *جميع خدمات ${provName} المباشرة*\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `📊 *إجمالي الخدمات الحية:* \`${catalog.items.length.toLocaleString()}\` خدمة\n` +
+      `📂 *عدد الأقسام:* \`${categories.length}\` قسم (صفحة ${safePage + 1}/${totalPages})\n\n` +
+      'اختر القسم المطلوب أو استخدم البحث السريع:';
+
+    if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
+    else await this.sendMessage(chatId, text, kb, 'Markdown');
+  }
+
+  private async showMultiProviderSmmCategoryServicesPage(
+    chatId: number,
+    msgId: number | undefined,
+    providerId: string,
+    catIdx: number,
+    page: number
+  ): Promise<void> {
+    const provDef = getProviderDefinition(providerId);
+    const provName = provDef?.name ?? providerId;
+    const catalog = await fetchProviderFullCatalog(providerId, false);
+    if (!catalog.ok) {
+      await this.showMultiProviderSmmCategoriesPage(chatId, msgId, providerId, 0);
+      return;
+    }
+
+    const categories = Array.from(new Set(catalog.items.map((s) => s.category)));
+    const catName = categories[catIdx];
+    if (!catName) {
+      await this.showMultiProviderSmmCategoriesPage(chatId, msgId, providerId, 0);
+      return;
+    }
+
+    const services = catalog.items.filter((s) => s.category === catName);
+    const perPage = 8;
+    const totalPages = Math.max(1, Math.ceil(services.length / perPage));
+    const safePage = Math.min(Math.max(0, page), totalPages - 1);
+    const slice = services.slice(safePage * perPage, (safePage + 1) * perPage);
+
+    const kb: InlineKeyboard = slice.map((s) => [
+      {
+        text: `#${s.id} | ${s.name.slice(0, 32)} — $${s.sellPrice.toFixed(2)}/1K`,
+        callback_data: `mp_smm_v_${providerId}|${s.id}`.slice(0, 64),
+      },
+    ]);
+
+    if (totalPages > 1) {
+      const navRow: InlineKeyboardButton[] = [];
+      if (safePage > 0) {
+        navRow.push({
+          text: '➡️ السابق',
+          callback_data: `mp_smm_c_${providerId}|${catIdx}|${safePage - 1}`,
+        });
+      }
+      navRow.push({
+        text: `${safePage + 1}/${totalPages}`,
+        callback_data: `mp_smm_c_${providerId}|${catIdx}|${safePage}`,
+      });
+      if (safePage < totalPages - 1) {
+        navRow.push({
+          text: 'التالي ⬅️',
+          callback_data: `mp_smm_c_${providerId}|${catIdx}|${safePage + 1}`,
+        });
+      }
+      kb.push(navRow);
+    }
+
+    kb.push([
+      { text: `🔙 العودة لأقسام ${provName}`, callback_data: `mp_smm_${providerId}_cats_p_0` },
+    ]);
+
+    const text =
+      `📂 *قسم ${provName}:* ${catName}\n` +
+      `عدد الخدمات: \`${services.length}\` (صفحة ${safePage + 1}/${totalPages})\n` +
+      'اختر الخدمة لعرض التفاصيل وتنفيذ الطلب الفوري عبر API:';
+
+    if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
+    else await this.sendMessage(chatId, text, kb, 'Markdown');
+  }
+
+  private async showMultiProviderSmmServiceDetails(
+    chatId: number,
+    msgId: number | undefined,
+    providerId: string,
+    serviceId: string
+  ): Promise<void> {
+    const provDef = getProviderDefinition(providerId);
+    const provName = provDef?.name ?? providerId;
+    const catalog = await fetchProviderFullCatalog(providerId, false);
+    const svc = catalog.items.find((s) => s.id === serviceId);
+    if (!svc) {
+      const msg = `⚠️ الخدمة غير متوفرة حالياً في ${provName}.`;
+      if (msgId) await this.editMessage(chatId, msgId, msg);
+      else await this.sendMessage(chatId, msg);
+      return;
+    }
+
+    const text =
+      `👑 *تفاصيل خدمة ${provName}*\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `🆔 *رقم الخدمة (ID):* \`#${svc.id}\`\n` +
+      `🏷️ *الاسم:* ${svc.name}\n` +
+      `📂 *القسم:* ${svc.category}\n` +
+      `💰 *السعر لكل 1000:* \`$${svc.sellPrice.toFixed(2)}\`\n` +
+      `📊 *الحد الأدنى / الأقصى:* \`${svc.min ?? 10}\` — \`${svc.max ?? 100000}\`\n` +
+      `🛡️ *الضمان (Refill):* ${svc.refill ? 'نعم' : 'لا'} | *الإلغاء:* ${svc.cancel ? 'متاح' : 'غير متاح'}`;
+
+    const kb: InlineKeyboard = [
+      [{ text: '✅ طلب هذه الخدمة الآن', callback_data: `mp_smm_o_${providerId}|${svc.id}` }],
+      [{ text: `🔙 العودة لأقسام ${provName}`, callback_data: `mp_smm_${providerId}_cats_p_0` }],
+    ];
+
+    if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
+    else await this.sendMessage(chatId, text, kb, 'Markdown');
   }
 }
 

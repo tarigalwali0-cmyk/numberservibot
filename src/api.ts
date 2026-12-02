@@ -1,4 +1,14 @@
-import type { AdminOverviewData, BootstrapData, OrderRecord, ServiceApiType, UserRecord } from './types';
+import type {
+  AdminOverviewData,
+  BootstrapData,
+  BotButtonRowWidth,
+  BotButtonTargetType,
+  BotMenuButtonRecord,
+  OrderRecord,
+  ProviderDirectoryItem,
+  ServiceApiType,
+  UserRecord,
+} from './types';
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -110,6 +120,8 @@ export const api = {
     minAmount: number;
     maxAmount: number;
     apiType: ServiceApiType;
+    providerName?: string | null;
+    apiServiceId?: string | null;
   }) =>
     request('/api/admin/services', {
       method: 'POST',
@@ -118,7 +130,16 @@ export const api = {
 
   updateService: (
     id: number,
-    payload: { name?: string; description?: string; price?: number; is_active?: boolean }
+    payload: {
+      category_id?: number;
+      name?: string;
+      description?: string;
+      price?: number;
+      is_active?: boolean;
+      api_type?: ServiceApiType;
+      provider_name?: string | null;
+      api_service_id?: string | null;
+    }
   ) =>
     request(`/api/admin/services/${id}`, {
       method: 'PATCH',
@@ -136,6 +157,85 @@ export const api = {
 
   deleteService: (id: number) =>
     request(`/api/admin/services/${id}`, { method: 'DELETE' }),
+
+  createBotButton: (payload: {
+    label: string;
+    target_type: BotButtonTargetType;
+    target_value: string;
+    row_width: BotButtonRowWidth;
+    is_active?: boolean;
+  }) =>
+    request<{ button: BotMenuButtonRecord; botButtons: BotMenuButtonRecord[] }>(
+      '/api/admin/bot-buttons',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  createBotButtonsBatch: (
+    buttons: Array<{
+      label: string;
+      target_type: BotButtonTargetType;
+      target_value: string;
+      row_width: BotButtonRowWidth;
+      is_active?: boolean;
+    }>
+  ) =>
+    request<{
+      ok: boolean;
+      addedCount: number;
+      skippedCount: number;
+      botButtons: BotMenuButtonRecord[];
+    }>('/api/admin/bot-buttons/batch', {
+      method: 'POST',
+      body: JSON.stringify({ buttons }),
+    }),
+
+  updateBotButton: (
+    id: number,
+    payload: {
+      label?: string;
+      target_type?: BotButtonTargetType;
+      target_value?: string;
+      row_width?: BotButtonRowWidth;
+      is_active?: boolean;
+    }
+  ) =>
+    request<{ button: BotMenuButtonRecord; botButtons: BotMenuButtonRecord[] }>(
+      `/api/admin/bot-buttons/${id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  toggleBotButtonVisibility: (id: number) =>
+    request<{ button: BotMenuButtonRecord; botButtons: BotMenuButtonRecord[] }>(
+      `/api/admin/bot-buttons/${id}/toggle`,
+      { method: 'POST' }
+    ),
+
+  moveBotButton: (id: number, direction: 'up' | 'down') =>
+    request<{ botButtons: BotMenuButtonRecord[] }>(
+      `/api/admin/bot-buttons/${id}/move`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ direction }),
+      }
+    ),
+
+  deleteBotButton: (id: number) =>
+    request<{ ok: boolean; botButtons: BotMenuButtonRecord[] }>(
+      `/api/admin/bot-buttons/${id}`,
+      { method: 'DELETE' }
+    ),
+
+  resetDefaultBotButtons: () =>
+    request<{ ok: boolean; botButtons: BotMenuButtonRecord[] }>(
+      '/api/admin/bot-buttons/reset-defaults',
+      { method: 'POST' }
+    ),
 
   updatePaymentMethod: (key: string, details: string, title?: string) =>
     request(`/api/admin/payment-methods/${key}`, {
@@ -305,4 +405,224 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(profitMargin !== undefined ? { profitMargin } : {}),
     }),
+
+  checkProviderBalance: (providerId: string) =>
+    request<{
+      ok: boolean;
+      providerId: string;
+      providerName?: string;
+      balance?: number;
+      currency?: string;
+      error?: string;
+    }>(`/api/admin/providers/${encodeURIComponent(providerId)}/balance`, {
+      method: 'POST',
+    }),
+
+  activatePrimaryProvider: (providerId: string) =>
+    request<{
+      ok: boolean;
+      provider: ProviderDirectoryItem;
+      providerDirectory: ProviderDirectoryItem[];
+    }>(`/api/admin/providers/${encodeURIComponent(providerId)}/activate`, {
+      method: 'POST',
+    }),
+
+  toggleProviderEnabled: (providerId: string) =>
+    request<{
+      ok: boolean;
+      provider: ProviderDirectoryItem;
+      providerDirectory: ProviderDirectoryItem[];
+    }>(`/api/admin/providers/${encodeURIComponent(providerId)}/toggle`, {
+      method: 'POST',
+    }),
+
+  getProvidersCatalogSummary: (refresh = false) =>
+    request<{
+      ok: boolean;
+      totalLiveServices: number;
+      providers: Array<{
+        providerId: string;
+        providerName: string;
+        category: 'sms' | 'smm';
+        configured: boolean;
+        publicCatalogAvailable: boolean;
+        totalServices: number;
+        ok: boolean;
+        envVar: string;
+        error?: string;
+      }>;
+    }>(`/api/providers/catalog-summary${refresh ? '?refresh=1' : ''}`),
+
+  getProviderCatalog: (
+    providerId: string,
+    opts: { category?: string; q?: string; page?: number; limit?: number; refresh?: boolean } = {}
+  ) => {
+    const params = new URLSearchParams();
+    if (opts.category && opts.category !== 'all') params.set('category', opts.category);
+    if (opts.q?.trim()) params.set('q', opts.q.trim());
+    if (opts.page) params.set('page', String(opts.page));
+    if (opts.limit) params.set('limit', String(opts.limit));
+    if (opts.refresh) params.set('refresh', '1');
+    const qs = params.toString();
+    return request<{
+      ok: boolean;
+      providerId: string;
+      providerName: string;
+      categoryType: 'sms' | 'smm';
+      configured: boolean;
+      publicCatalogAvailable: boolean;
+      envVar: string;
+      marginPercent: number;
+      error?: string;
+      items: Array<{
+        id: string;
+        providerId: string;
+        providerName: string;
+        categoryType: 'sms' | 'smm';
+        name: string;
+        englishName?: string;
+        category: string;
+        basePrice: number;
+        sellPrice: number;
+        currency: string;
+        quantityAvailable?: number;
+        min?: number;
+        max?: number;
+        refill?: boolean;
+        cancel?: boolean;
+        imported?: boolean;
+      }>;
+      categories: string[];
+      total: number;
+      filteredTotal: number;
+      page: number;
+      limit: number;
+      totalPages: number;
+    }>(`/api/providers/catalog/${encodeURIComponent(providerId)}${qs ? `?${qs}` : ''}`);
+  },
+
+  getProviderCatalogCountries: (
+    providerId: string,
+    serviceId: string,
+    refresh = false,
+    includeHidden = false
+  ) => {
+    const params = new URLSearchParams({ service: serviceId });
+    if (refresh) params.set('refresh', '1');
+    if (includeHidden) params.set('includeHidden', '1');
+    return request<{
+      ok: boolean;
+      providerId: string;
+      serviceId: string;
+      totalUnfilteredCount?: number;
+      countryRule?: {
+        mode: 'exclude' | 'only_allowed';
+        allowedIds: string[];
+        blockedIds: string[];
+      };
+      countries: Array<{
+        countryId: string;
+        countryName: string;
+        operator?: string;
+        cost: number;
+        sellPrice: number;
+        count: number;
+        currency: string;
+        importedServiceId?: number | null;
+        hiddenForUsers?: boolean;
+        inAllowedList?: boolean;
+        inBlockedList?: boolean;
+      }>;
+      error?: string;
+    }>(`/api/providers/catalog/${encodeURIComponent(providerId)}/countries?${params.toString()}`);
+  },
+
+  updateProviderCountryRule: (
+    providerId: string,
+    payload: {
+      serviceId: string;
+      action: 'set_mode' | 'allow' | 'allow_only_this' | 'remove' | 'restore' | 'reset';
+      countryId?: string;
+      mode?: 'exclude' | 'only_allowed';
+    }
+  ) =>
+    request<{
+      ok: boolean;
+      providerId: string;
+      serviceId: string;
+      countryRule: {
+        mode: 'exclude' | 'only_allowed';
+        allowedIds: string[];
+        blockedIds: string[];
+      };
+    }>(`/api/admin/providers/catalog/${encodeURIComponent(providerId)}/country-rules`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  importProviderCountryService: (
+    providerId: string,
+    payload: {
+      serviceId: string;
+      serviceName: string;
+      countryId: string;
+      countryName: string;
+      price: number;
+      customName?: string;
+      categoryId?: number;
+    }
+  ) =>
+    request<{
+      ok: boolean;
+      serviceId?: number;
+      categoryId?: number;
+      alreadyExists?: boolean;
+    }>(`/api/admin/providers/catalog/${encodeURIComponent(providerId)}/import-country`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  removeProviderCountryService: (providerId: string, serviceId: string, countryId: string) => {
+    const params = new URLSearchParams({ serviceId, countryId });
+    return request<{ ok: boolean; removedServiceId?: number }>(
+      `/api/admin/providers/catalog/${encodeURIComponent(providerId)}/import-country?${params.toString()}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  createProviderCatalogOrder: (
+    providerId: string,
+    payload: {
+      userId: number;
+      serviceId: string;
+      serviceName: string;
+      countryId?: string;
+      countryName?: string;
+      targetLink?: string;
+      quantity?: number;
+      unitPrice: number;
+    }
+  ) =>
+    request<{ order: OrderRecord; externalOrderId?: string | null; remainingBalance: number }>(
+      `/api/providers/catalog/${encodeURIComponent(providerId)}/order`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  importProviderCatalogServices: (
+    providerId: string,
+    payload: {
+      items?: Array<{ id: string; name: string; category?: string; price: number; min?: number; max?: number }>;
+      importTopCount?: number;
+    }
+  ) =>
+    request<{ ok: boolean; addedCount: number; skippedCount: number; categoryId?: number }>(
+      `/api/admin/providers/catalog/${encodeURIComponent(providerId)}/import`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
 };

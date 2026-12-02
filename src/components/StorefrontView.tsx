@@ -3,12 +3,15 @@ import {
   CheckCircle2,
   Copy,
   CreditCard,
+  Crown,
   ExternalLink,
   Globe,
   Headphones,
+  Layers,
   Package,
   RefreshCw,
   Repeat,
+  Shield,
   ShoppingBag,
   Smartphone,
   User,
@@ -18,20 +21,37 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { BootstrapData, ServiceRecord } from '../types';
+import type { NotifyFn } from '../utils/toastQueue';
 import LiveProvidersCatalog from './LiveProvidersCatalog';
+import MultiProviderCatalogView from './MultiProviderCatalogView';
 
-type UserSection = 'catalog' | 'herosms' | 'jap' | 'deposit' | 'orders' | 'profile' | 'referral' | 'support';
+type UserSection =
+  | 'catalog'
+  | 'api_catalog'
+  | 'grizzlysms'
+  | 'smspool'
+  | 'smmkings'
+  | 'herosms'
+  | 'jap'
+  | 'deposit'
+  | 'orders'
+  | 'profile'
+  | 'referral'
+  | 'support';
 
 interface Props {
   data: BootstrapData;
   onRefresh: () => Promise<void>;
   onSwitchUser: (telegramId: number) => void;
-  onNotify: (msg: string, type?: 'success' | 'error') => void;
+  onNotify: NotifyFn;
 }
 
 export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify }: Props) {
   const [section, setSection] = useState<UserSection>('catalog');
+  const [apiProviderId, setApiProviderId] = useState<string>('grizzlysms');
   const [selectedCategoryId, setSelectedCategoryId] = useState<number | 'all'>('all');
+  const [selectedProvider, setSelectedProvider] = useState<string>('all');
+  const [catalogQuery, setCatalogQuery] = useState('');
   const [activeService, setActiveService] = useState<ServiceRecord | null>(null);
   const [targetLink, setTargetLink] = useState('');
   const [quantity, setQuantity] = useState<number>(1);
@@ -47,10 +67,31 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
   // Simulated referral test registration
   const [newUserName, setNewUserName] = useState('');
 
+  const availableProviders = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of data.services) {
+      if (s.provider_name) set.add(s.provider_name);
+    }
+    return Array.from(set);
+  }, [data.services]);
+
   const filteredServices = useMemo(() => {
-    if (selectedCategoryId === 'all') return data.services;
-    return data.services.filter((s) => s.category_id === selectedCategoryId);
-  }, [data.services, selectedCategoryId]);
+    const q = catalogQuery.trim().toLowerCase();
+    return data.services.filter((s) => {
+      if (selectedCategoryId !== 'all' && s.category_id !== selectedCategoryId) return false;
+      if (selectedProvider !== 'all' && (s.provider_name || '') !== selectedProvider) return false;
+      if (
+        q &&
+        !s.name.toLowerCase().includes(q) &&
+        !s.description.toLowerCase().includes(q) &&
+        !(s.provider_name || '').toLowerCase().includes(q) &&
+        !(s.category_name || '').toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [data.services, selectedCategoryId, selectedProvider, catalogQuery]);
 
   const estimatedCost = useMemo(() => {
     if (!activeService) return 0;
@@ -106,9 +147,11 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
       const res = await api.checkSmsCode(orderId);
       await onRefresh();
       if (res.status === 'ok' && res.code) {
-        onNotify(`وصل كود التفعيل بنجاح: ${res.code}`);
+        onNotify(`وصل كود التفعيل بنجاح: ${res.code}`, 'success', { title: 'تم استلام الكود' });
       } else if (res.status === 'waiting') {
-        onNotify('لم يصل كود التفعيل بعد، يرجى المحاولة بعد لحظات.');
+        onNotify('لم يصل كود التفعيل بعد، يرجى المحاولة بعد لحظات.', 'info', {
+          title: 'بانتظار وصول الكود',
+        });
       } else {
         onNotify(res.message || 'تعذر قراءة حالة التفعيل.', 'error');
       }
@@ -123,9 +166,13 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
       const res = await api.cancelSmsOrder(orderId);
       await onRefresh();
       if (res.status === 'code_already_arrived' && res.code) {
-        onNotify(`وصل كود التفعيل بالفعل قبل الإلغاء: ${res.code}`);
+        onNotify(`وصل كود التفعيل بالفعل قبل الإلغاء: ${res.code}`, 'info', {
+          title: 'تم استلام الكود مسبقاً',
+        });
       } else {
-        onNotify(`تم إلغاء الطلب واسترداد $${res.refundedAmount.toFixed(2)} إلى محفظتك.`);
+        onNotify(`تم إلغاء الطلب واسترداد $${res.refundedAmount.toFixed(2)} إلى محفظتك.`, 'info', {
+          title: 'تم الإلغاء والاسترداد',
+        });
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'تعذر إلغاء الطلب.', 'error');
@@ -140,14 +187,19 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
       const res = await api.replaceSmsOrder(orderId);
       await onRefresh();
       if (res.status === 'replaced' && res.newPhone) {
-        onNotify(`تم إلغاء الرقم القديم وحجز رقم جديد فوراً: ${res.newPhone} بدون أي رسوم إضافية!`);
+        onNotify(`تم إلغاء الرقم القديم وحجز رقم جديد فوراً: ${res.newPhone} بدون أي رسوم إضافية!`, 'success', {
+          title: 'تم استبدال الرقم',
+        });
       } else if (res.status === 'code_already_arrived' && res.code) {
-        onNotify(`وصل كود التفعيل على الرقم الحالي قبل الاستبدال: ${res.code}`);
+        onNotify(`وصل كود التفعيل على الرقم الحالي قبل الاستبدال: ${res.code}`, 'info', {
+          title: 'تم استلام الكود',
+        });
       } else if (res.status === 'cancelled_and_refunded') {
         onNotify(
           res.error ||
             `تم إلغاء الرقم القديم واسترداد $${(res.refundedAmount ?? 0).toFixed(2)} لعدم توفر رقم بديل حالياً.`,
-          'error'
+          'warning',
+          { title: 'تم الإلغاء واسترداد الرصيد' }
         );
       }
     } catch (err) {
@@ -197,7 +249,7 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
 
   const copyText = (text: string) => {
     void navigator.clipboard?.writeText(text);
-    onNotify('تم النسخ إلى الحافظة.');
+    onNotify('تم النسخ إلى الحافظة بنجاح.', 'info', { title: 'تم النسخ', duration: 2500 });
   };
 
   const showHeroSection = data.settings.show_herosms_section !== '0';
@@ -205,6 +257,10 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
 
   const navItems: Array<{ id: UserSection; label: string; icon: typeof ShoppingBag }> = [
     { id: 'catalog', label: 'الأقسام والخدمات', icon: ShoppingBag },
+    { id: 'grizzlysms', label: 'برمجيات Grizzly SMS', icon: Smartphone },
+    { id: 'smspool', label: 'برمجيات SMSPool', icon: Shield },
+    { id: 'smmkings', label: 'خدمات SMMKings', icon: Crown },
+    { id: 'api_catalog', label: 'جميع خدمات المزودين (API)', icon: Layers },
     ...(showHeroSection
       ? [{ id: 'herosms' as const, label: data.settings.herosms_section_label || 'برمجيات Hero-SMS', icon: Smartphone }]
       : []),
@@ -282,9 +338,103 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
         })}
       </div>
 
+      {/* Custom Admin Bot Buttons Quick-Access Bar */}
+      {(() => {
+        const customButtons = (data.botButtons ?? []).filter((b) => !b.is_system && b.is_active);
+        if (customButtons.length === 0) return null;
+        return (
+          <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-sky-500/25 bg-sky-500/5 px-4 py-3">
+            <span className="text-xs font-bold text-sky-300">أزرار سريعة مخصصة:</span>
+            {customButtons.map((btn) => {
+              if (btn.target_type === 'url') {
+                return (
+                  <a
+                    key={btn.id}
+                    href={btn.target_value}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="rounded-lg border border-sky-500/35 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/15"
+                  >
+                    {btn.label}
+                  </a>
+                );
+              }
+              return (
+                <button
+                  key={btn.id}
+                  type="button"
+                  onClick={() => {
+                    if (btn.target_type === 'service') {
+                      const svc = data.services.find((s) => String(s.id) === btn.target_value);
+                      if (svc) {
+                        setSection('catalog');
+                        openOrderModal(svc);
+                      } else {
+                        onNotify('الخدمة المرتبطة بهذا الزر غير متاحة حالياً.', 'warning');
+                      }
+                    } else if (btn.target_type === 'category') {
+                      const catId = Number.parseInt(btn.target_value, 10);
+                      setSection('catalog');
+                      if (Number.isFinite(catId)) setSelectedCategoryId(catId);
+                    } else if (btn.target_type === 'provider') {
+                      if (btn.target_value === 'herosms') setSection('herosms');
+                      else if (btn.target_value === 'jap') setSection('jap');
+                      else if (
+                        btn.target_value === 'grizzlysms' ||
+                        btn.target_value === 'smspool' ||
+                        btn.target_value === 'smmkings'
+                      ) {
+                        setSection(btn.target_value);
+                      } else {
+                        setApiProviderId(btn.target_value || 'grizzlysms');
+                        setSection('api_catalog');
+                      }
+                    } else if (btn.target_type === 'text') {
+                      onNotify(btn.target_value, 'info', { title: btn.label, duration: 7000 });
+                    }
+                  }}
+                  className="rounded-lg border border-sky-500/35 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/15"
+                >
+                  {btn.label}
+                </button>
+              );
+            })}
+          </div>
+        );
+      })()}
+
       {/* SECTION: CATALOG */}
       {section === 'catalog' && (
         <div className="space-y-5">
+          <div className="flex flex-col gap-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-1 flex-wrap items-center gap-2.5">
+              <input
+                type="text"
+                value={catalogQuery}
+                onChange={(e) => setCatalogQuery(e.target.value)}
+                placeholder="ابحث بالاسم أو المزود (مثل: SMSPool، Peakerr، ChatGPT، يوتيوب)..."
+                className="min-w-[220px] flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+              />
+              <select
+                aria-label="تصفية حسب المزود"
+                value={selectedProvider}
+                onChange={(e) => setSelectedProvider(e.target.value)}
+                className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-200 focus:border-sky-500 focus:outline-none"
+              >
+                <option value="all">جميع المزودين ({availableProviders.length})</option>
+                {availableProviders.map((prov) => (
+                  <option key={prov} value={prov}>
+                    المزود: {prov}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="text-xs text-slate-400">
+              عرض <span className="font-mono font-bold text-white">{filteredServices.length}</span> من{' '}
+              <span className="font-mono text-slate-200">{data.services.length}</span> خدمة
+            </div>
+          </div>
+
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
@@ -322,57 +472,93 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
             </div>
           )}
 
-          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-            {filteredServices.map((svc) => {
-              const badge =
-                svc.api_type === 'sms'
-                  ? { label: 'Hero-SMS فوري', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' }
-                  : svc.api_type === 'smm'
-                    ? { label: 'JAP SMM تلقائي', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30' }
-                    : { label: 'تنفيذ مباشر', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' };
+          {filteredServices.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-900/40 p-10 text-center text-sm text-slate-400">
+              لا توجد خدمات مطابقة لخيارات البحث الحالية.
+            </div>
+          ) : (
+            <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+              {filteredServices.map((svc) => {
+                const providerLabel = svc.provider_name?.trim();
+                const badge =
+                  svc.api_type === 'sms'
+                    ? {
+                        label: providerLabel ? `${providerLabel} • SMS` : 'Hero-SMS فوري',
+                        cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+                      }
+                    : svc.api_type === 'smm'
+                      ? {
+                          label: providerLabel ? `${providerLabel} • SMM` : 'JAP SMM تلقائي',
+                          cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
+                        }
+                      : {
+                          label: providerLabel || 'تنفيذ مباشر',
+                          cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+                        };
 
-              return (
-                <div
-                  key={svc.id}
-                  className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/90 p-5 transition hover:border-sky-500/40"
-                >
-                  <div className="space-y-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="text-xs text-slate-400">
-                        {svc.category_icon} {svc.category_name}
-                      </span>
-                      <span className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${badge.cls}`}>
-                        {badge.label}
-                      </span>
+                return (
+                  <div
+                    key={svc.id}
+                    className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/90 p-5 transition hover:border-sky-500/40"
+                  >
+                    <div className="space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="text-xs text-slate-400">
+                          {svc.category_icon} {svc.category_name}
+                        </span>
+                        <span className={`shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${badge.cls}`}>
+                          {badge.label}
+                        </span>
+                      </div>
+                      <h3 className="text-base font-bold text-white leading-snug">{svc.name}</h3>
+                      <p className="text-xs text-slate-400 leading-relaxed">{svc.description}</p>
                     </div>
-                    <h3 className="text-base font-bold text-white leading-snug">{svc.name}</h3>
-                    <p className="text-xs text-slate-400 leading-relaxed">{svc.description}</p>
-                  </div>
 
-                  <div className="mt-5 space-y-3 border-t border-slate-800 pt-4">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-400">
-                        الحد: <span className="font-mono text-slate-200">{svc.min_amount}</span> —{' '}
-                        <span className="font-mono text-slate-200">{svc.max_amount}</span>
-                      </span>
-                      <span className="font-mono text-lg font-bold text-emerald-400">
-                        ${svc.price.toFixed(2)}
-                      </span>
+                    <div className="mt-5 space-y-3 border-t border-slate-800 pt-4">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-400">
+                          الحد: <span className="font-mono text-slate-200">{svc.min_amount}</span> —{' '}
+                          <span className="font-mono text-slate-200">{svc.max_amount}</span>
+                        </span>
+                        <span className="font-mono text-lg font-bold text-emerald-400">
+                          ${svc.price.toFixed(2)}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openOrderModal(svc)}
+                        disabled={data.currentUser.is_banned}
+                        className="w-full rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-bold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        طلب الخدمة الآن
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => openOrderModal(svc)}
-                      disabled={data.currentUser.is_banned}
-                      className="w-full rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-bold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      طلب الخدمة الآن
-                    </button>
                   </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </div>
+      )}
+
+      {/* SECTION: ALL LINKED API PROVIDERS & DIRECT TABS (GRIZZLY SMS / SMSPOOL / SMMKINGS) */}
+      {(section === 'api_catalog' ||
+        section === 'grizzlysms' ||
+        section === 'smspool' ||
+        section === 'smmkings') && (
+        <MultiProviderCatalogView
+          userId={data.currentUser.telegram_id}
+          userBalance={data.currentUser.balance}
+          isAdmin={data.isAdmin}
+          initialProviderId={section === 'api_catalog' ? apiProviderId : section}
+          botCategories={data.categories}
+          onOrderSuccess={async () => {
+            await onRefresh();
+            setSection('orders');
+          }}
+          onCatalogUpdated={onRefresh}
+          onNotify={onNotify}
+        />
       )}
 
       {/* SECTION: LIVE HERO-SMS ALL APPS & COUNTRIES */}

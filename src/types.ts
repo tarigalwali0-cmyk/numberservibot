@@ -32,6 +32,7 @@ export interface ServiceRecord {
   max_amount: number;
   api_type: ServiceApiType;
   api_service_id: string | null;
+  provider_name?: string | null;
   is_active: boolean;
 }
 
@@ -71,6 +72,8 @@ export interface OrderRecord {
   sms_service_code?: string | null;
   sms_country_id?: string | null;
   external_order_id?: string | null;
+  provider_id?: string | null;
+  provider_name?: string | null;
   channel_notified?: boolean;
   channel_notification_error?: string | null;
   channel_message?: string | null;
@@ -92,6 +95,28 @@ export interface BroadcastLogRecord {
   created_at: string;
 }
 
+export type BotButtonTargetType =
+  | 'builtin'
+  | 'service'
+  | 'category'
+  | 'provider'
+  | 'url'
+  | 'text';
+
+export type BotButtonRowWidth = 'full' | 'half';
+
+export interface BotMenuButtonRecord {
+  id: number;
+  label: string;
+  target_type: BotButtonTargetType;
+  target_value: string;
+  row_width: BotButtonRowWidth;
+  sort_order: number;
+  is_active: boolean;
+  is_system: boolean;
+  created_at: string;
+}
+
 export interface BootstrapData {
   adminId: number;
   currentUser: UserRecord;
@@ -104,6 +129,7 @@ export interface BootstrapData {
   paymentMethods: Record<string, PaymentMethod>;
   requiredChannels: RequiredChannelRecord[];
   settings: Record<string, string>;
+  botButtons: BotMenuButtonRecord[];
   userOrders: OrderRecord[];
   userDeposits: DepositRecord[];
   bot: { configured: boolean; running: boolean; username: string };
@@ -117,6 +143,24 @@ export interface DailyPerformancePoint {
   orders: number;
   revenue: number;
   cancelledOrders: number;
+}
+
+export interface ProviderDirectoryItem {
+  id: string;
+  name: string;
+  category: 'sms' | 'smm';
+  protocol: 'sms-activate-compat' | '5sim-rest' | 'smspool-rest' | 'vaksms-rest' | 'smm-v2';
+  protocolLabel: string;
+  endpointHost: string;
+  website: string;
+  envVar: string;
+  supportsCatalogSwitch: boolean;
+  summary: string;
+  bestFor: string;
+  highlights: string[];
+  configured: boolean;
+  enabled: boolean;
+  isPrimary: boolean;
 }
 
 export interface AdminOverviewData {
@@ -138,7 +182,9 @@ export interface AdminOverviewData {
   channels: RequiredChannelRecord[];
   publicChannelId: string;
   settings: Record<string, string>;
+  botButtons: BotMenuButtonRecord[];
   broadcastLogs: BroadcastLogRecord[];
   bot: { configured: boolean; running: boolean; username: string };
   providers: { heroSmsConfigured: boolean; japConfigured: boolean };
+  providerDirectory: ProviderDirectoryItem[];
 }

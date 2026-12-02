@@ -1,25 +1,37 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Bot, Shield, ShoppingBag, UserCircle2 } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Bot, Shield, ShoppingBag, UserCircle2, Wand2 } from 'lucide-react';
 import { api } from './api';
-import AdminDashboardView from './components/AdminDashboardView';
+import AdminDashboardView, { type AdminTab } from './components/AdminDashboardView';
 import StorefrontView from './components/StorefrontView';
+import ToastContainer from './components/ToastContainer';
 import type { BootstrapData } from './types';
+import {
+  createToastItem,
+  dismissToast,
+  enqueueToast,
+  type NotifyFn,
+  type ToastItem,
+} from './utils/toastQueue';
 
 export default function App() {
   const [activeUserId, setActiveUserId] = useState<number | undefined>(undefined);
   const [data, setData] = useState<BootstrapData | null>(null);
   const [mode, setMode] = useState<'storefront' | 'admin'>('storefront');
-  const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' } | null>(null);
+  const [adminInitialTab, setAdminInitialTab] = useState<AdminTab>('studio');
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastSeqRef = useRef(0);
 
-  const notify = useCallback((msg: string, type: 'success' | 'error' = 'success') => {
-    setToast({ msg, type });
+  const handleDismissToast = useCallback((id: string) => {
+    setToasts((prev) => dismissToast(prev, id));
   }, []);
 
-  useEffect(() => {
-    if (!toast) return;
-    const t = setTimeout(() => setToast(null), 4000);
-    return () => clearTimeout(t);
-  }, [toast]);
+  const notify: NotifyFn = useCallback((message, typeOrOptions, options) => {
+    toastSeqRef.current += 1;
+    const id = `toast-${Date.now()}-${toastSeqRef.current}`;
+    const item = createToastItem(id, message, typeOrOptions, options);
+    setToasts((prev) => enqueueToast(prev, item));
+    return id;
+  }, []);
 
   const loadBootstrap = useCallback(async (uid?: number) => {
     try {
@@ -60,7 +72,17 @@ export default function App() {
                 <select
                   aria-label="تبديل الحساب النشط"
                   value={data.currentUser.telegram_id}
-                  onChange={(e) => setActiveUserId(Number.parseInt(e.target.value, 10))}
+                  onChange={(e) => {
+                    const nextId = Number.parseInt(e.target.value, 10);
+                    setActiveUserId(nextId);
+                    const matched = data.users.find((u) => u.telegram_id === nextId);
+                    if (matched) {
+                      notify(`تم التبديل إلى حساب ${matched.first_name} (#${matched.account_id})`, 'info', {
+                        title: 'تبديل الحساب النشط',
+                        duration: 2800,
+                      });
+                    }
+                  }}
                   className="bg-transparent text-xs font-semibold text-slate-200 focus:outline-none"
                 >
                   {data.users.map((u) => (
@@ -84,17 +106,36 @@ export default function App() {
               </button>
 
               {data.isAdmin && (
-                <button
-                  type="button"
-                  onClick={() => setMode('admin')}
-                  className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold transition ${
-                    mode === 'admin'
-                      ? 'bg-amber-400 text-slate-950'
-                      : 'border border-slate-800 bg-slate-900 text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <Shield className="h-4 w-4" /> لوحة الإدارة
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdminInitialTab('studio');
+                      setMode('admin');
+                    }}
+                    className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold transition ${
+                      mode === 'admin' && adminInitialTab === 'studio'
+                        ? 'bg-emerald-500 text-slate-950'
+                        : 'border border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                    }`}
+                  >
+                    <Wand2 className="h-4 w-4" /> استوديو البوت
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdminInitialTab('transactions');
+                      setMode('admin');
+                    }}
+                    className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold transition ${
+                      mode === 'admin' && adminInitialTab !== 'studio'
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'border border-slate-800 bg-slate-900 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Shield className="h-4 w-4" /> لوحة الإدارة
+                  </button>
+                </>
               )}
             </div>
           )}
@@ -109,6 +150,7 @@ export default function App() {
           </div>
         ) : mode === 'admin' && data.isAdmin ? (
           <AdminDashboardView
+            initialTab={adminInitialTab}
             onRefreshParent={() => loadBootstrap(activeUserId)}
             onNotify={notify}
           />
@@ -122,20 +164,8 @@ export default function App() {
         )}
       </main>
 
-      {/* Toast Notification */}
-      {toast && (
-        <div className="fixed bottom-5 left-5 z-50 max-w-sm">
-          <div
-            className={`rounded-xl border px-4 py-3 text-sm font-semibold shadow-2xl ${
-              toast.type === 'error'
-                ? 'border-rose-500/40 bg-rose-950/95 text-rose-200'
-                : 'border-emerald-500/40 bg-emerald-950/95 text-emerald-200'
-            }`}
-          >
-            {toast.msg}
-          </div>
-        </div>
-      )}
+      {/* Customizable Toast Notifications */}
+      <ToastContainer toasts={toasts} onDismiss={handleDismissToast} position="bottom-left" />
     </div>
   );
 }

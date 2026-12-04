@@ -14,6 +14,7 @@ import {
 } from '../src/utils/dailyMetrics.ts';
 import {
   DEFAULT_BOT_MENU_BUTTONS,
+  findDuplicateAndOrphanBotButtons,
   type BotButtonRowWidth,
   type BotButtonTargetType,
   type BotMenuButtonRecord,
@@ -47,6 +48,7 @@ export interface ServiceRecord {
   category_id: number;
   name: string;
   description: string;
+  reply_message?: string | null;
   price: number;
   min_amount: number;
   max_amount: number;
@@ -92,6 +94,11 @@ export interface OrderRecord {
   channel_notified?: boolean;
   channel_notification_error?: string | null;
   channel_message?: string | null;
+  replace_count?: number;
+  replaced_phones?: string[];
+  last_number_assigned_at?: string | null;
+  pending_auto_replace?: boolean;
+  auto_replace_reason?: 'banned' | 'no_code' | 'manual' | null;
   created_at: string;
 }
 
@@ -118,6 +125,29 @@ export interface BroadcastLogRecord {
   created_at: string;
 }
 
+export type DeferredCancelStatus = 'pending' | 'cancelled' | 'expired' | 'failed';
+
+export interface DeferredCancelRecord {
+  id: number;
+  order_id: number;
+  user_id: number;
+  provider_id: string;
+  provider_name: string;
+  activation_id: string;
+  phone_number: string;
+  reason: 'banned' | 'no_code' | 'manual';
+  status: DeferredCancelStatus;
+  attempts: number;
+  max_attempts: number;
+  assigned_at: string;
+  unlock_at: string;
+  expires_at: string;
+  last_attempt_at: string | null;
+  completed_at: string | null;
+  last_error: string | null;
+  created_at: string;
+}
+
 class InMemoryDatabase {
   private users = new Map<number, UserRecord>();
   private categories = new Map<number, CategoryRecord>();
@@ -130,6 +160,7 @@ class InMemoryDatabase {
   private paymentMethods: Record<string, PaymentMethod> = {};
   private providerOverrides = new Map<string, ProviderItemOverride>();
   private botButtons = new Map<number, BotMenuButtonRecord>();
+  private deferredCancels = new Map<number, DeferredCancelRecord>();
 
   private nextAccountId = 1001;
   private nextCategoryId = 1;
@@ -139,6 +170,7 @@ class InMemoryDatabase {
   private nextChannelId = 1;
   private nextBroadcastId = 1;
   private nextBotButtonId = 1;
+  private nextDeferredCancelId = 1;
 
   constructor() {
     this.seedDefaults();
@@ -572,9 +604,19 @@ class InMemoryDatabase {
   deleteCategory(id: number): boolean {
     if (!this.categories.has(id)) return false;
     this.categories.delete(id);
+    const removedServiceIds = new Set<string>();
     for (const [svcId, svc] of this.services.entries()) {
       if (svc.category_id === id) {
         this.services.delete(svcId);
+        removedServiceIds.add(String(svcId));
+      }
+    }
+    // Keep bot menu clean: remove dangling buttons pointing to the deleted category or its services
+    for (const [btnId, btn] of this.botButtons.entries()) {
+      if (btn.target_type === 'category' && btn.target_value === String(id)) {
+        this.botButtons.delete(btnId);
+      } else if (btn.target_type === 'service' && removedServiceIds.has(btn.target_value)) {
+        this.botButtons.delete(btnId);
       }
     }
     return true;
@@ -650,7 +692,8 @@ class InMemoryDatabase {
     maxAmount = 100000,
     apiType: ServiceApiType = 'manual',
     apiServiceId: string | null = null,
-    providerName: string | null = null
+    providerName: string | null = null,
+    replyMessage: string | null = null
   ): number {
     const id = this.nextServiceId++;
     this.services.set(id, {
@@ -658,6 +701,7 @@ class InMemoryDatabase {
       category_id: categoryId,
       name: name.trim(),
       description: description.trim() || 'تنفيذ تلقائي وسريع',
+      reply_message: replyMessage?.trim() || null,
       price: Number(price.toFixed(2)),
       min_amount: minAmount,
       max_amount: maxAmount,
@@ -682,6 +726,7 @@ class InMemoryDatabase {
       category_id?: number;
       name?: string;
       description?: string;
+      reply_message?: string | null;
       price?: number;
       is_active?: boolean;
       api_type?: ServiceApiType;
@@ -699,6 +744,9 @@ class InMemoryDatabase {
     }
     if (updates.description !== undefined) {
       svc.description = updates.description.trim();
+    }
+    if (updates.reply_message !== undefined) {
+      svc.reply_message = updates.reply_message?.trim() || null;
     }
     if (updates.price !== undefined && Number.isFinite(updates.price) && updates.price >= 0) {
       svc.price = Number(updates.price.toFixed(2));
@@ -730,7 +778,15 @@ class InMemoryDatabase {
   }
 
   deleteService(serviceId: number): boolean {
-    return this.services.delete(serviceId);
+    const deleted = this.services.delete(serviceId);
+    if (deleted) {
+      for (const [btnId, btn] of this.botButtons.entries()) {
+        if (btn.target_type === 'service' && btn.target_value === String(serviceId)) {
+          this.botButtons.delete(btnId);
+        }
+      }
+    }
+    return deleted;
   }
 
   // ---- Deposits ----
@@ -888,6 +944,11 @@ class InMemoryDatabase {
       channel_notified: false,
       channel_notification_error: null,
       channel_message: null,
+      replace_count: 0,
+      replaced_phones: [],
+      last_number_assigned_at: resolvedApiType === 'sms' ? new Date().toISOString() : null,
+      pending_auto_replace: false,
+      auto_replace_reason: null,
       created_at: new Date().toISOString(),
     };
     this.orders.set(id, order);
@@ -897,17 +958,46 @@ class InMemoryDatabase {
   replaceSmsOrderNumber(
     orderId: number,
     newActivationId: string,
-    newPhoneNumber: string
+    newPhoneNumber: string,
+    reason?: 'banned' | 'no_code' | 'manual'
   ): OrderRecord | null {
     const order = this.orders.get(orderId);
     if (!order || order.status === 'cancelled' || order.status === 'completed') return null;
     const normalizedPhone = newPhoneNumber.startsWith('+') ? newPhoneNumber : `+${newPhoneNumber}`;
+    const prevPhone = order.phone_number?.trim();
+    const history = Array.isArray(order.replaced_phones) ? [...order.replaced_phones] : [];
+    if (prevPhone && !history.includes(prevPhone)) {
+      history.push(prevPhone);
+    }
+    order.replaced_phones = history;
+    order.replace_count = (order.replace_count ?? 0) + 1;
     order.activation_id = newActivationId;
     order.phone_number = normalizedPhone;
     order.target_link = `${normalizedPhone} (Act: ${newActivationId})`;
     order.sms_code = null;
     order.status = 'processing';
+    order.last_number_assigned_at = new Date().toISOString();
+    order.pending_auto_replace = false;
+    order.auto_replace_reason = reason ?? null;
     return order;
+  }
+
+  markOrderPendingAutoReplace(
+    orderId: number,
+    pending: boolean,
+    reason?: 'banned' | 'no_code' | 'manual'
+  ): OrderRecord | null {
+    const order = this.orders.get(orderId);
+    if (!order || order.status !== 'processing') return null;
+    order.pending_auto_replace = pending;
+    order.auto_replace_reason = pending ? (reason ?? 'banned') : null;
+    return order;
+  }
+
+  getActiveProcessingSmsOrders(): OrderRecord[] {
+    return Array.from(this.orders.values()).filter(
+      (o) => o.api_type === 'sms' && o.status === 'processing' && Boolean(o.activation_id)
+    );
   }
 
   updateOrderStatus(orderId: number, status: OrderRecord['status']): OrderRecord | null {
@@ -1105,6 +1195,7 @@ class InMemoryDatabase {
     label: string;
     target_type: BotButtonTargetType;
     target_value: string;
+    reply_message?: string | null;
     row_width?: BotButtonRowWidth;
     is_active?: boolean;
   }): BotMenuButtonRecord {
@@ -1116,6 +1207,7 @@ class InMemoryDatabase {
       label: params.label.trim(),
       target_type: params.target_type,
       target_value: params.target_value.trim(),
+      reply_message: params.reply_message?.trim() || null,
       row_width: params.row_width === 'half' ? 'half' : 'full',
       sort_order: maxSort + 10,
       is_active: params.is_active ?? true,
@@ -1129,7 +1221,10 @@ class InMemoryDatabase {
   updateBotButton(
     id: number,
     updates: Partial<
-      Pick<BotMenuButtonRecord, 'label' | 'target_type' | 'target_value' | 'row_width' | 'is_active' | 'sort_order'>
+      Pick<
+        BotMenuButtonRecord,
+        'label' | 'target_type' | 'target_value' | 'reply_message' | 'row_width' | 'is_active' | 'sort_order'
+      >
     >
   ): BotMenuButtonRecord | null {
     const btn = this.botButtons.get(id);
@@ -1150,6 +1245,9 @@ class InMemoryDatabase {
     }
     if (updates.target_value !== undefined && updates.target_value.trim()) {
       btn.target_value = updates.target_value.trim();
+    }
+    if (updates.reply_message !== undefined) {
+      btn.reply_message = updates.reply_message?.trim() || null;
     }
     if (updates.row_width === 'full' || updates.row_width === 'half') {
       btn.row_width = updates.row_width;
@@ -1195,9 +1293,134 @@ class InMemoryDatabase {
     return this.botButtons.delete(id);
   }
 
+  cleanupDuplicateAndOrphanBotButtons(): {
+    removedDuplicates: number;
+    removedOrphans: number;
+    botButtons: BotMenuButtonRecord[];
+  } {
+    const plan = findDuplicateAndOrphanBotButtons(
+      this.getBotButtons(true),
+      new Set(this.services.keys()),
+      new Set(this.categories.keys())
+    );
+    for (const id of plan.duplicateIds) {
+      this.botButtons.delete(id);
+    }
+    for (const id of plan.orphanIds) {
+      this.botButtons.delete(id);
+    }
+    const normalized = this.getBotButtons(true);
+    normalized.forEach((b, i) => {
+      b.sort_order = (i + 1) * 10;
+    });
+    return {
+      removedDuplicates: plan.duplicateIds.length,
+      removedOrphans: plan.orphanIds.length,
+      botButtons: normalized,
+    };
+  }
+
   resetDefaultBotButtons(): BotMenuButtonRecord[] {
     this.seedDefaultBotButtons();
     return this.getBotButtons(true);
+  }
+
+  // ---- Background Deferred Cancellation Queue (Zero-Delay Number Swap) ----
+  enqueueDeferredCancel(params: {
+    orderId: number;
+    userId: number;
+    providerId: string;
+    providerName: string;
+    activationId: string;
+    phoneNumber: string;
+    reason: 'banned' | 'no_code' | 'manual';
+    assignedAtIso?: string | null;
+    unlockAfterSec?: number;
+    ttlMinutes?: number;
+    maxAttempts?: number;
+  }): DeferredCancelRecord {
+    const existing = Array.from(this.deferredCancels.values()).find(
+      (j) =>
+        j.status === 'pending' &&
+        j.provider_id === params.providerId &&
+        j.activation_id === params.activationId
+    );
+    if (existing) return existing;
+
+    const nowMs = Date.now();
+    const assignedMs = params.assignedAtIso ? Date.parse(params.assignedAtIso) : nowMs;
+    const baseMs = Number.isFinite(assignedMs) ? assignedMs : nowMs;
+    const unlockSec = Math.max(10, params.unlockAfterSec ?? 120);
+    const unlockMs = Math.max(nowMs + 5_000, baseMs + unlockSec * 1000);
+    const expiresMs = nowMs + Math.max(5, params.ttlMinutes ?? 25) * 60 * 1000;
+
+    const id = this.nextDeferredCancelId++;
+    const record: DeferredCancelRecord = {
+      id,
+      order_id: params.orderId,
+      user_id: params.userId,
+      provider_id: params.providerId,
+      provider_name: params.providerName,
+      activation_id: params.activationId,
+      phone_number: params.phoneNumber.startsWith('+') ? params.phoneNumber : `+${params.phoneNumber}`,
+      reason: params.reason,
+      status: 'pending',
+      attempts: 0,
+      max_attempts: Math.max(5, params.maxAttempts ?? 25),
+      assigned_at: new Date(baseMs).toISOString(),
+      unlock_at: new Date(unlockMs).toISOString(),
+      expires_at: new Date(expiresMs).toISOString(),
+      last_attempt_at: null,
+      completed_at: null,
+      last_error: null,
+      created_at: new Date(nowMs).toISOString(),
+    };
+    this.deferredCancels.set(id, record);
+
+    if (this.deferredCancels.size > 200) {
+      const finished = Array.from(this.deferredCancels.values())
+        .filter((j) => j.status !== 'pending')
+        .sort((a, b) => a.id - b.id);
+      for (const old of finished.slice(0, this.deferredCancels.size - 200)) {
+        this.deferredCancels.delete(old.id);
+      }
+    }
+    return record;
+  }
+
+  listDeferredCancels(limit = 50): DeferredCancelRecord[] {
+    return Array.from(this.deferredCancels.values())
+      .sort((a, b) => b.id - a.id)
+      .slice(0, limit);
+  }
+
+  getPendingDeferredCancels(): DeferredCancelRecord[] {
+    return Array.from(this.deferredCancels.values())
+      .filter((j) => j.status === 'pending')
+      .sort((a, b) => a.id - b.id);
+  }
+
+  countPendingDeferredCancelsForOrder(orderId: number): number {
+    let count = 0;
+    for (const j of this.deferredCancels.values()) {
+      if (j.order_id === orderId && j.status === 'pending') count += 1;
+    }
+    return count;
+  }
+
+  updateDeferredCancel(
+    id: number,
+    patch: Partial<
+      Pick<
+        DeferredCancelRecord,
+        'status' | 'attempts' | 'last_attempt_at' | 'completed_at' | 'last_error' | 'unlock_at'
+      >
+    >
+  ): DeferredCancelRecord | null {
+    const job = this.deferredCancels.get(id);
+    if (!job) return null;
+    Object.assign(job, patch);
+    return job;
   }
 }
 

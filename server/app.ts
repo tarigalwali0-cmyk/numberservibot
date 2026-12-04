@@ -7,7 +7,15 @@ import {
   cancelHeroSmsOrder,
   inferSmsCoordsFromName,
   replaceHeroSmsOrderNumber,
+  runAutoReplaceWatchdogSweep,
+  runDeferredCancelBackgroundWorker,
 } from './services/smsOrderActions.ts';
+import {
+  getSmsReplacementPolicy,
+  updateSmsReplacementPolicy,
+  type SmsReplacementPolicy,
+  type SmsReplaceReason,
+} from './services/grizzlyAutoReplace.ts';
 import {
   checkProviderBalance,
   getProviderApiKey,
@@ -42,6 +50,16 @@ import {
   resolveProviderForService,
 } from './services/providerOrderRouter.ts';
 import { validateBotButtonInput } from './services/botMenuBuilder.ts';
+import {
+  createSmsEndpointMapping,
+  deleteSmsEndpointMapping,
+  listAllowlistedSmsProviders,
+  listSmsEndpointMappings,
+  setAllSmsEndpointMappingsActive,
+  updateSmsEndpointMapping,
+  type CreateSmsEndpointMappingInput,
+} from './services/smsProviderAbstraction.ts';
+import { telegrafServiceManager } from './bot/telegrafBot.ts';
 import { telegramBot } from './telegramBot.ts';
 import {
   calculateSmmTotalCost,
@@ -108,6 +126,7 @@ app.get('/api/bootstrap', (req, res) => {
     botButtons: db.getBotButtons(false),
     userOrders: db.getUserOrders(currentUser.telegram_id, 25),
     userDeposits: db.getDeposits(currentUser.telegram_id),
+    replacementPolicy: getSmsReplacementPolicy(),
     bot: telegramBot.getStatus(),
     providers: {
       heroSmsConfigured: smsClient.isConfigured(),
@@ -396,7 +415,13 @@ app.post('/api/orders/:id/check-sms', async (req, res) => {
 // ---- Cancel SMS Order & Refund ----
 app.post('/api/orders/:id/cancel-sms', async (req, res) => {
   const orderId = Number.parseInt(req.params.id, 10);
-  const result = await cancelHeroSmsOrder(orderId);
+  const body = (req.body ?? {}) as { userId?: number };
+  const requestingUserId =
+    body.userId !== undefined ? resolveUserId(body.userId) : undefined;
+  const result = await cancelHeroSmsOrder(orderId, {
+    requestingUserId,
+    isAdmin: requestingUserId === undefined || requestingUserId === ADMIN_ID,
+  });
   if (result.status === 'error') {
     res.status(400).json({ error: result.error || 'تعذر إلغاء الطلب.' });
     return;
@@ -405,7 +430,8 @@ app.post('/api/orders/:id/cancel-sms', async (req, res) => {
     res.status(409).json({
       status: result.status,
       earlyCancel: result.earlyCancel,
-      error: result.error || 'تعذر إلغاء الحجز لدى Hero-SMS حالياً.',
+      retryAfterSeconds: result.retryAfterSeconds,
+      error: result.error || 'تعذر إلغاء الحجز لدى المزود حالياً.',
       order: result.order,
     });
     return;
@@ -428,19 +454,42 @@ app.post('/api/orders/:id/cancel-sms', async (req, res) => {
   });
 });
 
-// ---- Instant 1-Tap Replace Hero-SMS Number ----
+// ---- Instant 1-Tap Zero-Fee Replace SMS Number (GrizzlySMS & All Providers) ----
 app.post('/api/orders/:id/replace-sms', async (req, res) => {
   const orderId = Number.parseInt(req.params.id, 10);
-  const result = await replaceHeroSmsOrderNumber(orderId);
-  if (result.status === 'error') {
-    res.status(400).json({ error: result.error || 'تعذر استبدال الرقم.' });
+  const body = (req.body ?? {}) as {
+    reason?: unknown;
+    queueIfEarlyCancel?: unknown;
+    userId?: number;
+  };
+  const validReason: SmsReplaceReason =
+    body.reason === 'banned' || body.reason === 'no_code' || body.reason === 'manual'
+      ? body.reason
+      : 'banned';
+  const requestingUserId =
+    body.userId !== undefined ? resolveUserId(body.userId) : undefined;
+
+  const result = await replaceHeroSmsOrderNumber(orderId, {
+    reason: validReason,
+    queueIfEarlyCancel: body.queueIfEarlyCancel !== false,
+    requestingUserId,
+    isAdmin: requestingUserId === undefined || requestingUserId === ADMIN_ID,
+  });
+  if (result.status === 'error' || result.status === 'limit_reached') {
+    res.status(400).json({
+      status: result.status,
+      error: result.error || 'تعذر استبدال الرقم.',
+      replaceCount: result.replaceCount,
+      maxFreeReplacements: result.maxFreeReplacements,
+    });
     return;
   }
   if (result.status === 'cancel_failed') {
     res.status(409).json({
       status: result.status,
       earlyCancel: result.earlyCancel,
-      error: result.error || 'تعذر إلغاء الحجز القديم من موقع Hero-SMS حالياً.',
+      retryAfterSeconds: result.retryAfterSeconds,
+      error: result.error || 'تعذر إلغاء الحجز القديم من الموقع حالياً.',
       order: result.order,
     });
     return;
@@ -581,18 +630,31 @@ app.delete('/api/admin/categories/:id', (req, res) => {
 });
 
 app.post('/api/admin/services', (req, res) => {
-  const { categoryId, name, description, price, minAmount, maxAmount, apiType, providerName, apiServiceId } =
-    req.body as {
-      categoryId?: number;
-      name?: string;
-      description?: string;
-      price?: number;
-      minAmount?: number;
-      maxAmount?: number;
-      apiType?: ServiceApiType;
-      providerName?: string | null;
-      apiServiceId?: string | null;
-    };
+  const {
+    categoryId,
+    name,
+    description,
+    replyMessage,
+    reply_message,
+    price,
+    minAmount,
+    maxAmount,
+    apiType,
+    providerName,
+    apiServiceId,
+  } = req.body as {
+    categoryId?: number;
+    name?: string;
+    description?: string;
+    replyMessage?: string | null;
+    reply_message?: string | null;
+    price?: number;
+    minAmount?: number;
+    maxAmount?: number;
+    apiType?: ServiceApiType;
+    providerName?: string | null;
+    apiServiceId?: string | null;
+  };
   const catId = Number.parseInt(String(categoryId), 10);
   const parsedPrice = Number.parseFloat(String(price));
   if (!db.getCategoryById(catId) || !name?.trim() || !Number.isFinite(parsedPrice) || parsedPrice < 0) {
@@ -607,6 +669,11 @@ app.post('/api/admin/services', (req, res) => {
     allowedType === 'sms' ? 'Hero-SMS' : allowedType === 'smm' ? 'JustAnotherPanel' : 'تنفيذ مباشر';
   const resolvedProvider = providerName?.trim() || defaultProvider;
   const resolvedApiId = apiServiceId?.trim() || null;
+  const rawReply = (reply_message ?? replyMessage ?? '').trim();
+  if (rawReply.length > 1500) {
+    res.status(400).json({ error: 'رسالة الرد المخصصة للخدمة طويلة جداً (الحد الأقصى 1500 حرف).' });
+    return;
+  }
 
   const id = db.addService(
     catId,
@@ -617,28 +684,44 @@ app.post('/api/admin/services', (req, res) => {
     maxAmt,
     allowedType,
     resolvedApiId,
-    resolvedProvider
+    resolvedProvider,
+    rawReply || null
   );
   res.status(201).json({ service: db.getServiceById(id) });
 });
 
 app.patch('/api/admin/services/:id', (req, res) => {
   const id = Number.parseInt(req.params.id, 10);
-  const { category_id, name, description, price, is_active, api_type, provider_name, api_service_id } =
-    req.body as {
-      category_id?: number;
-      name?: string;
-      description?: string;
-      price?: number;
-      is_active?: boolean;
-      api_type?: ServiceApiType;
-      provider_name?: string | null;
-      api_service_id?: string | null;
-    };
+  const {
+    category_id,
+    name,
+    description,
+    reply_message,
+    price,
+    is_active,
+    api_type,
+    provider_name,
+    api_service_id,
+  } = req.body as {
+    category_id?: number;
+    name?: string;
+    description?: string;
+    reply_message?: string | null;
+    price?: number;
+    is_active?: boolean;
+    api_type?: ServiceApiType;
+    provider_name?: string | null;
+    api_service_id?: string | null;
+  };
+  if (reply_message !== undefined && reply_message !== null && String(reply_message).trim().length > 1500) {
+    res.status(400).json({ error: 'رسالة الرد المخصصة للخدمة طويلة جداً (الحد الأقصى 1500 حرف).' });
+    return;
+  }
   const updated = db.updateService(id, {
     category_id: category_id !== undefined ? Number.parseInt(String(category_id), 10) : undefined,
     name,
     description,
+    reply_message,
     price: price !== undefined ? Number.parseFloat(String(price)) : undefined,
     is_active,
     api_type,
@@ -696,6 +779,7 @@ app.post('/api/admin/bot-buttons', (req, res) => {
     label?: string;
     target_type?: string;
     target_value?: string;
+    reply_message?: string | null;
     row_width?: string;
     is_active?: boolean;
   };
@@ -728,6 +812,7 @@ app.post('/api/admin/bot-buttons/batch', (req, res) => {
       label?: string;
       target_type?: string;
       target_value?: string;
+      reply_message?: string | null;
       row_width?: string;
       is_active?: boolean;
     }>;
@@ -783,6 +868,14 @@ app.post('/api/admin/bot-buttons/batch', (req, res) => {
   });
 });
 
+app.post('/api/admin/bot-buttons/cleanup', (_req, res) => {
+  const result = db.cleanupDuplicateAndOrphanBotButtons();
+  res.json({
+    ok: true,
+    ...result,
+  });
+});
+
 app.patch('/api/admin/bot-buttons/:id', (req, res) => {
   const id = Number.parseInt(req.params.id, 10);
   const existing = db.getBotButtonById(id);
@@ -794,6 +887,7 @@ app.patch('/api/admin/bot-buttons/:id', (req, res) => {
     label?: string;
     target_type?: string;
     target_value?: string;
+    reply_message?: string | null;
     row_width?: string;
     is_active?: boolean;
   };
@@ -801,6 +895,7 @@ app.patch('/api/admin/bot-buttons/:id', (req, res) => {
     label: body.label ?? existing.label,
     target_type: body.target_type ?? existing.target_type,
     target_value: body.target_value ?? existing.target_value,
+    reply_message: body.reply_message !== undefined ? body.reply_message : existing.reply_message ?? null,
     row_width: body.row_width ?? existing.row_width,
     is_active: body.is_active ?? existing.is_active,
   };
@@ -889,17 +984,41 @@ app.put('/api/admin/settings', (req, res) => {
     'referral_text',
     'referral_reward',
     'public_channel_id',
+    'categories_menu_text',
+    'show_herosms_section',
+    'show_jap_section',
+    'herosms_section_label',
+    'herosms_section_text',
+    'jap_section_label',
+    'jap_section_text',
+    'provider_profit_margin',
+    'studio_countries_json',
   ]);
-  const updates = req.body as Record<string, string>;
-  for (const [k, v] of Object.entries(updates)) {
-    if (allowedKeys.has(k) && typeof v === 'string') {
-      if (k === 'referral_reward') {
-        const parsed = Number.parseFloat(v);
-        if (!Number.isFinite(parsed) || parsed < 0) continue;
-        db.setSetting(k, String(parsed));
-      } else {
-        db.setSetting(k, v.trim());
+  const updates = req.body as Record<string, unknown>;
+  for (const [k, rawVal] of Object.entries(updates)) {
+    if (!allowedKeys.has(k) || typeof rawVal !== 'string') continue;
+    const v = rawVal.trim();
+    if (k === 'referral_reward') {
+      const parsed = Number.parseFloat(v);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 500) continue;
+      db.setSetting(k, String(parsed));
+    } else if (k === 'provider_profit_margin') {
+      const parsed = Number.parseFloat(v);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 500) continue;
+      db.setSetting(k, String(parsed));
+    } else if (k === 'show_herosms_section' || k === 'show_jap_section') {
+      db.setSetting(k, v === '0' ? '0' : '1');
+    } else if (k === 'studio_countries_json') {
+      try {
+        const parsed = JSON.parse(v);
+        if (Array.isArray(parsed) && parsed.length > 0 && parsed.length <= 200) {
+          db.setSetting(k, JSON.stringify(parsed));
+        }
+      } catch {
+        // Ignore malformed JSON
       }
+    } else if (v.length <= 2500) {
+      db.setSetting(k, v);
     }
   }
   res.json({ settings: db.getAllSettings() });
@@ -1674,6 +1793,221 @@ app.delete('/api/admin/providers/catalog/:providerId/import-country', (req, res)
   }
   res.json(result);
 });
+
+// ---- Telegraf Controller & Parameterized SMS Endpoint Mapping Config APIs ----
+app.get('/api/sms-config/mappings', (_req, res) => {
+  res.json({
+    ok: true,
+    providers: listAllowlistedSmsProviders(),
+    mappings: listSmsEndpointMappings(),
+    telegraf: telegrafServiceManager.getStatus(),
+    replacementPolicy: getSmsReplacementPolicy(),
+    deferredCancels: db.listDeferredCancels(30),
+  });
+});
+
+app.get('/api/sms-config/replacement-policy', (_req, res) => {
+  res.json({
+    ok: true,
+    policy: getSmsReplacementPolicy(),
+  });
+});
+
+app.put('/api/sms-config/replacement-policy', (req, res) => {
+  const body = (req.body ?? {}) as Partial<SmsReplacementPolicy>;
+  const policy = updateSmsReplacementPolicy({
+    autoReplaceEnabled:
+      typeof body.autoReplaceEnabled === 'boolean' ? body.autoReplaceEnabled : undefined,
+    autoReplaceTimeoutSec:
+      body.autoReplaceTimeoutSec !== undefined ? Number(body.autoReplaceTimeoutSec) : undefined,
+    maxFreeReplacements:
+      body.maxFreeReplacements !== undefined ? Number(body.maxFreeReplacements) : undefined,
+    avoidDuplicateNumbers:
+      typeof body.avoidDuplicateNumbers === 'boolean' ? body.avoidDuplicateNumbers : undefined,
+    queueEarlyCancelAutoRetry:
+      typeof body.queueEarlyCancelAutoRetry === 'boolean'
+        ? body.queueEarlyCancelAutoRetry
+        : undefined,
+    instantSwapWithBackgroundCancel:
+      typeof body.instantSwapWithBackgroundCancel === 'boolean'
+        ? body.instantSwapWithBackgroundCancel
+        : undefined,
+  });
+  res.json({ ok: true, policy });
+});
+
+app.get('/api/sms-config/deferred-cancels', (_req, res) => {
+  const jobs = db.listDeferredCancels(50);
+  const pendingCount = jobs.filter((j) => j.status === 'pending').length;
+  res.json({
+    ok: true,
+    pendingCount,
+    jobs,
+  });
+});
+
+app.post('/api/sms-config/deferred-cancels/run', async (_req, res) => {
+  try {
+    const summary = await runDeferredCancelBackgroundWorker();
+    const jobs = db.listDeferredCancels(50);
+    const pendingCount = jobs.filter((j) => j.status === 'pending').length;
+    res.json({
+      ok: true,
+      summary,
+      pendingCount,
+      jobs,
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to run deferred cancellation sweep.',
+    });
+  }
+});
+
+app.post('/api/sms-config/mappings', (req, res) => {
+  try {
+    const body = (req.body ?? {}) as Partial<CreateSmsEndpointMappingInput> & {
+      syncToBotCatalog?: boolean;
+    };
+    const created = createSmsEndpointMapping({
+      buttonLabel: String(body.buttonLabel ?? ''),
+      providerId: String(body.providerId ?? ''),
+      endpointUrl: body.endpointUrl ? String(body.endpointUrl) : undefined,
+      country_id: String(body.country_id ?? ''),
+      countryName: body.countryName ? String(body.countryName) : undefined,
+      service_id: String(body.service_id ?? ''),
+      serviceName: body.serviceName ? String(body.serviceName) : undefined,
+      priceUsd: body.priceUsd !== undefined ? Number(body.priceUsd) : 1.0,
+      rowWidth: body.rowWidth === 'half' ? 'half' : 'full',
+      isActive: body.isActive !== false,
+    });
+
+    let syncedServiceId: number | null = null;
+    if (body.syncToBotCatalog) {
+      const firstCat = db.getCategories()[0];
+      if (firstCat) {
+        syncedServiceId = db.addService(
+          firstCat.id,
+          created.buttonLabel,
+          `SMS API ${created.providerName} (${created.service_id}:${created.country_id})`,
+          created.priceUsd,
+          1,
+          1,
+          'sms',
+          `${created.service_id}:${created.country_id}`,
+          created.providerName
+        );
+        db.addBotButton({
+          label: created.buttonLabel,
+          target_type: 'service',
+          target_value: String(syncedServiceId),
+          row_width: created.rowWidth,
+          is_active: created.isActive,
+        });
+      }
+    }
+
+    res.status(201).json({
+      ok: true,
+      mapping: created,
+      syncedServiceId,
+      mappings: listSmsEndpointMappings(),
+      telegraf: telegrafServiceManager.getStatus(),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to create SMS endpoint mapping.',
+    });
+  }
+});
+
+app.patch('/api/sms-config/mappings/bulk-active', (req, res) => {
+  const body = (req.body ?? {}) as { isActive?: unknown };
+  if (typeof body.isActive !== 'boolean') {
+    res.status(400).json({ error: 'isActive boolean value is required.' });
+    return;
+  }
+  const mappings = setAllSmsEndpointMappingsActive(body.isActive);
+  res.json({
+    ok: true,
+    isActive: body.isActive,
+    updatedCount: mappings.length,
+    mappings,
+    telegraf: telegrafServiceManager.getStatus(),
+  });
+});
+
+app.patch('/api/sms-config/mappings/:id', (req, res) => {
+  try {
+    const id = String(req.params.id ?? '').trim();
+    const updated = updateSmsEndpointMapping(
+      id,
+      (req.body ?? {}) as Partial<CreateSmsEndpointMappingInput>
+    );
+    if (!updated) {
+      res.status(404).json({ error: 'Endpoint mapping not found.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      mapping: updated,
+      mappings: listSmsEndpointMappings(),
+      telegraf: telegrafServiceManager.getStatus(),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to update SMS endpoint mapping.',
+    });
+  }
+});
+
+app.delete('/api/sms-config/mappings/:id', (req, res) => {
+  const id = String(req.params.id ?? '').trim();
+  if (!deleteSmsEndpointMapping(id)) {
+    res.status(404).json({ error: 'Endpoint mapping not found.' });
+    return;
+  }
+  res.json({
+    ok: true,
+    mappings: listSmsEndpointMappings(),
+    telegraf: telegrafServiceManager.getStatus(),
+  });
+});
+
+app.post('/api/sms-config/test-purchase', async (req, res) => {
+  const body = (req.body ?? {}) as {
+    providerId?: string;
+    country_id?: string;
+    service_id?: string;
+    endpointUrl?: string;
+    liveExecute?: boolean;
+  };
+  const { controller } = telegrafServiceManager.getBundle();
+  const result = await controller.testParameterizedCommand({
+    providerId: String(body.providerId ?? ''),
+    country_id: String(body.country_id ?? ''),
+    service_id: String(body.service_id ?? ''),
+    endpointUrl: body.endpointUrl ? String(body.endpointUrl) : undefined,
+    liveExecute: Boolean(body.liveExecute),
+  });
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+// ---- Background Zero-Fee Auto-Replace Watchdog (GrizzlySMS & SMS Orders) ----
+let watchdogRunning = false;
+const autoReplaceWatchdogTimer = setInterval(() => {
+  if (watchdogRunning) return;
+  watchdogRunning = true;
+  void runAutoReplaceWatchdogSweep((event) => telegramBot.notifyWatchdogOrderEvent(event))
+    .catch((err) => {
+      console.error('[SmsAutoReplaceWatchdog] Sweep error:', err);
+    })
+    .finally(() => {
+      watchdogRunning = false;
+    });
+}, 15_000);
+autoReplaceWatchdogTimer.unref();
+
 
 
 

@@ -12,6 +12,7 @@ import {
   getUtf8ByteLength,
   parseServiceCodeAndCountry,
   planButtonsFromCatalog,
+  renderClientServiceReply,
   simulateTelegramBotStep,
   validateBotButtonStructure,
 } from './botStructureStudio';
@@ -291,4 +292,38 @@ test('simulateTelegramBotStep navigates main menu -> categories -> category -> s
   const orderPreview = simulateTelegramBotStep('order_sim_10', state);
   assert.equal(orderPreview.routeType, 'order_preview');
   assert.equal(getUtf8ByteLength(orderPreview.callbackData), 12);
+
+  const adminDash = simulateTelegramBotStep('admin_dashboard', state);
+  assert.equal(adminDash.routeType, 'builtin');
+  assert.ok(adminDash.title.includes('لوحة تحكم الإدارة'));
 });
+
+test('simulateTelegramBotStep renders custom service/button reply_message templates with variable interpolation', () => {
+  const customButtons: BotMenuButtonRecord[] = [
+    ...sampleButtons.slice(0, 1),
+    {
+      ...sampleButtons[1],
+      reply_message: '🎉 أهلاً {user_name}! {service_name} متوفرة بسعر ${price} عبر {provider}',
+    },
+  ];
+  const screen = simulateTelegramBotStep('svc_10', {
+    buttons: customButtons,
+    services: sampleServices,
+    categories: sampleCategories,
+    providers: sampleProviders,
+  });
+  assert.equal(screen.routeType, 'service');
+  assert.ok(
+    screen.messageLines.some((line) =>
+      line.includes('🎉 أهلاً أحمد! واتساب السعودية (GrizzlySMS) متوفرة بسعر $1.50 عبر GrizzlySMS')
+    )
+  );
+  assert.equal(
+    renderClientServiceReply('{service_name} - ${price}', {
+      serviceName: 'تست',
+      price: 3.5,
+    }),
+    'تست - $3.50'
+  );
+});
+

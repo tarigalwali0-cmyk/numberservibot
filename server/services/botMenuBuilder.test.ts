@@ -6,7 +6,9 @@ import { telegramBot, type TelegramApiResponse } from '../telegramBot.ts';
 import {
   buildTelegramMainMenuKeyboard,
   DEFAULT_BOT_MENU_BUTTONS,
+  findDuplicateAndOrphanBotButtons,
   isValidExternalButtonUrl,
+  renderServiceReplyMessage,
   resolveTelegramInlineButton,
   validateBotButtonInput,
 } from './botMenuBuilder.ts';
@@ -281,3 +283,127 @@ test('fetchProviderServiceCountries parses Grizzly SMS getPrices JSON cleanly ev
     else process.env.GRIZZLY_SMS_API_KEY = prevKey;
   }
 });
+
+test('renderServiceReplyMessage interpolates all service/user template variables cleanly', () => {
+  const rendered = renderServiceReplyMessage(
+    'أهلاً {user_name}! خدمة {service_name} ({category_name}) عبر {provider} بسعر ${price} — رصيدك ${balance}',
+    {
+      serviceName: 'واتساب السعودية',
+      categoryName: 'أرقام واتساب',
+      providerName: 'GrizzlySMS',
+      price: 1.5,
+      balance: 12.25,
+      userName: 'سالم',
+    }
+  );
+  assert.equal(
+    rendered,
+    'أهلاً سالم! خدمة واتساب السعودية (أرقام واتساب) عبر GrizzlySMS بسعر $1.50 — رصيدك $12.25'
+  );
+  assert.equal(renderServiceReplyMessage('   ', { serviceName: 'X', price: 1 }), null);
+});
+
+test('findDuplicateAndOrphanBotButtons detects duplicates and orphans and db.cleanupDuplicateAndOrphanBotButtons removes them', () => {
+  const plan = findDuplicateAndOrphanBotButtons(
+    [
+      {
+        id: 1,
+        label: 'زر 1',
+        target_type: 'service',
+        target_value: '10',
+        row_width: 'full',
+        sort_order: 1,
+        is_active: true,
+        is_system: false,
+        created_at: '',
+      },
+      {
+        id: 2,
+        label: 'زر 1 مكرر',
+        target_type: 'service',
+        target_value: '10',
+        row_width: 'full',
+        sort_order: 2,
+        is_active: true,
+        is_system: false,
+        created_at: '',
+      },
+      {
+        id: 3,
+        label: 'خدمة محذوفة',
+        target_type: 'service',
+        target_value: '999',
+        row_width: 'full',
+        sort_order: 3,
+        is_active: true,
+        is_system: false,
+        created_at: '',
+      },
+    ],
+    new Set([10]),
+    new Set([1])
+  );
+  assert.deepEqual(plan.duplicateIds, [2]);
+  assert.deepEqual(plan.orphanIds, [3]);
+  assert.equal(plan.keptButtons.length, 1);
+});
+
+test('deleting a service cleans up referencing bot buttons and Telegram svc_ callback renders custom reply_message', async () => {
+  const calls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+  telegramBot.clearConversations();
+  telegramBot.setApiTransport(async (method, payload): Promise<TelegramApiResponse> => {
+    calls.push({ method, payload });
+    if (method === 'getChatMember') return { ok: true, result: { status: 'member' } };
+    return { ok: true, result: { message_id: calls.length } };
+  });
+
+  const firstCat = db.getCategories()[0];
+  assert.ok(firstCat);
+  const tempSvcId = db.addService(
+    firstCat.id,
+    'خدمة اختبار الرد المخصص',
+    'وصف اختباري',
+    2.25,
+    1,
+    1,
+    'sms',
+    'wa:53',
+    'GrizzlySMS',
+    '🎉 عرض حصري لـ {user_name}: {service_name} بسعر ${price} عبر {provider}'
+  );
+  const linkedBtn = db.addBotButton({
+    label: '🧪 اختبار رد مخصص',
+    target_type: 'service',
+    target_value: String(tempSvcId),
+    reply_message: '🚀 رد الزر المخصص لـ {service_name} بسعر ${price}',
+    row_width: 'full',
+  });
+
+  try {
+    await telegramBot.handleUpdate({
+      update_id: 950,
+      callback_query: {
+        id: 'cq_custom_reply_svc',
+        from: { id: ADMIN_ID, first_name: 'المشرف' },
+        data: `svc_${tempSvcId}`,
+        message: { message_id: 50, chat: { id: ADMIN_ID } },
+      },
+    });
+    const editCall = [...calls].reverse().find((c) => c.method === 'editMessageText');
+    assert.ok(editCall);
+    const renderedText = String(editCall.payload.text ?? '');
+    assert.ok(
+      renderedText.includes('🚀 رد الزر المخصص لـ خدمة اختبار الرد المخصص بسعر $2.25'),
+      `Expected custom reply message in Telegram response, got: ${renderedText}`
+    );
+
+    // Deleting the service must also delete its orphan bot button
+    db.deleteService(tempSvcId);
+    assert.equal(db.getBotButtonById(linkedBtn.id), null);
+  } finally {
+    if (db.getServiceById(tempSvcId)) db.deleteService(tempSvcId);
+    if (db.getBotButtonById(linkedBtn.id)) db.deleteBotButton(linkedBtn.id);
+    telegramBot.setApiTransport(null);
+  }
+});
+

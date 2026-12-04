@@ -33,6 +33,7 @@ export interface ServiceRecord {
   api_type: ServiceApiType;
   api_service_id: string | null;
   provider_name?: string | null;
+  reply_message?: string | null;
   is_active: boolean;
 }
 
@@ -77,6 +78,43 @@ export interface OrderRecord {
   channel_notified?: boolean;
   channel_notification_error?: string | null;
   channel_message?: string | null;
+  replace_count?: number;
+  replaced_phones?: string[];
+  last_number_assigned_at?: string | null;
+  pending_auto_replace?: boolean;
+  auto_replace_reason?: 'banned' | 'no_code' | 'manual' | null;
+  created_at: string;
+}
+
+export interface SmsReplacementPolicy {
+  autoReplaceEnabled: boolean;
+  autoReplaceTimeoutSec: number;
+  maxFreeReplacements: number;
+  avoidDuplicateNumbers: boolean;
+  queueEarlyCancelAutoRetry: boolean;
+  instantSwapWithBackgroundCancel: boolean;
+}
+
+export type DeferredCancelStatus = 'pending' | 'cancelled' | 'expired' | 'failed';
+
+export interface DeferredCancelRecord {
+  id: number;
+  order_id: number;
+  user_id: number;
+  provider_id: string;
+  provider_name: string;
+  activation_id: string;
+  phone_number: string;
+  reason: 'banned' | 'no_code' | 'manual';
+  status: DeferredCancelStatus;
+  attempts: number;
+  max_attempts: number;
+  assigned_at: string;
+  unlock_at: string;
+  expires_at: string;
+  last_attempt_at: string | null;
+  completed_at: string | null;
+  last_error: string | null;
   created_at: string;
 }
 
@@ -110,6 +148,7 @@ export interface BotMenuButtonRecord {
   label: string;
   target_type: BotButtonTargetType;
   target_value: string;
+  reply_message?: string | null;
   row_width: BotButtonRowWidth;
   sort_order: number;
   is_active: boolean;
@@ -132,6 +171,7 @@ export interface BootstrapData {
   botButtons: BotMenuButtonRecord[];
   userOrders: OrderRecord[];
   userDeposits: DepositRecord[];
+  replacementPolicy?: SmsReplacementPolicy;
   bot: { configured: boolean; running: boolean; username: string };
   providers: { heroSmsConfigured: boolean; japConfigured: boolean };
 }
@@ -188,3 +228,75 @@ export interface AdminOverviewData {
   providers: { heroSmsConfigured: boolean; japConfigured: boolean };
   providerDirectory: ProviderDirectoryItem[];
 }
+
+export interface AllowlistedSmsProvider {
+  id: string;
+  name: string;
+  protocol: string;
+  protocolLabel: string;
+  endpointUrl: string;
+  envVar: string;
+  configured: boolean;
+}
+
+export interface SmsEndpointMappingRecord {
+  id: string;
+  buttonLabel: string;
+  providerId: string;
+  providerName: string;
+  endpointUrl: string;
+  protocol: string;
+  country_id: string;
+  countryName: string;
+  service_id: string;
+  serviceName: string;
+  priceUsd: number;
+  rowWidth: BotButtonRowWidth;
+  commandCallback: string;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface TelegrafStatusInfo {
+  framework: 'telegraf';
+  controllerClass: string;
+  tokenConfigured: boolean;
+  registeredCommands: string[];
+  activeMappedButtons: number;
+  inlineKeyboardPreview: Array<Array<{ text: string; callback_data: string }>>;
+}
+
+export interface SmsConfigDashboardResponse {
+  ok: boolean;
+  providers: AllowlistedSmsProvider[];
+  mappings: SmsEndpointMappingRecord[];
+  telegraf: TelegrafStatusInfo;
+  replacementPolicy?: SmsReplacementPolicy;
+  deferredCancels?: DeferredCancelRecord[];
+}
+
+export interface SmsPurchaseTestResult {
+  ok: boolean;
+  command: string;
+  providerId: string;
+  country_id: string;
+  service_id: string;
+  replyText: string;
+  requestPreview?: {
+    providerId: string;
+    providerName: string;
+    protocol: string;
+    method: 'GET' | 'POST';
+    endpointUrl: string;
+    queryParams: Record<string, string>;
+    bodyParams: Record<string, string>;
+    country_id: string;
+    service_id: string;
+    apiKeyConfigured: boolean;
+    envVar: string;
+  };
+  activationId?: string;
+  phoneNumber?: string;
+  error?: string;
+}
+

@@ -4,9 +4,15 @@ import type {
   BotButtonRowWidth,
   BotButtonTargetType,
   BotMenuButtonRecord,
+  DeferredCancelRecord,
   OrderRecord,
   ProviderDirectoryItem,
   ServiceApiType,
+  SmsConfigDashboardResponse,
+  SmsEndpointMappingRecord,
+  SmsPurchaseTestResult,
+  SmsReplacementPolicy,
+  TelegrafStatusInfo,
   UserRecord,
 } from './types';
 
@@ -49,27 +55,50 @@ export const api = {
       { method: 'POST' }
     ),
 
-  cancelSmsOrder: (orderId: number) =>
+  cancelSmsOrder: (orderId: number, userId?: number) =>
     request<{
       status?: 'cancelled' | 'code_already_arrived';
       code?: string;
       order: OrderRecord;
       refundedAmount: number;
       newBalance: number;
-    }>(`/api/orders/${orderId}/cancel-sms`, { method: 'POST' }),
+    }>(`/api/orders/${orderId}/cancel-sms`, {
+      method: 'POST',
+      body: JSON.stringify({ userId }),
+    }),
 
-  replaceSmsOrder: (orderId: number) =>
+  replaceSmsOrder: (
+    orderId: number,
+    opts?: { reason?: 'banned' | 'no_code' | 'manual'; queueIfEarlyCancel?: boolean; userId?: number }
+  ) =>
     request<{
-      status: 'replaced' | 'code_already_arrived' | 'cancelled_and_refunded';
+      status:
+        | 'replaced'
+        | 'queued_for_auto_replace'
+        | 'code_already_arrived'
+        | 'cancelled_and_refunded';
       order?: OrderRecord;
+      providerName?: string;
       oldPhone?: string | null;
       newPhone?: string;
       newActivationId?: string;
       code?: string;
       refundedAmount?: number;
       newBalance?: number;
+      retryAfterSeconds?: number;
+      replaceCount?: number;
+      maxFreeReplacements?: number;
+      backgroundCancelQueued?: boolean;
+      deferredCancelJobId?: number;
       error?: string;
-    }>(`/api/orders/${orderId}/replace-sms`, { method: 'POST' }),
+    }>(`/api/orders/${orderId}/replace-sms`, {
+      method: 'POST',
+      body: JSON.stringify({
+        reason: opts?.reason ?? 'banned',
+        queueIfEarlyCancel: opts?.queueIfEarlyCancel !== false,
+        userId: opts?.userId,
+      }),
+    }),
 
   createDeposit: (payload: {
     userId: number;
@@ -122,6 +151,7 @@ export const api = {
     apiType: ServiceApiType;
     providerName?: string | null;
     apiServiceId?: string | null;
+    reply_message?: string | null;
   }) =>
     request('/api/admin/services', {
       method: 'POST',
@@ -139,6 +169,7 @@ export const api = {
       api_type?: ServiceApiType;
       provider_name?: string | null;
       api_service_id?: string | null;
+      reply_message?: string | null;
     }
   ) =>
     request(`/api/admin/services/${id}`, {
@@ -162,6 +193,7 @@ export const api = {
     label: string;
     target_type: BotButtonTargetType;
     target_value: string;
+    reply_message?: string | null;
     row_width: BotButtonRowWidth;
     is_active?: boolean;
   }) =>
@@ -178,6 +210,7 @@ export const api = {
       label: string;
       target_type: BotButtonTargetType;
       target_value: string;
+      reply_message?: string | null;
       row_width: BotButtonRowWidth;
       is_active?: boolean;
     }>
@@ -198,6 +231,7 @@ export const api = {
       label?: string;
       target_type?: BotButtonTargetType;
       target_value?: string;
+      reply_message?: string | null;
       row_width?: BotButtonRowWidth;
       is_active?: boolean;
     }
@@ -236,6 +270,14 @@ export const api = {
       '/api/admin/bot-buttons/reset-defaults',
       { method: 'POST' }
     ),
+
+  cleanupBotButtons: () =>
+    request<{
+      ok: boolean;
+      removedDuplicates: number;
+      removedOrphans: number;
+      botButtons: BotMenuButtonRecord[];
+    }>('/api/admin/bot-buttons/cleanup', { method: 'POST' }),
 
   updatePaymentMethod: (key: string, details: string, title?: string) =>
     request(`/api/admin/payment-methods/${key}`, {
@@ -625,4 +667,114 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+
+  // Telegraf & SMS Endpoint Mapping Configuration APIs
+  getSmsConfigDashboard: () => request<SmsConfigDashboardResponse>('/api/sms-config/mappings'),
+
+  createSmsEndpointMapping: (payload: {
+    buttonLabel: string;
+    providerId: string;
+    endpointUrl?: string;
+    country_id: string;
+    countryName?: string;
+    service_id: string;
+    serviceName?: string;
+    priceUsd: number;
+    rowWidth: BotButtonRowWidth;
+    syncToBotCatalog?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      mapping: SmsEndpointMappingRecord;
+      syncedServiceId: number | null;
+      mappings: SmsEndpointMappingRecord[];
+      telegraf: TelegrafStatusInfo;
+    }>('/api/sms-config/mappings', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateSmsEndpointMapping: (
+    id: string,
+    payload: Partial<{
+      buttonLabel: string;
+      providerId: string;
+      endpointUrl: string;
+      country_id: string;
+      countryName: string;
+      service_id: string;
+      serviceName: string;
+      priceUsd: number;
+      rowWidth: BotButtonRowWidth;
+      isActive: boolean;
+    }>
+  ) =>
+    request<{
+      ok: boolean;
+      mapping: SmsEndpointMappingRecord;
+      mappings: SmsEndpointMappingRecord[];
+      telegraf: TelegrafStatusInfo;
+    }>(`/api/sms-config/mappings/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  setAllSmsEndpointMappingsActive: (isActive: boolean) =>
+    request<{
+      ok: boolean;
+      isActive: boolean;
+      updatedCount: number;
+      mappings: SmsEndpointMappingRecord[];
+      telegraf: TelegrafStatusInfo;
+    }>('/api/sms-config/mappings/bulk-active', {
+      method: 'PATCH',
+      body: JSON.stringify({ isActive }),
+    }),
+
+  deleteSmsEndpointMapping: (id: string) =>
+    request<{
+      ok: boolean;
+      mappings: SmsEndpointMappingRecord[];
+      telegraf: TelegrafStatusInfo;
+    }>(`/api/sms-config/mappings/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  testSmsPurchaseCommand: (payload: {
+    providerId: string;
+    country_id: string;
+    service_id: string;
+    endpointUrl?: string;
+    liveExecute?: boolean;
+  }) =>
+    request<SmsPurchaseTestResult>('/api/sms-config/test-purchase', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateSmsReplacementPolicy: (payload: Partial<SmsReplacementPolicy>) =>
+    request<{ ok: boolean; policy: SmsReplacementPolicy }>('/api/sms-config/replacement-policy', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  getDeferredCancels: () =>
+    request<{ ok: boolean; pendingCount: number; jobs: DeferredCancelRecord[] }>(
+      '/api/sms-config/deferred-cancels'
+    ),
+
+  runDeferredCancelsNow: () =>
+    request<{
+      ok: boolean;
+      summary: {
+        checked: number;
+        cancelled: number;
+        expired: number;
+        retried: number;
+      };
+      pendingCount: number;
+      jobs: DeferredCancelRecord[];
+    }>('/api/sms-config/deferred-cancels/run', {
+      method: 'POST',
+    }),
 };

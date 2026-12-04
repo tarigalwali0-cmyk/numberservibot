@@ -7,7 +7,7 @@
     "node": "22.x"
   },
   "scripts": {
-    "dev": "VITE_DEV=1 tsx server.ts",
+    "dev": "tsx server.ts",
     "build": "vite build",
     "start": "node server.ts",
     "lint": "tsc --noEmit"
@@ -17,7 +17,8 @@
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
-    "recharts": "^3.11.3"
+    "recharts": "^3.11.3",
+    "telegraf": "^4.16.3"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.7",

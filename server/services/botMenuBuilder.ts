@@ -13,6 +13,7 @@ export interface BotMenuButtonRecord {
   label: string;
   target_type: BotButtonTargetType;
   target_value: string;
+  reply_message?: string | null;
   row_width: BotButtonRowWidth;
   sort_order: number;
   is_active: boolean;
@@ -193,6 +194,7 @@ export interface ValidateBotButtonResult {
     label: string;
     target_type: BotButtonTargetType;
     target_value: string;
+    reply_message: string | null;
     row_width: BotButtonRowWidth;
     is_active: boolean;
   };
@@ -202,6 +204,7 @@ export function validateBotButtonInput(input: {
   label?: unknown;
   target_type?: unknown;
   target_value?: unknown;
+  reply_message?: unknown;
   row_width?: unknown;
   is_active?: unknown;
 }): ValidateBotButtonResult {
@@ -260,6 +263,17 @@ export function validateBotButtonInput(input: {
     };
   }
 
+  const rawReply =
+    input.reply_message === null || input.reply_message === undefined
+      ? ''
+      : String(input.reply_message).trim();
+  if (rawReply.length > 1500) {
+    return {
+      ok: false,
+      error: 'رسالة الرد المخصصة للزر طويلة جداً (الحد الأقصى 1500 حرف).',
+    };
+  }
+
   const rowWidth: BotButtonRowWidth = input.row_width === 'half' ? 'half' : 'full';
   const isActive = input.is_active === undefined ? true : Boolean(input.is_active);
 
@@ -268,13 +282,102 @@ export function validateBotButtonInput(input: {
     normalized: {
       label,
       target_type: rawType,
-      target_value: rawType === 'service' || rawType === 'category'
-        ? String(Number.parseInt(targetValue, 10))
-        : targetValue,
+      target_value:
+        rawType === 'service' || rawType === 'category'
+          ? String(Number.parseInt(targetValue, 10))
+          : targetValue,
+      reply_message: rawReply || null,
       row_width: rowWidth,
       is_active: isActive,
     },
   };
+}
+
+export interface ServiceReplyTemplateVars {
+  serviceName: string;
+  categoryName?: string;
+  providerName?: string;
+  description?: string;
+  price: number;
+  minAmount?: number;
+  maxAmount?: number;
+  balance?: number;
+  userName?: string;
+}
+
+/**
+ * Renders a custom service/button reply message template with safe variable interpolation.
+ */
+export function renderServiceReplyMessage(
+  template: string | null | undefined,
+  vars: ServiceReplyTemplateVars
+): string | null {
+  const clean = String(template ?? '').trim();
+  if (!clean) return null;
+
+  return clean
+    .replaceAll('{service_name}', vars.serviceName)
+    .replaceAll('{category_name}', vars.categoryName || 'عام')
+    .replaceAll('{provider}', vars.providerName || 'تنفيذ مباشر')
+    .replaceAll('{description}', vars.description || 'تنفيذ تلقائي وسريع')
+    .replaceAll('{price}', vars.price.toFixed(2))
+    .replaceAll('{min}', String(vars.minAmount ?? 1))
+    .replaceAll('{max}', String(vars.maxAmount ?? 1))
+    .replaceAll('{balance}', (vars.balance ?? 0).toFixed(2))
+    .replaceAll('{user_name}', vars.userName || 'العميل');
+}
+
+export interface BotButtonCleanupPlan {
+  duplicateIds: number[];
+  orphanIds: number[];
+  keptButtons: BotMenuButtonRecord[];
+}
+
+/**
+ * Identifies duplicate buttons pointing to the same target and orphaned buttons referencing
+ * deleted services or categories so the admin can clean up the bot menu accurately.
+ */
+export function findDuplicateAndOrphanBotButtons(
+  buttons: ReadonlyArray<BotMenuButtonRecord>,
+  validServiceIds: ReadonlySet<number>,
+  validCategoryIds: ReadonlySet<number>
+): BotButtonCleanupPlan {
+  const ordered = [...buttons].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
+  const seenTargets = new Set<string>();
+  const duplicateIds: number[] = [];
+  const orphanIds: number[] = [];
+  const keptButtons: BotMenuButtonRecord[] = [];
+
+  for (const btn of ordered) {
+    if (btn.target_type === 'service') {
+      const sid = Number.parseInt(btn.target_value, 10);
+      if (!Number.isFinite(sid) || !validServiceIds.has(sid)) {
+        orphanIds.push(btn.id);
+        continue;
+      }
+    }
+    if (btn.target_type === 'category') {
+      const cid = Number.parseInt(btn.target_value, 10);
+      if (!Number.isFinite(cid) || !validCategoryIds.has(cid)) {
+        orphanIds.push(btn.id);
+        continue;
+      }
+    }
+
+    const key =
+      btn.target_type === 'text'
+        ? `text:${btn.label.trim().toLowerCase()}:${btn.target_value.trim().toLowerCase()}`
+        : `${btn.target_type}:${btn.target_value.trim().toLowerCase()}`;
+
+    if (seenTargets.has(key)) {
+      duplicateIds.push(btn.id);
+      continue;
+    }
+    seenTargets.add(key);
+    keptButtons.push(btn);
+  }
+
+  return { duplicateIds, orphanIds, keptButtons };
 }
 
 /**

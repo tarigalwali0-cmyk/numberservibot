@@ -2,16 +2,20 @@ import React, { useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  CheckCircle2,
   Columns2,
   Eye,
   EyeOff,
+  Home,
   Link2,
+  MessageSquareText,
   Pencil,
   Plus,
   RotateCcw,
   Save,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { api } from '../api';
@@ -23,6 +27,12 @@ import type {
   ProviderDirectoryItem,
   ServiceRecord,
 } from '../types';
+import {
+  REPLY_TEMPLATE_VARIABLES,
+  renderClientServiceReply,
+  simulateTelegramBotStep,
+  validateBotButtonStructure,
+} from '../utils/botStructureStudio';
 import type { NotifyFn } from '../utils/toastQueue';
 
 interface Props {
@@ -58,32 +68,6 @@ const BUILTIN_LABELS: Record<string, string> = {
   contact_support: 'الدعم الفني والاستفسارات',
 };
 
-function packPreviewRows(buttons: BotMenuButtonRecord[]): BotMenuButtonRecord[][] {
-  const active = [...buttons]
-    .filter((b) => b.is_active)
-    .sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
-  const rows: BotMenuButtonRecord[][] = [];
-  let pendingHalf: BotMenuButtonRecord | null = null;
-  for (const btn of active) {
-    if (btn.row_width === 'full') {
-      if (pendingHalf) {
-        rows.push([pendingHalf]);
-        pendingHalf = null;
-      }
-      rows.push([btn]);
-    } else {
-      if (pendingHalf) {
-        rows.push([pendingHalf, btn]);
-        pendingHalf = null;
-      } else {
-        pendingHalf = btn;
-      }
-    }
-  }
-  if (pendingHalf) rows.push([pendingHalf]);
-  return rows;
-}
-
 export const BotButtonsManager: React.FC<Props> = ({
   buttons,
   services,
@@ -92,65 +76,196 @@ export const BotButtonsManager: React.FC<Props> = ({
   onRefresh,
   onNotify,
 }) => {
+  // Creation state
   const [label, setLabel] = useState('');
   const [targetType, setTargetType] = useState<BotButtonTargetType>('service');
+  const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('all');
   const [targetValue, setTargetValue] = useState<string>(String(services[0]?.id ?? ''));
+  const [replyMessage, setReplyMessage] = useState('');
+  const [syncReplyToService, setSyncReplyToService] = useState(true);
   const [rowWidth, setRowWidth] = useState<BotButtonRowWidth>('full');
   const [serviceSearch, setServiceSearch] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  // Interactive Telegram preview state
+  const [previewCallback, setPreviewCallback] = useState<string>('main_menu');
+
+  // List filters & maintenance state
+  const [listSearch, setListSearch] = useState('');
+  const [listTypeFilter, setListTypeFilter] = useState<'all' | BotButtonTargetType>('all');
+  const [cleaningUp, setCleaningUp] = useState(false);
+
+  // Inline editing state
   const [editingId, setEditingId] = useState<number | null>(null);
+  const [editCategoryFilter, setEditCategoryFilter] = useState<string>('all');
   const [editDraft, setEditDraft] = useState<{
     label: string;
     target_type: BotButtonTargetType;
     target_value: string;
+    reply_message: string;
     row_width: BotButtonRowWidth;
   }>({
     label: '',
     target_type: 'service',
     target_value: '',
+    reply_message: '',
     row_width: 'full',
   });
   const [busyId, setBusyId] = useState<number | null>(null);
 
   const filteredServices = useMemo(() => {
     const q = serviceSearch.trim().toLowerCase();
-    if (!q) return services;
-    return services.filter(
-      (s) =>
+    return services.filter((s) => {
+      if (selectedCategoryFilter !== 'all' && String(s.category_id) !== selectedCategoryFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         s.name.toLowerCase().includes(q) ||
         (s.provider_name || '').toLowerCase().includes(q) ||
-        (s.category_name || '').toLowerCase().includes(q)
-    );
-  }, [services, serviceSearch]);
+        (s.category_name || '').toLowerCase().includes(q) ||
+        (s.api_service_id || '').toLowerCase().includes(q)
+      );
+    });
+  }, [services, selectedCategoryFilter, serviceSearch]);
 
-  const previewRows = useMemo(() => packPreviewRows(buttons), [buttons]);
+  const editFilteredServices = useMemo(() => {
+    if (editCategoryFilter === 'all') return services;
+    return services.filter((s) => String(s.category_id) === editCategoryFilter);
+  }, [services, editCategoryFilter]);
+
+  const validationReport = useMemo(
+    () => validateBotButtonStructure({ buttons, services, categories, providers }),
+    [buttons, services, categories, providers]
+  );
+
+  const issueCount = validationReport.errorCount + validationReport.warningCount;
+
+  const simulatedScreen = useMemo(
+    () =>
+      simulateTelegramBotStep(previewCallback, {
+        buttons,
+        services,
+        categories,
+        providers,
+        asAdmin: false,
+      }),
+    [previewCallback, buttons, services, categories, providers]
+  );
+
+  const filteredButtonsList = useMemo(() => {
+    const q = listSearch.trim().toLowerCase();
+    return buttons.filter((btn) => {
+      if (listTypeFilter !== 'all' && btn.target_type !== listTypeFilter) return false;
+      if (!q) return true;
+      return (
+        btn.label.toLowerCase().includes(q) ||
+        btn.target_value.toLowerCase().includes(q) ||
+        (btn.reply_message || '').toLowerCase().includes(q)
+      );
+    });
+  }, [buttons, listSearch, listTypeFilter]);
+
+  const selectedServicePreview =
+    targetType === 'service'
+      ? services.find((s) => String(s.id) === targetValue)
+      : undefined;
+
+  const selectedCategoryPreview =
+    targetType === 'category'
+      ? categories.find((c) => String(c.id) === targetValue)
+      : undefined;
+
+  const liveRenderedDraftReply = useMemo(() => {
+    const template = targetType === 'text' ? targetValue : replyMessage;
+    if (!template.trim()) return null;
+    if (targetType === 'service' && selectedServicePreview) {
+      const cat = categories.find((c) => c.id === selectedServicePreview.category_id);
+      return renderClientServiceReply(template, {
+        serviceName: selectedServicePreview.name,
+        categoryName: cat?.name || selectedServicePreview.category_name || 'عام',
+        providerName: selectedServicePreview.provider_name || 'تنفيذ مباشر',
+        description: selectedServicePreview.description,
+        price: selectedServicePreview.price,
+        minAmount: selectedServicePreview.min_amount,
+        maxAmount: selectedServicePreview.max_amount,
+        balance: 25,
+        userName: 'أحمد',
+      });
+    }
+    if (targetType === 'category' && selectedCategoryPreview) {
+      return renderClientServiceReply(template, {
+        serviceName: selectedCategoryPreview.name,
+        categoryName: selectedCategoryPreview.name,
+        description: selectedCategoryPreview.description,
+        price: 0,
+        balance: 25,
+        userName: 'أحمد',
+      });
+    }
+    return renderClientServiceReply(template, {
+      serviceName: label || 'الخدمة المختارة',
+      price: 1.5,
+      balance: 25,
+      userName: 'أحمد',
+    });
+  }, [targetType, targetValue, replyMessage, selectedServicePreview, selectedCategoryPreview, categories, label]);
 
   const handleTargetTypeChange = (nextType: BotButtonTargetType) => {
     setTargetType(nextType);
     if (nextType === 'service') {
-      setTargetValue(String(services[0]?.id ?? ''));
+      const firstSvc = filteredServices[0] || services[0];
+      setTargetValue(String(firstSvc?.id ?? ''));
+      setReplyMessage(firstSvc?.reply_message || '');
     } else if (nextType === 'category') {
       setTargetValue(String(categories[0]?.id ?? ''));
+      setReplyMessage('');
     } else if (nextType === 'provider') {
       setTargetValue(providers[0]?.id ?? 'herosms');
+      setReplyMessage('');
     } else if (nextType === 'builtin') {
       setTargetValue('categories_menu');
+      setReplyMessage('');
     } else {
       setTargetValue('');
+      setReplyMessage('');
+    }
+  };
+
+  const handleCategoryFilterChange = (catIdStr: string) => {
+    setSelectedCategoryFilter(catIdStr);
+    const matching =
+      catIdStr === 'all'
+        ? services
+        : services.filter((s) => String(s.category_id) === catIdStr);
+    if (matching.length > 0 && !matching.some((s) => String(s.id) === targetValue)) {
+      setTargetValue(String(matching[0].id));
+      if (matching[0].reply_message) {
+        setReplyMessage(matching[0].reply_message);
+      }
+    }
+  };
+
+  const appendVariableToCreateReply = (token: string) => {
+    if (targetType === 'text') {
+      setTargetValue((prev) => (prev ? `${prev} ${token}` : token));
+    } else {
+      setReplyMessage((prev) => (prev ? `${prev} ${token}` : token));
     }
   };
 
   const describeTarget = (btn: BotMenuButtonRecord): string => {
     if (btn.target_type === 'service') {
       const svc = services.find((s) => String(s.id) === btn.target_value);
-      return svc
-        ? `خدمة: ${svc.name} ($${svc.price.toFixed(2)}${svc.provider_name ? ` • ${svc.provider_name}` : ''})`
-        : `خدمة #${btn.target_value}`;
+      if (!svc) return `خدمة محذوفة (#${btn.target_value})`;
+      const cat = categories.find((c) => c.id === svc.category_id);
+      return `${cat ? `${cat.icon} ${cat.name} ← ` : ''}${svc.name} ($${svc.price.toFixed(2)}${svc.provider_name ? ` • ${svc.provider_name}` : ''})`;
     }
     if (btn.target_type === 'category') {
       const cat = categories.find((c) => String(c.id) === btn.target_value);
-      return cat ? `قسم: ${cat.icon} ${cat.name}` : `قسم #${btn.target_value}`;
+      if (!cat) return `قسم محذوف (#${btn.target_value})`;
+      const count = services.filter((s) => s.category_id === cat.id && s.is_active).length;
+      return `${cat.icon} ${cat.name} (${count} خدمة نشطة)`;
     }
     if (btn.target_type === 'provider') {
       const prov = providers.find((p) => p.id === btn.target_value);
@@ -161,8 +276,8 @@ export const BotButtonsManager: React.FC<Props> = ({
     }
     if (btn.target_type === 'text') {
       const snippet =
-        btn.target_value.length > 48 ? `${btn.target_value.slice(0, 48)}...` : btn.target_value;
-      return `نص مخصص: ${snippet}`;
+        btn.target_value.length > 52 ? `${btn.target_value.slice(0, 52)}...` : btn.target_value;
+      return `رسالة نصية: ${snippet}`;
     }
     return `إجراء افتراضي: ${BUILTIN_LABELS[btn.target_value] || btn.target_value}`;
   };
@@ -179,17 +294,29 @@ export const BotButtonsManager: React.FC<Props> = ({
     }
     setSubmitting(true);
     try {
+      const cleanReply = targetType === 'text' ? null : replyMessage.trim() || null;
       await api.createBotButton({
         label: label.trim(),
         target_type: targetType,
         target_value: targetValue.trim(),
+        reply_message: cleanReply,
         row_width: rowWidth,
       });
+
+      if (targetType === 'service' && syncReplyToService && cleanReply) {
+        const svcId = Number.parseInt(targetValue.trim(), 10);
+        if (Number.isFinite(svcId) && svcId > 0) {
+          await api.updateService(svcId, { reply_message: cleanReply });
+        }
+      }
+
       setLabel('');
+      setReplyMessage('');
       if (targetType === 'text' || targetType === 'url') setTargetValue('');
       await onRefresh();
-      onNotify('تمت إضافة الزر الجديد وربطه بالبوت بنجاح.', 'success', {
-        title: 'تم تحديث أزرار البوت',
+      setPreviewCallback('main_menu');
+      onNotify('تمت إضافة الزر وربطه بالخدمة ورسالة الرد المخصصة بنجاح.', 'success', {
+        title: 'تم تحديث هيكلة البوت',
       });
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'تعذر إضافة الزر.', 'error');
@@ -198,42 +325,77 @@ export const BotButtonsManager: React.FC<Props> = ({
     }
   };
 
-  const selectedServicePreview =
-    targetType === 'service'
-      ? services.find((s) => String(s.id) === targetValue)
-      : undefined;
+  const handleCleanupButtons = async () => {
+    setCleaningUp(true);
+    try {
+      const res = await api.cleanupBotButtons();
+      await onRefresh();
+      if (res.removedDuplicates === 0 && res.removedOrphans === 0) {
+        onNotify('هيكلة الأزرار نظيفة بالكامل — لا توجد أزرار مكررة أو روابط معطوبة.', 'success');
+      } else {
+        onNotify(
+          `تم تنظيف الهيكلة: إزالة ${res.removedDuplicates} زر مكرر و ${res.removedOrphans} زر معطوب.`,
+          'success',
+          { title: 'تم تنظيف أزرار البوت' }
+        );
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر تنظيف الأزرار.', 'error');
+    } finally {
+      setCleaningUp(false);
+    }
+  };
+
+  const supportsCustomReply = targetType === 'service' || targetType === 'category';
 
   return (
     <div className="space-y-6">
-      {/* Top 2-column Creation + Live Telegram Preview */}
-      <div className="grid gap-6 lg:grid-cols-12">
-        {/* Add New Button & Link to Service */}
+      {/* Top 2-column Precision Builder + Interactive Telegram Preview */}
+      <div className="grid gap-6 xl:grid-cols-12">
+        {/* Precision Button & Reply Composer */}
         <form
           onSubmit={handleCreateButton}
-          className="lg:col-span-7 rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4"
+          className="xl:col-span-7 rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4"
         >
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
               <h3 className="flex items-center gap-2 text-base font-bold text-white">
                 <Plus className="h-4 w-4 text-emerald-400" />
-                إضافة زر جديد للقائمة الرئيسية وربطه بخدمة
+                هيكلة زر جديد وتخصيص رسالة الرد
               </h3>
               <p className="mt-0.5 text-xs text-slate-400">
-                سمِّ الزر كما تحب واربطه فوراً بأي خدمة أو قسم أو مزود API ليظهر مباشرة في البوت والمتجر.
+                حدّد القسم ثم الخدمة الدقيقة، وخصّص رسالة الرد التلقائي التي تظهر للعميل فور الضغط في تليجرام.
               </p>
             </div>
+            {targetType === 'service' && selectedServicePreview && (
+              <button
+                type="button"
+                onClick={() =>
+                  setLabel(
+                    `${selectedServicePreview.category_icon ? `${selectedServicePreview.category_icon} ` : '🏷️ '}${selectedServicePreview.name}`.slice(
+                      0,
+                      64
+                    )
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-[11px] font-semibold text-sky-300 hover:bg-slate-800 whitespace-nowrap"
+              >
+                <Sparkles className="h-3 w-3" />
+                نسخ اسم الخدمة للزر
+              </button>
+            )}
           </div>
 
-          <div className="space-y-3">
+          <div className="space-y-3.5">
             <div>
               <label className="mb-1.5 block text-xs font-semibold text-slate-300">
-                اسم الزر الجديد (يمكنك إضافة إيموجي)
+                اسم الزر الظاهر للعميل (مع إيموجي اختياري)
               </label>
               <input
                 type="text"
                 required
                 maxLength={64}
-                placeholder="مثال: 🔥 رقم واتساب أمريكي فوري"
+                placeholder="مثال: 🇸🇦 واتساب السعودية فوري — Grizzly"
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
@@ -243,15 +405,15 @@ export const BotButtonsManager: React.FC<Props> = ({
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
                 <label className="mb-1.5 block text-xs font-semibold text-slate-300">
-                  نوع ربط الزر
+                  نوع وجهة الزر
                 </label>
                 <select
                   value={targetType}
                   onChange={(e) => handleTargetTypeChange(e.target.value as BotButtonTargetType)}
                   className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
                 >
-                  <option value="service">🏷️ ربط بخدمة محددة</option>
-                  <option value="category">📂 ربط بقسم خدمات</option>
+                  <option value="service">🏷️ ربط بخدمة محددة (بدقة القسم ← الخدمة)</option>
+                  <option value="category">📂 ربط بقسم خدمات كامل</option>
                   <option value="provider">🌐 ربط بمزود API مباشر</option>
                   <option value="text">📝 رسالة نصية مخصصة</option>
                   <option value="url">🔗 رابط خارجي (URL)</option>
@@ -261,57 +423,92 @@ export const BotButtonsManager: React.FC<Props> = ({
 
               <div>
                 <label className="mb-1.5 block text-xs font-semibold text-slate-300">
-                  حجم الزر في الصف
+                  تخطيط الزر في الصف
                 </label>
                 <select
                   value={rowWidth}
                   onChange={(e) => setRowWidth(e.target.value as BotButtonRowWidth)}
                   className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
                 >
-                  <option value="full">عرض كامل (زر واحد في الصف)</option>
+                  <option value="full">عرض كامل (زر واحد بالصف)</option>
                   <option value="half">نصف صف (زرّان متجاوران)</option>
                 </select>
               </div>
             </div>
 
-            {/* Dynamic Target Selector */}
+            {/* 2-Step Precision Category -> Service Picker */}
             {targetType === 'service' && (
-              <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/70 p-3">
-                <label className="block text-xs font-semibold text-sky-300">
-                  اختر الخدمة المراد ربطها بهذا الزر ({services.length} خدمة)
-                </label>
-                <div className="relative">
-                  <Search className="pointer-events-none absolute right-3 top-2.5 h-3.5 w-3.5 text-slate-500" />
-                  <input
-                    type="text"
-                    value={serviceSearch}
-                    onChange={(e) => setServiceSearch(e.target.value)}
-                    placeholder="ابحث باسم الخدمة أو المزود لتسهيل الاختيار..."
-                    className="w-full rounded-lg border border-slate-800 bg-slate-900 py-2 pr-8 pl-3 text-xs text-white placeholder:text-slate-500"
-                  />
+              <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-bold text-sky-300">
+                    1. تصفية بالقسم ثم اختيار الخدمة ({filteredServices.length} / {services.length})
+                  </label>
                 </div>
+
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <select
+                    value={selectedCategoryFilter}
+                    onChange={(e) => handleCategoryFilterChange(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                  >
+                    <option value="all">📂 كل الأقسام ({categories.length})</option>
+                    {categories.map((c) => {
+                      const cnt = services.filter((s) => s.category_id === c.id).length;
+                      return (
+                        <option key={c.id} value={String(c.id)}>
+                          {c.icon} {c.name} ({cnt})
+                        </option>
+                      );
+                    })}
+                  </select>
+
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute right-3 top-2.5 h-3.5 w-3.5 text-slate-500" />
+                    <input
+                      type="text"
+                      value={serviceSearch}
+                      onChange={(e) => setServiceSearch(e.target.value)}
+                      placeholder="ابحث بالاسم، المزود، أو الكود..."
+                      className="w-full rounded-lg border border-slate-700 bg-slate-900 py-2 pr-8 pl-3 text-xs text-white placeholder:text-slate-500"
+                    />
+                  </div>
+                </div>
+
                 <select
                   value={targetValue}
-                  onChange={(e) => setTargetValue(e.target.value)}
+                  onChange={(e) => {
+                    setTargetValue(e.target.value);
+                    const picked = services.find((s) => String(s.id) === e.target.value);
+                    if (picked?.reply_message && !replyMessage.trim()) {
+                      setReplyMessage(picked.reply_message);
+                    }
+                  }}
                   className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
                 >
                   {filteredServices.length === 0 && (
-                    <option value="">لا توجد خدمات مطابقة للبحث</option>
+                    <option value="">لا توجد خدمات مطابقة لهذا القسم أو البحث</option>
                   )}
                   {filteredServices.map((s) => (
                     <option key={s.id} value={String(s.id)}>
                       {s.category_icon ? `${s.category_icon} ` : ''}
                       {s.name} — ${s.price.toFixed(2)}
                       {s.provider_name ? ` (${s.provider_name})` : ''}
+                      {s.reply_message ? ' • [له رد مخصص]' : ''}
                     </option>
                   ))}
                 </select>
+
                 {selectedServicePreview && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-sky-500/10 px-3 py-2 text-[11px] text-sky-200">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/20 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-200">
                     <span>
-                      الخدمة المختارة: <strong>{selectedServicePreview.name}</strong>
+                      الخدمة: <strong>{selectedServicePreview.name}</strong>
+                      {selectedServicePreview.api_service_id ? (
+                        <span className="mr-1.5 font-mono text-sky-300" dir="ltr">
+                          ({selectedServicePreview.api_service_id})
+                        </span>
+                      ) : null}
                     </span>
-                    <span className="font-mono text-emerald-300">
+                    <span className="font-mono tabular-nums text-emerald-300">
                       ${selectedServicePreview.price.toFixed(2)} •{' '}
                       {selectedServicePreview.provider_name || 'تنفيذ مباشر'}
                     </span>
@@ -323,18 +520,21 @@ export const BotButtonsManager: React.FC<Props> = ({
             {targetType === 'category' && (
               <div>
                 <label className="mb-1.5 block text-xs font-semibold text-slate-300">
-                  اختر القسم المرتبط
+                  اختر القسم المرتبط بالزر
                 </label>
                 <select
                   value={targetValue}
                   onChange={(e) => setTargetValue(e.target.value)}
                   className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white"
                 >
-                  {categories.map((c) => (
-                    <option key={c.id} value={String(c.id)}>
-                      {c.icon} {c.name}
-                    </option>
-                  ))}
+                  {categories.map((c) => {
+                    const cnt = services.filter((s) => s.category_id === c.id && s.is_active).length;
+                    return (
+                      <option key={c.id} value={String(c.id)}>
+                        {c.icon} {c.name} ({cnt} خدمة نشطة)
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
             )}
@@ -377,22 +577,6 @@ export const BotButtonsManager: React.FC<Props> = ({
               </div>
             )}
 
-            {targetType === 'text' && (
-              <div>
-                <label className="mb-1.5 block text-xs font-semibold text-slate-300">
-                  النص الذي يظهر عند الضغط على الزر
-                </label>
-                <textarea
-                  rows={3}
-                  required
-                  value={targetValue}
-                  onChange={(e) => setTargetValue(e.target.value)}
-                  placeholder="اكتب الرسالة التوضيحية أو العروض التي ستظهر للعميل..."
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 text-xs text-white"
-                />
-              </div>
-            )}
-
             {targetType === 'url' && (
               <div>
                 <label className="mb-1.5 block text-xs font-semibold text-slate-300">
@@ -409,6 +593,80 @@ export const BotButtonsManager: React.FC<Props> = ({
                 />
               </div>
             )}
+
+            {/* Custom Reply Message Editor (for service, category, or text targets) */}
+            {(supportsCustomReply || targetType === 'text') && (
+              <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-1.5 text-xs font-bold text-amber-300">
+                    <MessageSquareText className="h-3.5 w-3.5" />
+                    {targetType === 'text'
+                      ? 'نص الرسالة التي يرد بها البوت عند الضغط (مطلوب)'
+                      : 'رسالة الرد المخصصة عند الضغط على الزر (اختياري)'}
+                  </label>
+                  <span className="text-[11px] text-slate-500">يدعم المتغيرات الديناميكية</span>
+                </div>
+
+                <textarea
+                  rows={3}
+                  required={targetType === 'text'}
+                  maxLength={1500}
+                  value={targetType === 'text' ? targetValue : replyMessage}
+                  onChange={(e) =>
+                    targetType === 'text'
+                      ? setTargetValue(e.target.value)
+                      : setReplyMessage(e.target.value)
+                  }
+                  placeholder={
+                    targetType === 'service'
+                      ? 'مثال: أهلاً {user_name}! خدمة {service_name} متاحة الآن بسعر ${price} عبر {provider} مع استبدال فوري مجاني.'
+                      : targetType === 'category'
+                        ? 'مثال: مرحباً {user_name}! تصفح أحدث خدمات {category_name} بأسعار مخفضة وتنفيذ تلقائي.'
+                        : 'اكتب الرسالة التوضيحية أو العروض التي ستظهر للعميل...'
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-xs text-white placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                />
+
+                <div className="flex flex-wrap gap-1.5">
+                  {REPLY_TEMPLATE_VARIABLES.slice(0, 7).map((item) => (
+                    <button
+                      key={item.token}
+                      type="button"
+                      onClick={() => appendVariableToCreateReply(item.token)}
+                      className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:border-sky-500/50 hover:text-sky-300"
+                    >
+                      <span className="font-mono text-sky-400" dir="ltr">
+                        {item.token}
+                      </span>{' '}
+                      <span className="text-slate-400">({item.label})</span>
+                    </button>
+                  ))}
+                </div>
+
+                {targetType === 'service' && (
+                  <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pt-1">
+                    <input
+                      type="checkbox"
+                      checked={syncReplyToService}
+                      onChange={(e) => setSyncReplyToService(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-emerald-500"
+                    />
+                    حفظ نفس رسالة الرد على الخدمة نفسها أيضاً (لتظهر حتى عند فتحها من داخل الأقسام)
+                  </label>
+                )}
+
+                {liveRenderedDraftReply && (
+                  <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-2.5 space-y-1">
+                    <div className="text-[11px] font-bold text-emerald-300">
+                      معاينة فورية لرسالة الرد بعد تعويض المتغيرات:
+                    </div>
+                    <p className="whitespace-pre-line text-xs text-slate-200 leading-relaxed">
+                      {liveRenderedDraftReply}
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <button
@@ -417,51 +675,87 @@ export const BotButtonsManager: React.FC<Props> = ({
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
           >
             <Plus className="h-4 w-4" />
-            {submitting ? 'جاري حفظ الزر...' : 'إضافة الزر وربطه فوراً'}
+            {submitting ? 'جاري حفظ الزر ورسالة الرد...' : 'إضافة الزر وربطه فوراً بالبوت'}
           </button>
         </form>
 
-        {/* Live Telegram Inline Keyboard Preview */}
-        <div className="lg:col-span-5 rounded-2xl border border-slate-800 bg-slate-900 p-5 flex flex-col justify-between space-y-4">
+        {/* Interactive Clickable Telegram Bot Preview */}
+        <div className="xl:col-span-5 rounded-2xl border border-slate-800 bg-slate-900 p-5 flex flex-col justify-between space-y-4">
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="flex items-center gap-2 text-sm font-bold text-white">
                 <SlidersHorizontal className="h-4 w-4 text-sky-400" />
-                معاينة أزرار البوت في تليجرام
+                معاينة تفاعلية حية للبوت (اضغط لاختبار الرد)
               </h3>
-              <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-bold text-emerald-300">
-                متزامن فورياً
-              </span>
+              {previewCallback !== 'main_menu' ? (
+                <button
+                  type="button"
+                  onClick={() => setPreviewCallback('main_menu')}
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] font-semibold text-sky-300 hover:bg-slate-700"
+                >
+                  <Home className="h-3 w-3" />
+                  القائمة الرئيسية
+                </button>
+              ) : (
+                <span className="text-[11px] font-semibold text-emerald-400">
+                  اضغط أي زر للتجربة
+                </span>
+              )}
             </div>
 
             <div className="rounded-2xl border border-slate-800 bg-slate-950 p-3.5 space-y-2.5">
-              <div className="rounded-xl bg-slate-900/90 px-3 py-2 text-[11px] text-slate-300 leading-relaxed">
-                👋 أهلاً بك في بوت خدمات نمبر برو! اختر الخدمة المطلوبة من الأزرار أدناه:
+              {/* Simulated Telegram Bot Message Bubble */}
+              <div className="rounded-xl border border-slate-800 bg-slate-900/90 px-3.5 py-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
+                  <span className="text-xs font-bold text-sky-300 truncate">
+                    {simulatedScreen.title}
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-500" dir="ltr">
+                    {simulatedScreen.callbackData}
+                  </span>
+                </div>
+                <div className="space-y-1 text-xs text-slate-200 leading-relaxed">
+                  {simulatedScreen.messageLines.map((line, i) => (
+                    <p key={i} className="whitespace-pre-line">
+                      {line}
+                    </p>
+                  ))}
+                </div>
+                {simulatedScreen.warnings.length > 0 && (
+                  <div className="rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
+                    {simulatedScreen.warnings.join(' • ')}
+                  </div>
+                )}
               </div>
 
-              {previewRows.length === 0 ? (
+              {/* Interactive Inline Keyboard */}
+              {simulatedScreen.keyboard.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-800 py-6 text-center text-xs text-slate-500">
-                  لا توجد أزرار ظاهرة حالياً
+                  لا توجد أزرار ظاهرة في هذه الشاشة
                 </div>
               ) : (
                 <div className="space-y-1.5">
-                  {previewRows.map((row, idx) => (
+                  {simulatedScreen.keyboard.map((row, idx) => (
                     <div
                       key={idx}
                       className={`grid gap-1.5 ${row.length === 2 ? 'grid-cols-2' : 'grid-cols-1'}`}
                     >
-                      {row.map((btn) => (
-                        <div
-                          key={btn.id}
-                          className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-center text-xs font-semibold ${
-                            btn.is_system
-                              ? 'border-slate-700/80 bg-slate-800/80 text-slate-100'
-                              : 'border-sky-500/40 bg-sky-500/15 text-sky-200'
-                          }`}
+                      {row.map((btn, bIdx) => (
+                        <button
+                          key={`${idx}-${bIdx}`}
+                          type="button"
+                          onClick={() => {
+                            if (btn.callback_data) {
+                              setPreviewCallback(btn.callback_data);
+                            } else if (btn.url) {
+                              onNotify(`رابط خارجي: ${btn.url}`, 'info');
+                            }
+                          }}
+                          className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-800/80 px-2.5 py-2 text-center text-xs font-semibold text-slate-100 hover:border-sky-500/50 hover:bg-sky-500/15 hover:text-sky-200 transition-colors"
                         >
-                          <span className="truncate">{btn.label}</span>
-                          {!btn.is_system && <Link2 className="h-3 w-3 shrink-0 text-sky-400" />}
-                        </div>
+                          <span className="truncate">{btn.text}</span>
+                          {btn.url && <Link2 className="h-3 w-3 shrink-0 text-sky-400" />}
+                        </button>
                       ))}
                     </div>
                   ))}
@@ -471,9 +765,7 @@ export const BotButtonsManager: React.FC<Props> = ({
           </div>
 
           <p className="text-[11px] text-slate-400 leading-relaxed">
-            أي تعديل تقوم به هنا (إضافة زر، تغيير الاسم، تغيير الخدمة المرتبطة، الترتيب، أو الحذف)
-            ينعكس مباشرة داخل بوت تليجرام <span className="font-mono text-sky-300" dir="ltr">/start</span>{' '}
-            وكذلك في شريط الاختصارات بالمتجر.
+            جرّب الضغط على أي زر في المعاينة أعلاه للتحقق من القسم المرتبط، الخدمة، ورسالة الرد المخصصة قبل استخدامها فعلياً داخل تليجرام.
           </p>
         </div>
       </div>
@@ -483,30 +775,90 @@ export const BotButtonsManager: React.FC<Props> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-base font-bold text-white">
-              إدارة أزرار القائمة الرئيسية ({buttons.length} زر)
+              إدارة وهيكلة أزرار البوت ({filteredButtonsList.length} / {buttons.length})
             </h3>
             <p className="text-xs text-slate-400">
-              يمكنك إعادة تسمية أي زر، تغيير الخدمة المرتبطة به، التحكم بترتيبه وعرضه، إخفاؤه أو حذفه نهائياً.
+              عدّل التسمية، القسم أو الخدمة المرتبطة، رسالة الرد المخصصة، الترتيب، أو نظّف الأزرار المكررة بضغطة واحدة.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={async () => {
-              await api.resetDefaultBotButtons();
-              await onRefresh();
-              onNotify('تمت استعادة الأزرار الافتراضية للبوت بنجاح.', 'info');
-            }}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={cleaningUp}
+              onClick={handleCleanupButtons}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold whitespace-nowrap ${
+                issueCount > 0
+                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                  : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+              }`}
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              {cleaningUp
+                ? 'جاري التنظيف...'
+                : issueCount > 0
+                  ? `تنظيف المكرر والمعطوب (${issueCount})`
+                  : 'تنظيف المكرر والمعطوب'}
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await api.resetDefaultBotButtons();
+                await onRefresh();
+                setPreviewCallback('main_menu');
+                onNotify('تمت استعادة الأزرار الافتراضية للبوت بنجاح.', 'info');
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 whitespace-nowrap"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              استعادة الافتراضي
+            </button>
+          </div>
+        </div>
+
+        {/* Search & Type Filter Toolbar */}
+        <div className="grid gap-2.5 sm:grid-cols-12">
+          <div className="relative sm:col-span-7">
+            <Search className="pointer-events-none absolute right-3 top-2.5 h-3.5 w-3.5 text-slate-500" />
+            <input
+              type="text"
+              value={listSearch}
+              onChange={(e) => setListSearch(e.target.value)}
+              placeholder="ابحث باسم الزر أو رسالة الرد المخصصة..."
+              className="w-full rounded-xl border border-slate-800 bg-slate-950 py-2 pr-8 pl-3 text-xs text-white placeholder:text-slate-500"
+            />
+          </div>
+          <select
+            value={listTypeFilter}
+            onChange={(e) => setListTypeFilter(e.target.value as 'all' | BotButtonTargetType)}
+            className="sm:col-span-5 rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-white"
           >
-            <RotateCcw className="h-3.5 w-3.5" />
-            استعادة الأزرار الافتراضية
-          </button>
+            <option value="all">جميع أنواع الأزرار ({buttons.length})</option>
+            <option value="service">أزرار الخدمات ({buttons.filter((b) => b.target_type === 'service').length})</option>
+            <option value="category">أزرار الأقسام ({buttons.filter((b) => b.target_type === 'category').length})</option>
+            <option value="provider">أزرار مزودي API ({buttons.filter((b) => b.target_type === 'provider').length})</option>
+            <option value="text">الرسائل النصية ({buttons.filter((b) => b.target_type === 'text').length})</option>
+            <option value="url">الروابط الخارجية ({buttons.filter((b) => b.target_type === 'url').length})</option>
+            <option value="builtin">الإجراءات الافتراضية ({buttons.filter((b) => b.target_type === 'builtin').length})</option>
+          </select>
         </div>
 
         <div className="space-y-2.5">
-          {buttons.map((btn, index) => {
+          {filteredButtonsList.length === 0 && (
+            <div className="rounded-xl border border-dashed border-slate-800 py-8 text-center text-xs text-slate-500">
+              لا توجد أزرار مطابقة لخيارات البحث الحالية.
+            </div>
+          )}
+
+          {filteredButtonsList.map((btn) => {
+            const realIndex = buttons.findIndex((b) => b.id === btn.id);
             const isEditing = editingId === btn.id;
             const isBusy = busyId === btn.id;
+            const linkedSvc =
+              btn.target_type === 'service'
+                ? services.find((s) => String(s.id) === btn.target_value)
+                : undefined;
+            const effectiveReply = btn.reply_message?.trim() || linkedSvc?.reply_message?.trim() || '';
+
             return (
               <div
                 key={btn.id}
@@ -521,20 +873,19 @@ export const BotButtonsManager: React.FC<Props> = ({
                     <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-white">
                       <span>{btn.label}</span>
                       <span
-                        className={`rounded-md px-2 py-0.5 text-[11px] font-bold ${
-                          btn.is_active
-                            ? 'bg-emerald-500/15 text-emerald-300'
-                            : 'bg-rose-500/15 text-rose-300'
+                        className={`text-[11px] font-bold ${
+                          btn.is_active ? 'text-emerald-400' : 'text-rose-400'
                         }`}
                       >
-                        {btn.is_active ? 'ظاهر' : 'مخفي'}
+                        • {btn.is_active ? 'ظاهر' : 'مخفي'}
                       </span>
-                      <span className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-semibold text-slate-300">
-                        {btn.row_width === 'full' ? 'عرض كامل' : 'نصف صف'}
+                      <span className="text-[11px] font-medium text-slate-400">
+                        ({btn.row_width === 'full' ? 'عرض كامل' : 'نصف صف'})
                       </span>
-                      {!btn.is_system && (
-                        <span className="rounded-md bg-sky-500/15 px-2 py-0.5 text-[11px] font-semibold text-sky-300">
-                          زر مخصص
+                      {effectiveReply && (
+                        <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                          <MessageSquareText className="h-3 w-3" />
+                          رد مخصص
                         </span>
                       )}
                     </div>
@@ -542,12 +893,17 @@ export const BotButtonsManager: React.FC<Props> = ({
                       <span className="text-slate-500">{TARGET_TYPE_LABELS[btn.target_type]}:</span>{' '}
                       <span className="text-slate-200">{describeTarget(btn)}</span>
                     </div>
+                    {effectiveReply && (
+                      <div className="truncate text-[11px] text-amber-200/80">
+                        الرد: {effectiveReply}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      disabled={index === 0 || isBusy}
+                      disabled={realIndex <= 0 || isBusy}
                       title="تحريك لأعلى"
                       onClick={async () => {
                         setBusyId(btn.id);
@@ -564,7 +920,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={index === buttons.length - 1 || isBusy}
+                      disabled={realIndex === buttons.length - 1 || isBusy}
                       title="تحريك لأسفل"
                       onClick={async () => {
                         setBusyId(btn.id);
@@ -593,7 +949,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                           setBusyId(null);
                         }
                       }}
-                      className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+                      className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 whitespace-nowrap"
                     >
                       <Columns2 className="h-3.5 w-3.5" />
                       {btn.row_width === 'full' ? 'نصف صف' : 'عرض كامل'}
@@ -605,17 +961,25 @@ export const BotButtonsManager: React.FC<Props> = ({
                           setEditingId(null);
                         } else {
                           setEditingId(btn.id);
+                          const currentSvc =
+                            btn.target_type === 'service'
+                              ? services.find((s) => String(s.id) === btn.target_value)
+                              : undefined;
+                          setEditCategoryFilter(
+                            currentSvc ? String(currentSvc.category_id) : 'all'
+                          );
                           setEditDraft({
                             label: btn.label,
                             target_type: btn.target_type,
                             target_value: btn.target_value,
+                            reply_message: btn.reply_message || currentSvc?.reply_message || '',
                             row_width: btn.row_width,
                           });
                         }
                       }}
-                      className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-sky-300 hover:bg-slate-700"
+                      className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-sky-300 hover:bg-slate-700 whitespace-nowrap"
                     >
-                      <Pencil className="h-3.5 w-3.5" /> تعديل والربط
+                      <Pencil className="h-3.5 w-3.5" /> تعديل والرد
                     </button>
                     <button
                       type="button"
@@ -630,7 +994,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                           setBusyId(null);
                         }
                       }}
-                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold ${
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold whitespace-nowrap ${
                         btn.is_active
                           ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
                           : 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
@@ -660,7 +1024,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                   </div>
                 </div>
 
-                {/* Inline Edit Panel */}
+                {/* Precision Inline Edit Panel */}
                 {isEditing && (
                   <div className="space-y-3 border-t border-slate-800 pt-3">
                     <div className="grid gap-2.5 sm:grid-cols-3">
@@ -705,25 +1069,59 @@ export const BotButtonsManager: React.FC<Props> = ({
                     </div>
 
                     {editDraft.target_type === 'service' && (
-                      <select
-                        value={editDraft.target_value}
-                        onChange={(e) => setEditDraft((p) => ({ ...p, target_value: e.target.value }))}
-                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
-                      >
-                        {services.map((s) => (
-                          <option key={s.id} value={String(s.id)}>
-                            {s.category_icon ? `${s.category_icon} ` : ''}
-                            {s.name} — ${s.price.toFixed(2)}
-                            {s.provider_name ? ` (${s.provider_name})` : ''}
-                          </option>
-                        ))}
-                      </select>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <select
+                          value={editCategoryFilter}
+                          onChange={(e) => {
+                            const cid = e.target.value;
+                            setEditCategoryFilter(cid);
+                            const matching =
+                              cid === 'all'
+                                ? services
+                                : services.filter((s) => String(s.category_id) === cid);
+                            if (
+                              matching.length > 0 &&
+                              !matching.some((s) => String(s.id) === editDraft.target_value)
+                            ) {
+                              setEditDraft((p) => ({
+                                ...p,
+                                target_value: String(matching[0].id),
+                              }));
+                            }
+                          }}
+                          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        >
+                          <option value="all">كل الأقسام</option>
+                          {categories.map((c) => (
+                            <option key={c.id} value={String(c.id)}>
+                              {c.icon} {c.name}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={editDraft.target_value}
+                          onChange={(e) =>
+                            setEditDraft((p) => ({ ...p, target_value: e.target.value }))
+                          }
+                          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        >
+                          {editFilteredServices.map((s) => (
+                            <option key={s.id} value={String(s.id)}>
+                              {s.category_icon ? `${s.category_icon} ` : ''}
+                              {s.name} — ${s.price.toFixed(2)}
+                              {s.provider_name ? ` (${s.provider_name})` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
                     )}
 
                     {editDraft.target_type === 'category' && (
                       <select
                         value={editDraft.target_value}
-                        onChange={(e) => setEditDraft((p) => ({ ...p, target_value: e.target.value }))}
+                        onChange={(e) =>
+                          setEditDraft((p) => ({ ...p, target_value: e.target.value }))
+                        }
                         className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
                       >
                         {categories.map((c) => (
@@ -737,7 +1135,9 @@ export const BotButtonsManager: React.FC<Props> = ({
                     {editDraft.target_type === 'provider' && (
                       <select
                         value={editDraft.target_value}
-                        onChange={(e) => setEditDraft((p) => ({ ...p, target_value: e.target.value }))}
+                        onChange={(e) =>
+                          setEditDraft((p) => ({ ...p, target_value: e.target.value }))
+                        }
                         className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
                       >
                         {providers.map((p) => (
@@ -751,7 +1151,9 @@ export const BotButtonsManager: React.FC<Props> = ({
                     {editDraft.target_type === 'builtin' && (
                       <select
                         value={editDraft.target_value}
-                        onChange={(e) => setEditDraft((p) => ({ ...p, target_value: e.target.value }))}
+                        onChange={(e) =>
+                          setEditDraft((p) => ({ ...p, target_value: e.target.value }))
+                        }
                         className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
                       >
                         {Object.entries(BUILTIN_LABELS).map(([k, v]) => (
@@ -766,7 +1168,9 @@ export const BotButtonsManager: React.FC<Props> = ({
                       <textarea
                         rows={2}
                         value={editDraft.target_value}
-                        onChange={(e) => setEditDraft((p) => ({ ...p, target_value: e.target.value }))}
+                        onChange={(e) =>
+                          setEditDraft((p) => ({ ...p, target_value: e.target.value }))
+                        }
                         className="w-full rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-xs text-white"
                       />
                     )}
@@ -776,9 +1180,50 @@ export const BotButtonsManager: React.FC<Props> = ({
                         type="url"
                         dir="ltr"
                         value={editDraft.target_value}
-                        onChange={(e) => setEditDraft((p) => ({ ...p, target_value: e.target.value }))}
+                        onChange={(e) =>
+                          setEditDraft((p) => ({ ...p, target_value: e.target.value }))
+                        }
                         className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white"
                       />
+                    )}
+
+                    {(editDraft.target_type === 'service' ||
+                      editDraft.target_type === 'category') && (
+                      <div className="space-y-1.5">
+                        <label className="block text-[11px] font-semibold text-amber-300">
+                          رسالة الرد المخصصة عند الضغط (اتركها فارغة لاستخدام الرد الافتراضي):
+                        </label>
+                        <textarea
+                          rows={2}
+                          maxLength={1500}
+                          value={editDraft.reply_message}
+                          onChange={(e) =>
+                            setEditDraft((p) => ({ ...p, reply_message: e.target.value }))
+                          }
+                          placeholder="مثال: أهلاً {user_name}! الخدمة {service_name} بسعر ${price}..."
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-xs text-white placeholder:text-slate-500"
+                        />
+                        <div className="flex flex-wrap gap-1">
+                          {REPLY_TEMPLATE_VARIABLES.slice(0, 6).map((v) => (
+                            <button
+                              key={v.token}
+                              type="button"
+                              onClick={() =>
+                                setEditDraft((p) => ({
+                                  ...p,
+                                  reply_message: p.reply_message
+                                    ? `${p.reply_message} ${v.token}`
+                                    : v.token,
+                                }))
+                              }
+                              className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-sky-300 hover:border-sky-500"
+                              dir="ltr"
+                            >
+                              {v.token}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                     )}
 
                     <div className="flex items-center gap-2">
@@ -786,10 +1231,20 @@ export const BotButtonsManager: React.FC<Props> = ({
                         type="button"
                         onClick={async () => {
                           try {
-                            await api.updateBotButton(btn.id, editDraft);
+                            await api.updateBotButton(btn.id, {
+                              label: editDraft.label,
+                              target_type: editDraft.target_type,
+                              target_value: editDraft.target_value,
+                              reply_message:
+                                editDraft.target_type === 'service' ||
+                                editDraft.target_type === 'category'
+                                  ? editDraft.reply_message.trim() || null
+                                  : null,
+                              row_width: editDraft.row_width,
+                            });
                             setEditingId(null);
                             await onRefresh();
-                            onNotify('تم حفظ تعديلات الزر بنجاح.', 'success');
+                            onNotify('تم حفظ تعديلات الزر ورسالة الرد بنجاح.', 'success');
                           } catch (err) {
                             onNotify(
                               err instanceof Error ? err.message : 'تعذر تحديث الزر.',

@@ -243,6 +243,75 @@ export function resolveButtonToTelegramInline(
   }
 }
 
+export interface ClientReplyTemplateVars {
+  serviceName: string;
+  categoryName?: string;
+  providerName?: string;
+  description?: string;
+  price: number;
+  minAmount?: number;
+  maxAmount?: number;
+  balance?: number;
+  userName?: string;
+}
+
+export const REPLY_TEMPLATE_VARIABLES: ReadonlyArray<{ token: string; label: string }> = [
+  { token: '{service_name}', label: 'اسم الخدمة' },
+  { token: '{price}', label: 'السعر ($)' },
+  { token: '{category_name}', label: 'اسم القسم' },
+  { token: '{provider}', label: 'المزود' },
+  { token: '{description}', label: 'الوصف' },
+  { token: '{min}', label: 'الحد الأدنى' },
+  { token: '{max}', label: 'الحد الأقصى' },
+  { token: '{balance}', label: 'رصيد العميل' },
+  { token: '{user_name}', label: 'اسم العميل' },
+];
+
+export function renderClientServiceReply(
+  template: string | null | undefined,
+  vars: ClientReplyTemplateVars
+): string | null {
+  const clean = String(template ?? '').trim();
+  if (!clean) return null;
+
+  return clean
+    .replaceAll('{service_name}', vars.serviceName)
+    .replaceAll('{category_name}', vars.categoryName || 'عام')
+    .replaceAll('{provider}', vars.providerName || 'تنفيذ مباشر')
+    .replaceAll('{description}', vars.description || 'تنفيذ تلقائي وسريع')
+    .replaceAll('{price}', vars.price.toFixed(2))
+    .replaceAll('{min}', String(vars.minAmount ?? 1))
+    .replaceAll('{max}', String(vars.maxAmount ?? 1))
+    .replaceAll('{balance}', (vars.balance ?? 25).toFixed(2))
+    .replaceAll('{user_name}', vars.userName || 'العميل');
+}
+
+export function packButtonPreviewRows(
+  buttons: ReadonlyArray<BotMenuButtonRecord>
+): BotMenuButtonRecord[][] {
+  const active = [...buttons]
+    .filter((b) => b.is_active)
+    .sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
+  const rows: BotMenuButtonRecord[][] = [];
+  let pendingHalf: BotMenuButtonRecord | null = null;
+  for (const btn of active) {
+    if (btn.row_width === 'full') {
+      if (pendingHalf) {
+        rows.push([pendingHalf]);
+        pendingHalf = null;
+      }
+      rows.push([btn]);
+    } else if (pendingHalf) {
+      rows.push([pendingHalf, btn]);
+      pendingHalf = null;
+    } else {
+      pendingHalf = btn;
+    }
+  }
+  if (pendingHalf) rows.push([pendingHalf]);
+  return rows;
+}
+
 export function packInlineKeyboardRows(
   buttons: ReadonlyArray<BotMenuButtonRecord>,
   providers: ReadonlyArray<ProviderDirectoryItem> = [],
@@ -702,13 +771,33 @@ export function simulateTelegramBotStep(
     if (!cat.is_active) warnings.push('هذا القسم مخفي حالياً عن العملاء.');
     if (catServices.length === 0) warnings.push('لا توجد خدمات نشطة داخل هذا القسم.');
 
+    const matchedCatBtn = state.buttons.find(
+      (b) =>
+        b.is_active &&
+        b.target_type === 'category' &&
+        b.target_value.trim() === String(cat.id) &&
+        Boolean(b.reply_message?.trim())
+    );
+    const customCatText = matchedCatBtn?.reply_message
+      ? renderClientServiceReply(matchedCatBtn.reply_message, {
+          serviceName: cat.name,
+          categoryName: cat.name,
+          description: cat.description,
+          price: 0,
+          balance: 25,
+          userName: 'أحمد',
+        })
+      : null;
+
     return {
       screenId: cb,
       callbackData: cb,
       callbackBytes,
       title: `${cat.icon} ${cat.name}`,
       messageLines: [
-        cat.description || `خدمات قسم ${cat.name}:`,
+        ...(customCatText
+          ? customCatText.split('\n')
+          : [cat.description || `خدمات قسم ${cat.name}:`]),
         `عدد الخدمات المتوفرة: ${catServices.length}`,
       ],
       keyboard,
@@ -732,6 +821,7 @@ export function simulateTelegramBotStep(
         warnings: [`الزر يشير إلى خدمة محذوفة (#${svcId}).`],
       };
     }
+    const parentCat = state.categories.find((c) => c.id === svc.category_id);
     const { appCode, countryCode } = parseServiceCodeAndCountry(svc.api_service_id);
     const countryLabel = countryCode
       ? `${resolveCountryNameByCode(countryCode, countriesList)} (${countryCode})`
@@ -739,19 +829,47 @@ export function simulateTelegramBotStep(
     const warnings: string[] = [];
     if (!svc.is_active) warnings.push('هذه الخدمة مخفية حالياً عن العملاء.');
 
+    const matchedSvcBtn = state.buttons.find(
+      (b) =>
+        b.is_active &&
+        b.target_type === 'service' &&
+        b.target_value.trim() === String(svc.id) &&
+        Boolean(b.reply_message?.trim())
+    );
+    const customTemplate = matchedSvcBtn?.reply_message?.trim() || svc.reply_message?.trim() || null;
+    const customRendered = customTemplate
+      ? renderClientServiceReply(customTemplate, {
+          serviceName: svc.name,
+          categoryName: parentCat?.name || svc.category_name || 'عام',
+          providerName: svc.provider_name || 'تنفيذ مباشر',
+          description: svc.description,
+          price: svc.price,
+          minAmount: svc.min_amount,
+          maxAmount: svc.max_amount,
+          balance: 25,
+          userName: 'أحمد',
+        })
+      : null;
+
     return {
       screenId: cb,
       callbackData: cb,
       callbackBytes,
       title: svc.name,
-      messageLines: [
-        `🏷️ الخدمة: ${svc.name}`,
-        `💵 السعر: $${svc.price.toFixed(2)}`,
-        `🔌 المزود: ${svc.provider_name || 'تنفيذ مباشر'} (${svc.api_type.toUpperCase()})`,
-        ...(appCode ? [`🔑 كود الخدمة (API): ${appCode}`] : []),
-        ...(countryCode ? [`🌍 الدولة المرتبطة: ${countryLabel}`] : []),
-        `📝 الوصف: ${svc.description || 'تنفيذ فوري وتلقائي'}`,
-      ],
+      messageLines: customRendered
+        ? [
+            ...customRendered.split('\n'),
+            '━━━━━━━━━━━━━━━━━━',
+            `💰 السعر: $${svc.price.toFixed(2)} | 💵 رصيد تجريبي: $25.00`,
+          ]
+        : [
+            `🏷️ الخدمة: ${svc.name}`,
+            `💵 السعر: $${svc.price.toFixed(2)}`,
+            `🔌 المزود: ${svc.provider_name || 'تنفيذ مباشر'} (${svc.api_type.toUpperCase()})`,
+            ...(appCode ? [`🔑 كود الخدمة (API): ${appCode}`] : []),
+            ...(countryCode ? [`🌍 الدولة المرتبطة: ${countryLabel}`] : []),
+            `📝 الوصف: ${svc.description || 'تنفيذ فوري وتلقائي'}`,
+          ],
       keyboard: [
         [{ text: `✅ تجربة طلب الخدمة ($${svc.price.toFixed(2)})`, callback_data: `order_sim_${svc.id}` }],
         [
@@ -804,12 +922,21 @@ export function simulateTelegramBotStep(
         warnings: [`الزر المخصص #${btnId} غير موجود.`],
       };
     }
+    const renderedText =
+      renderClientServiceReply(btn.reply_message || btn.target_value, {
+        serviceName: btn.label,
+        price: 0,
+        balance: 25,
+        userName: 'أحمد',
+      }) ||
+      btn.target_value ||
+      'رسالة مخصصة';
     return {
       screenId: cb,
       callbackData: cb,
       callbackBytes,
       title: btn.label,
-      messageLines: [btn.target_value || 'رسالة مخصصة'],
+      messageLines: renderedText.split('\n'),
       keyboard: [backRow],
       routeType: 'custom_text',
       warnings: [],
@@ -913,6 +1040,13 @@ export function simulateTelegramBotStep(
       lines: ['تواصل مع فريق الدعم الفني المباشر لحل أي استفسار أو طلب شحن.'],
     },
     admin_panel: {
+      title: '⚙️ لوحة تحكم الإدارة (داخل تيليجرام)',
+      lines: [
+        'صلاحية المشرف مفعّلة ✅',
+        'يمكنك إدارة الإيداعات، الأقسام، الخدمات، والأزرار من هنا أو من لوحة الويب.',
+      ],
+    },
+    admin_dashboard: {
       title: '⚙️ لوحة تحكم الإدارة (داخل تيليجرام)',
       lines: [
         'صلاحية المشرف مفعّلة ✅',

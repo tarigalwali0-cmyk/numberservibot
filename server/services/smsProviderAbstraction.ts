@@ -530,6 +530,8 @@ export class SmsProviderService implements ISmsProviderClient {
         serviceCode: service_id,
         countryId: country_id,
         allowSimulationWhenUnconfigured: false,
+        avoidPhones: db.getAllAvoidPhones(),
+        maxDuplicateRetries: 5,
       },
       this.fetchImpl
     );
@@ -572,7 +574,7 @@ export class SmsProviderService implements ISmsProviderClient {
    * Zero-fee replacement helper for direct Telegraf controller activations:
    * 1. Checks if OTP arrived first.
    * 2. Cancels old activation (status=8 on GrizzlySMS) BEFORE purchasing a replacement.
-   * 3. Purchases a fresh number only after confirmed free cancellation.
+   * 3. Purchases a fresh non-repeated number only after confirmed free cancellation.
    */
   async replaceNumber(params: {
     providerId: string;
@@ -619,6 +621,8 @@ export class SmsProviderService implements ISmsProviderClient {
         serviceCode: service_id,
         countryId: country_id,
         allowSimulationWhenUnconfigured: false,
+        avoidPhones: db.getAllAvoidPhones(),
+        maxDuplicateRetries: 5,
       },
       this.fetchImpl
     );

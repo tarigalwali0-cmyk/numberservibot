@@ -179,6 +179,46 @@ export function parseHeroServicesList(raw: unknown): HeroAppItem[] {
   return parsed;
 }
 
+export function getFallbackHeroApps(): HeroAppItem[] {
+  const englishLabels: Record<string, string> = {
+    wa: 'WhatsApp',
+    tg: 'Telegram',
+    go: 'Google, YouTube, Gmail',
+    ig: 'Instagram + Threads',
+    fb: 'Facebook',
+    lf: 'TikTok / Douyin',
+    tw: 'X (Twitter)',
+    dr: 'OpenAI / ChatGPT',
+    fu: 'Snapchat',
+    ds: 'Discord',
+    am: 'Amazon',
+    ts: 'PayPal',
+    mm: 'Microsoft',
+    wx: 'Apple',
+    ub: 'Uber',
+    vi: 'Viber',
+    me: 'Line Messenger',
+    wb: 'WeChat',
+    oi: 'Tinder',
+    nf: 'Netflix',
+    dh: 'eBay',
+    ka: 'Shopee',
+    hw: 'Alipay',
+    nv: 'Naver',
+    tn: 'LinkedIn',
+    vk: 'VK.com',
+    ok: 'OK.ru',
+    ya: 'Yandex',
+    ot: 'Any other',
+    full: 'Full rent',
+  };
+  return Object.entries(ARABIC_APP_NAMES).map(([code, arabicName]) => ({
+    code,
+    name: englishLabels[code] || code.toUpperCase(),
+    arabicName,
+  }));
+}
+
 export function parseHeroCountries(raw: unknown): Map<string, HeroCountryItem> {
   const map = new Map<string, HeroCountryItem>();
   if (!raw || typeof raw !== 'object') return map;

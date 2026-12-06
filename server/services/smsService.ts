@@ -2,6 +2,7 @@ import { HERO_SMS_API_KEY, isPlaceholderValue } from '../config.ts';
 import { db } from '../db.ts';
 import { getActivePrimaryProvider, getProviderApiKey } from './providerRegistry.ts';
 import {
+  getFallbackHeroApps,
   parseHeroCountries,
   parseHeroServiceCountries,
   parseHeroServicesList,
@@ -10,6 +11,10 @@ import {
   type HeroCountryItem,
   type HeroCountryPriceItem,
 } from '../../src/utils/providerCatalog.ts';
+import {
+  isValidCleanSmsPhone,
+  normalizePhoneForComparison,
+} from './grizzlyAutoReplace.ts';
 
 export interface HeroSmsNumber {
   id: string;
@@ -138,13 +143,15 @@ class HeroSMSClient {
         this.appsCache = { data: apps, fetchedAt: Date.now() };
         return { ok: true, apps: this.applyAppsOverrides(apps, includeDisabled) };
       }
-      return { ok: false, apps: [], error: 'لم يتم العثور على برمجيات في Hero-SMS.' };
+      const fallback = getFallbackHeroApps();
+      return { ok: true, apps: this.applyAppsOverrides(fallback, includeDisabled) };
     } catch (err) {
+      const fallback = this.appsCache?.data?.length
+        ? this.appsCache.data
+        : getFallbackHeroApps();
       return {
-        ok: false,
-        apps: this.appsCache?.data
-          ? this.applyAppsOverrides(this.appsCache.data, includeDisabled)
-          : [],
+        ok: fallback.length > 0,
+        apps: this.applyAppsOverrides(fallback, includeDisabled),
         error: err instanceof Error ? err.message : 'تعذر جلب قائمة برمجيات Hero-SMS.',
       };
     }
@@ -252,6 +259,7 @@ class HeroSMSClient {
     url.searchParams.set('action', 'getNumber');
     url.searchParams.set('service', service);
     url.searchParams.set('country', country);
+    url.searchParams.set('verification', 'false');
 
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
@@ -276,6 +284,57 @@ class HeroSMSClient {
         error: err instanceof Error ? err.message : 'فشل الاتصال بـ Hero-SMS',
       };
     }
+  }
+
+  /**
+   * Reserves an available non-repeated clean mobile number on Hero-SMS/active SMS provider.
+   * Rejects duplicate or malformed phones (cancelling them immediately via status=8) up to `maxAttempts`.
+   */
+  async getNumberCleanDetailed(
+    service = 'wa',
+    country = '0',
+    avoidPhones?: ReadonlySet<string>,
+    maxAttempts = 6
+  ): Promise<HeroSmsOrderResult> {
+    const avoid = avoidPhones ? new Set(avoidPhones) : db.getAllAvoidPhones();
+    let lastRes: HeroSmsOrderResult = { ok: false, error: 'لا تتوفر أرقام متاحة حالياً.' };
+
+    for (let attempt = 0; attempt < Math.max(1, maxAttempts); attempt++) {
+      const res = await this.getNumberDetailed(service, country);
+      lastRes = res;
+      if (!res.ok || !res.data) {
+        return res;
+      }
+      const digits = normalizePhoneForComparison(res.data.phone);
+      const isClean = isValidCleanSmsPhone(digits);
+      const isDup = avoid.has(digits);
+      if (isClean && !isDup) {
+        return res;
+      }
+
+      db.recordRejectedPhone(digits);
+      avoid.add(digits);
+      const dupCancel = await this.setStatusDetailed(res.data.id, 8);
+      if (!dupCancel.ok && dupCancel.earlyCancel) {
+        db.enqueueDeferredCancel({
+          orderId: 0,
+          userId: 0,
+          providerId: getActivePrimaryProvider('sms').id,
+          providerName: this.getActiveProviderName(),
+          activationId: res.data.id,
+          phoneNumber: res.data.phone,
+          reason: 'banned',
+          assignedAtIso: new Date().toISOString(),
+          unlockAfterSec: 120,
+        });
+      }
+    }
+
+    return {
+      ok: false,
+      rawError: lastRes.rawError,
+      error: 'تعذر إيجاد رقم نظيف غير مكرر لهذه الدولة حالياً. لم يتم خصم أي رصيد.',
+    };
   }
 
   async getNumber(service = 'wa', country = '0'): Promise<HeroSmsNumber | null> {

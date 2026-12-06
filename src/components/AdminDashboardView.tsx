@@ -14,10 +14,12 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  Rocket,
   Save,
   Search,
   ShieldCheck,
   SlidersHorizontal,
+  Terminal,
   Trash2,
   Users,
   Wand2,
@@ -30,11 +32,17 @@ import type { NotifyFn } from '../utils/toastQueue';
 import AdminAnalyticsChart from './AdminAnalyticsChart';
 import BotBuilderStudio from './BotBuilderStudio';
 import { BotButtonsManager } from './BotButtonsManager';
+import BotCommandsManager from './BotCommandsManager';
+import BotStepByStepBuilder from './BotStepByStepBuilder';
+import DefaultBotButtonsManager from './DefaultBotButtonsManager';
 import ProviderHubSection from './ProviderHubSection';
 import TransactionHistoryTable from './TransactionHistoryTable';
 
 export type AdminTab =
   | 'overview'
+  | 'wizard'
+  | 'commands'
+  | 'default_buttons'
   | 'buttons'
   | 'catalog'
   | 'studio'
@@ -55,6 +63,18 @@ const TAB_META: Record<AdminTab, { title: string; subtitle: string }> = {
   overview: {
     title: 'نظرة عامة والتحليلات',
     subtitle: 'ملخص الأداء، حجم المبيعات، والوصول السريع لهيكلة البوت والعمليات.',
+  },
+  wizard: {
+    title: 'إعداد واجهة البوت والخدمات خطوة بخطوة',
+    subtitle: 'حفظ الأوامر، استعراض خدمات Hero-SMS، تأسيس الأزرار مثل شراء أرقام واتساب، وربط كل خدمة بالموقع المناسب مع اختبار فوري.',
+  },
+  commands: {
+    title: 'أوامر البوت الأساسية والمخصصة',
+    subtitle: 'حفظ وتعديل جميع أوامر التحكم في بوت تليجرام (/start، /services، /buy، /orders...) ومزامنتها.',
+  },
+  default_buttons: {
+    title: 'الأزرار الافتراضية للبوت',
+    subtitle: 'التحكم الكامل في أزرار القائمة الرئيسية الافتراضية، أزرار طلبات الأرقام الـ 5، وأزرار التنقل والإدارة.',
   },
   buttons: {
     title: 'هيكلة أزرار البوت والردود المخصصة',
@@ -273,6 +293,23 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
       title: 'هيكلة البوت والخدمات',
       items: [
         {
+          id: 'wizard',
+          label: 'إعداد البوت خطوة بخطوة',
+          icon: Rocket,
+        },
+        {
+          id: 'commands',
+          label: 'أوامر البوت الأساسية',
+          icon: Terminal,
+          badge: overview.botCommands?.length ?? 0,
+        },
+        {
+          id: 'default_buttons',
+          label: 'الأزرار الافتراضية للبوت',
+          icon: ShieldCheck,
+          badge: (overview.botButtons ?? []).filter((b) => b.is_system).length,
+        },
+        {
           id: 'buttons',
           label: 'هيكلة الأزرار والردود',
           icon: SlidersHorizontal,
@@ -415,52 +452,87 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
             <div className="grid gap-3 md:grid-cols-3">
               <button
                 type="button"
-                onClick={() => setTab('buttons')}
+                onClick={() => setTab('wizard')}
+                className="flex items-start justify-between gap-3 rounded-2xl border border-amber-500/35 bg-slate-900 p-4 text-right hover:border-amber-400 transition"
+              >
+                <div className="space-y-1">
+                  <div className="text-sm font-bold text-white">إعداد البوت خطوة بخطوة</div>
+                  <p className="text-xs text-slate-400">
+                    تأسيس الأزرار الرئيسية، استعراض خدمات Hero-SMS، وربط كل خدمة بموقع التزويد.
+                  </p>
+                </div>
+                <Rocket className="h-5 w-5 shrink-0 text-amber-400" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setTab('commands')}
                 className="flex items-start justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900 p-4 text-right hover:border-sky-500/40 transition"
               >
                 <div className="space-y-1">
-                  <div className="text-sm font-bold text-white">هيكلة أزرار البوت والردود</div>
+                  <div className="text-sm font-bold text-white">أوامر البوت الأساسية</div>
                   <p className="text-xs text-slate-400">
-                    ربط دقيق بالقسم والخدمة، تخصيص رسالة الرد، ومعاينة تفاعلية فورية.
+                    إدارة وحفظ {(overview.botCommands ?? []).length} أمر تليجرام ومزامنتها مباشرة.
                   </p>
                 </div>
-                <SlidersHorizontal className="h-5 w-5 shrink-0 text-sky-400" />
+                <Terminal className="h-5 w-5 shrink-0 text-sky-400" />
               </button>
 
               <button
                 type="button"
-                onClick={() => setTab('catalog')}
+                onClick={() => setTab('default_buttons')}
                 className="flex items-start justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900 p-4 text-right hover:border-emerald-500/40 transition"
               >
                 <div className="space-y-1">
-                  <div className="text-sm font-bold text-white">الأقسام والخدمات والردود</div>
+                  <div className="text-sm font-bold text-white">الأزرار الافتراضية للبوت</div>
                   <p className="text-xs text-slate-400">
-                    تنظيم {overview.categories.length} قسم و {overview.services.length} خدمة مع رسائل رد مخصصة.
+                    تعديل مسميات وظهور الأزرار الافتراضية في القائمة الرئيسية وأزرار الأرقام الـ 5.
                   </p>
                 </div>
-                <FolderPlus className="h-5 w-5 shrink-0 text-emerald-400" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setTab('deposits')}
-                className="flex items-start justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900 p-4 text-right hover:border-amber-500/40 transition"
-              >
-                <div className="space-y-1">
-                  <div className="text-sm font-bold text-white">مراجعة طلبات الشحن</div>
-                  <p className="text-xs text-slate-400">
-                    {overview.stats.pending_deposits > 0
-                      ? `يوجد ${overview.stats.pending_deposits} طلب شحن بانتظار المراجعة الآن.`
-                      : 'جميع طلبات شحن العملاء تمت مراجعتها.'}
-                  </p>
-                </div>
-                <CreditCard className="h-5 w-5 shrink-0 text-amber-400" />
+                <ShieldCheck className="h-5 w-5 shrink-0 text-emerald-400" />
               </button>
             </div>
 
             {/* 30-Day Orders & Revenue Performance Chart */}
             <AdminAnalyticsChart dailyMetrics={overview.dailyMetrics} />
           </div>
+        )}
+
+        {/* TAB: STEP-BY-STEP BOT BUILDER */}
+        {tab === 'wizard' && (
+          <BotStepByStepBuilder
+            adminUserId={overview.users[0]?.telegram_id ?? 1}
+            adminBalance={overview.users[0]?.balance ?? 0}
+            commands={overview.botCommands ?? []}
+            botButtons={overview.botButtons ?? []}
+            categories={overview.categories}
+            services={overview.services}
+            providers={overview.providerDirectory ?? []}
+            onRefresh={syncAll}
+            onNotify={onNotify}
+          />
+        )}
+
+        {/* TAB: CORE TELEGRAM BOT COMMANDS */}
+        {tab === 'commands' && (
+          <BotCommandsManager
+            commands={overview.botCommands ?? []}
+            categories={overview.categories}
+            services={overview.services}
+            providers={overview.providerDirectory ?? []}
+            onRefresh={syncAll}
+            onNotify={onNotify}
+          />
+        )}
+
+        {/* TAB: DEFAULT SYSTEM BOT BUTTONS */}
+        {tab === 'default_buttons' && (
+          <DefaultBotButtonsManager
+            botButtons={overview.botButtons ?? []}
+            defaultSystemButtons={overview.defaultSystemButtons}
+            onRefresh={syncAll}
+            onNotify={onNotify}
+          />
         )}
 
         {/* TAB: BOT MENU BUTTONS MANAGER */}
@@ -1751,6 +1823,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
         {tab === 'providers' && (
           <ProviderHubSection
             providers={overview.providerDirectory ?? []}
+            botCategories={overview.categories}
             adminUserId={overview.users[0]?.telegram_id ?? 1}
             adminBalance={overview.users[0]?.balance ?? 0}
             profitMarginDraft={profitMarginDraft}

@@ -90,6 +90,7 @@ export interface SmsReplacementPolicy {
   autoReplaceEnabled: boolean;
   autoReplaceTimeoutSec: number;
   maxFreeReplacements: number;
+  unlimitedReplacements?: boolean;
   avoidDuplicateNumbers: boolean;
   queueEarlyCancelAutoRetry: boolean;
   instantSwapWithBackgroundCancel: boolean;
@@ -143,6 +144,41 @@ export type BotButtonTargetType =
 
 export type BotButtonRowWidth = 'full' | 'half';
 
+export type BotCommandActionType = 'builtin' | 'category' | 'service' | 'provider' | 'text';
+export type BotCommandScope = 'public' | 'admin';
+
+export interface BotCommandRecord {
+  id: number;
+  command: string;
+  description: string;
+  action_type: BotCommandActionType;
+  action_value: string;
+  reply_message?: string | null;
+  scope: BotCommandScope;
+  sort_order: number;
+  is_active: boolean;
+  is_system: boolean;
+  created_at: string;
+}
+
+export interface BotFlowTestResult {
+  ok: boolean;
+  summary: string;
+  checks: {
+    startMenuHasButton: boolean;
+    buttonOpensCategory: boolean;
+    servicesFoundInButton: number;
+    serviceOpensWithProvider: boolean;
+    commandExecuted: boolean;
+  };
+  steps: Array<{
+    stepName: string;
+    ok: boolean;
+    screenText: string;
+    buttons: Array<Array<{ text: string; callback_data?: string; url?: string }>>;
+  }>;
+}
+
 export interface BotMenuButtonRecord {
   id: number;
   label: string;
@@ -154,6 +190,28 @@ export interface BotMenuButtonRecord {
   is_active: boolean;
   is_system: boolean;
   created_at: string;
+}
+
+export type SmsOrderDefaultButtonKey =
+  | 'check_code'
+  | 'swap_number'
+  | 'cancel_order'
+  | 'copy_number'
+  | 'back_home';
+
+export type NavDefaultButtonKey = 'back_main' | 'back_categories' | 'admin_panel';
+
+export interface DefaultSystemButtonItem<K extends string = string> {
+  key: K;
+  label: string;
+  defaultLabel: string;
+  description: string;
+  is_active: boolean;
+}
+
+export interface DefaultSystemButtonsConfig {
+  smsOrderButtons: DefaultSystemButtonItem<SmsOrderDefaultButtonKey>[];
+  navButtons: DefaultSystemButtonItem<NavDefaultButtonKey>[];
 }
 
 export interface BootstrapData {
@@ -223,6 +281,8 @@ export interface AdminOverviewData {
   publicChannelId: string;
   settings: Record<string, string>;
   botButtons: BotMenuButtonRecord[];
+  defaultSystemButtons?: DefaultSystemButtonsConfig;
+  botCommands?: BotCommandRecord[];
   broadcastLogs: BroadcastLogRecord[];
   bot: { configured: boolean; running: boolean; username: string };
   providers: { heroSmsConfigured: boolean; japConfigured: boolean };

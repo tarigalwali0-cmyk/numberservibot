@@ -50,6 +50,8 @@ import {
   resolveProviderForService,
 } from './services/providerOrderRouter.ts';
 import { validateBotButtonInput } from './services/botMenuBuilder.ts';
+import { validateBotCommandInput } from './services/botCommandsRegistry.ts';
+import { validateDefaultSystemButtonPatch } from './services/defaultBotButtonsConfig.ts';
 import {
   createSmsEndpointMapping,
   deleteSmsEndpointMapping,
@@ -212,7 +214,12 @@ app.post('/api/orders', async (req, res) => {
     let finalCountryId = countryCode;
 
     if (providerId === 'herosms' && smsClient.isConfigured()) {
-      const liveRes = await smsClient.getNumberDetailed(smsCode, countryCode);
+      const liveRes = await smsClient.getNumberCleanDetailed(
+        smsCode,
+        countryCode,
+        db.getAllAvoidPhones(),
+        6
+      );
       if (!liveRes.ok || !liveRes.data) {
         res.status(503).json({
           error:
@@ -229,6 +236,8 @@ app.post('/api/orders', async (req, res) => {
         serviceCode: smsCode,
         countryId: countryCode,
         allowSimulationWhenUnconfigured: true,
+        avoidPhones: db.getAllAvoidPhones(),
+        maxDuplicateRetries: 5,
       });
       if (!execRes.ok || !execRes.activationId || !execRes.phoneNumber) {
         res.status(503).json({
@@ -451,6 +460,8 @@ app.post('/api/orders/:id/cancel-sms', async (req, res) => {
     order: result.order,
     refundedAmount: result.refundedAmount ?? 0,
     newBalance: result.newBalance ?? 0,
+    providerCancelQueued: Boolean(result.providerCancelQueued),
+    deferredCancelJobId: result.deferredCancelJobId,
   });
 });
 
@@ -471,7 +482,8 @@ app.post('/api/orders/:id/replace-sms', async (req, res) => {
 
   const result = await replaceHeroSmsOrderNumber(orderId, {
     reason: validReason,
-    queueIfEarlyCancel: body.queueIfEarlyCancel !== false,
+    queueIfEarlyCancel:
+      typeof body.queueIfEarlyCancel === 'boolean' ? body.queueIfEarlyCancel : undefined,
     requestingUserId,
     isAdmin: requestingUserId === undefined || requestingUserId === ADMIN_ID,
   });
@@ -550,6 +562,8 @@ app.get('/api/admin/overview', (_req, res) => {
     publicChannelId: telegramBot.getPublicChannelId(),
     settings: db.getAllSettings(),
     botButtons: db.getBotButtons(true),
+    defaultSystemButtons: db.getDefaultSystemButtonsConfig(),
+    botCommands: db.getBotCommands(true),
     broadcastLogs: db.getBroadcastLogs(),
     bot: telegramBot.getStatus(),
     providers: {
@@ -958,7 +972,269 @@ app.delete('/api/admin/bot-buttons/:id', (req, res) => {
 
 app.post('/api/admin/bot-buttons/reset-defaults', (_req, res) => {
   const botButtons = db.resetDefaultBotButtons();
-  res.json({ ok: true, botButtons });
+  res.json({ ok: true, botButtons, settings: db.getAllSettings() });
+});
+
+app.get('/api/admin/default-buttons', (_req, res) => {
+  const botButtons = db.getBotButtons(true);
+  res.json({
+    defaultSystemButtons: db.getDefaultSystemButtonsConfig(),
+    defaultMainButtons: botButtons.filter((b) => b.is_system),
+  });
+});
+
+app.post('/api/admin/bot-buttons/bulk-default', (req, res) => {
+  const { is_active } = (req.body ?? {}) as { is_active?: unknown };
+  const botButtons = db.bulkToggleDefaultMainButtons(Boolean(is_active));
+  res.json({
+    ok: true,
+    botButtons,
+    settings: db.getAllSettings(),
+  });
+});
+
+app.patch('/api/admin/default-buttons/system', (req, res) => {
+  const body = (req.body ?? {}) as {
+    group?: unknown;
+    key?: unknown;
+    label?: unknown;
+    is_active?: unknown;
+  };
+  const group = body.group === 'sms_order' || body.group === 'nav' ? body.group : null;
+  const key = typeof body.key === 'string' ? body.key.trim() : '';
+  if (!group || !key) {
+    res.status(400).json({ error: 'يرجى تحديد المجموعة ومفتاح الزر الافتراضي.' });
+    return;
+  }
+  const checked = validateDefaultSystemButtonPatch({
+    label: body.label,
+    is_active: body.is_active,
+  });
+  if (!checked.ok) {
+    res.status(400).json({ error: checked.error || 'بيانات التعديل غير صالحة.' });
+    return;
+  }
+  const updated = db.updateDefaultSystemButton(group, key, {
+    label: checked.label,
+    is_active: checked.is_active,
+  });
+  if (!updated) {
+    res.status(404).json({ error: 'الزر الافتراضي المطلوب غير موجود.' });
+    return;
+  }
+  res.json({ ok: true, defaultSystemButtons: updated });
+});
+
+app.post('/api/admin/default-buttons/reset-all', (_req, res) => {
+  const botButtons = db.resetDefaultBotButtons();
+  const defaultSystemButtons = db.resetDefaultSystemButtonsConfig();
+  res.json({
+    ok: true,
+    botButtons,
+    defaultSystemButtons,
+    settings: db.getAllSettings(),
+  });
+});
+
+// ---- Admin Core & Custom Telegram Slash Commands ----
+app.get('/api/admin/bot-commands', (_req, res) => {
+  res.json({ botCommands: db.getBotCommands(true) });
+});
+
+app.post('/api/admin/bot-commands', (req, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const checked = validateBotCommandInput(body);
+  if (!checked.ok || !checked.normalized) {
+    res.status(400).json({ error: checked.error || 'بيانات الأمر غير صالحة.' });
+    return;
+  }
+  const norm = checked.normalized;
+  if (norm.action_type === 'category' && !db.getCategoryById(Number(norm.action_value))) {
+    res.status(400).json({ error: 'القسم المحدد غير موجود.' });
+    return;
+  }
+  if (norm.action_type === 'service' && !db.getServiceById(Number(norm.action_value))) {
+    res.status(400).json({ error: 'الخدمة المحددة غير موجودة.' });
+    return;
+  }
+  if (norm.action_type === 'provider' && !getProviderDefinition(norm.action_value)) {
+    res.status(400).json({ error: 'المزود المحدد غير معروف.' });
+    return;
+  }
+
+  const command = db.addBotCommand(norm);
+  res.status(201).json({ command, botCommands: db.getBotCommands(true) });
+});
+
+app.patch('/api/admin/bot-commands/:id', (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  const existing = db.getBotCommandById(id);
+  if (!existing) {
+    res.status(404).json({ error: 'الأمر غير موجود.' });
+    return;
+  }
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const merged = {
+    command: body.command ?? existing.command,
+    description: body.description ?? existing.description,
+    action_type: body.action_type ?? existing.action_type,
+    action_value: body.action_value ?? existing.action_value,
+    reply_message: body.reply_message !== undefined ? body.reply_message : existing.reply_message ?? null,
+    scope: body.scope ?? existing.scope,
+    is_active: body.is_active ?? existing.is_active,
+  };
+  const checked = validateBotCommandInput(merged);
+  if (!checked.ok || !checked.normalized) {
+    res.status(400).json({ error: checked.error || 'بيانات التحديث غير صالحة.' });
+    return;
+  }
+  const norm = checked.normalized;
+  if (norm.action_type === 'category' && !db.getCategoryById(Number(norm.action_value))) {
+    res.status(400).json({ error: 'القسم المحدد غير موجود.' });
+    return;
+  }
+  if (norm.action_type === 'service' && !db.getServiceById(Number(norm.action_value))) {
+    res.status(400).json({ error: 'الخدمة المحددة غير موجودة.' });
+    return;
+  }
+  if (norm.action_type === 'provider' && !getProviderDefinition(norm.action_value)) {
+    res.status(400).json({ error: 'المزود المحدد غير معروف.' });
+    return;
+  }
+
+  const updated = db.updateBotCommand(id, norm);
+  res.json({ command: updated, botCommands: db.getBotCommands(true) });
+});
+
+app.post('/api/admin/bot-commands/:id/toggle', (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  const updated = db.toggleBotCommandActive(id);
+  if (!updated) {
+    res.status(404).json({ error: 'الأمر غير موجود.' });
+    return;
+  }
+  res.json({ command: updated, botCommands: db.getBotCommands(true) });
+});
+
+app.post('/api/admin/bot-commands/:id/move', (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  const { direction } = (req.body ?? {}) as { direction?: string };
+  if (direction !== 'up' && direction !== 'down') {
+    res.status(400).json({ error: 'اتجاه التحريك غير صالح.' });
+    return;
+  }
+  if (!db.getBotCommandById(id)) {
+    res.status(404).json({ error: 'الأمر غير موجود.' });
+    return;
+  }
+  const botCommands = db.moveBotCommand(id, direction);
+  res.json({ botCommands });
+});
+
+app.delete('/api/admin/bot-commands/:id', (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  if (!db.deleteBotCommand(id)) {
+    res.status(404).json({ error: 'الأمر غير موجود.' });
+    return;
+  }
+  res.json({ ok: true, botCommands: db.getBotCommands(true) });
+});
+
+app.post('/api/admin/bot-commands/sync-telegram', async (_req, res) => {
+  const result = await telegramBot.syncCommandsWithTelegram();
+  res.json(result);
+});
+
+app.post('/api/admin/bot-commands/reset-defaults', (_req, res) => {
+  const botCommands = db.resetDefaultBotCommands();
+  res.json({ ok: true, botCommands });
+});
+
+// ---- Step-by-Step Telegram Bot UI Builder Endpoints ----
+app.post('/api/admin/wizard/create-section-button', (req, res) => {
+  const body = (req.body ?? {}) as {
+    label?: string;
+    icon?: string;
+    description?: string;
+    rowWidth?: string;
+    replyMessage?: string | null;
+    existingCategoryId?: number;
+  };
+  const label = String(body.label ?? '').trim();
+  const icon = String(body.icon ?? '📱').trim() || '📱';
+  const description =
+    String(body.description ?? '').trim() ||
+    `خدمات ${label || 'القسم المخصص'} المربوطة مباشرة عبر لوحة التحكم.`;
+  const rowWidth = body.rowWidth === 'half' ? 'half' : 'full';
+  const replyMessage = body.replyMessage ? String(body.replyMessage).trim() : null;
+
+  let category =
+    body.existingCategoryId && Number.isFinite(Number(body.existingCategoryId))
+      ? db.getCategoryById(Number(body.existingCategoryId))
+      : null;
+
+  if (!category) {
+    if (!label) {
+      res.status(400).json({ error: 'يرجى إدخال اسم الزر الرئيسي (مثل: شراء أرقام واتساب).' });
+      return;
+    }
+    const newCatId = db.addCategory(label, icon, description);
+    category = db.getCategoryById(newCatId);
+  }
+
+  if (!category) {
+    res.status(400).json({ error: 'تعذر إنشاء القسم المرتبط بالزر.' });
+    return;
+  }
+
+  const buttonLabel = label || `${category.icon} ${category.name}`;
+  const existingBtn = db
+    .getBotButtons(true)
+    .find((b) => b.target_type === 'category' && b.target_value.trim() === String(category!.id));
+
+  const button = existingBtn
+    ? db.updateBotButton(existingBtn.id, {
+        label: buttonLabel,
+        row_width: rowWidth,
+        reply_message: replyMessage,
+        is_active: true,
+      })
+    : db.addBotButton({
+        label: buttonLabel,
+        target_type: 'category',
+        target_value: String(category.id),
+        reply_message: replyMessage,
+        row_width: rowWidth,
+        is_active: true,
+      });
+
+  res.status(201).json({
+    ok: true,
+    category,
+    button,
+    categories: db.getAllCategoriesAdmin(),
+    botButtons: db.getBotButtons(true),
+  });
+});
+
+app.post('/api/admin/wizard/test-bot-flow', async (req, res) => {
+  const body = (req.body ?? {}) as {
+    categoryId?: number;
+    serviceId?: number;
+    commandText?: string;
+  };
+  const result = await telegramBot.testBotButtonAndServicesFlow({
+    categoryId:
+      body.categoryId !== undefined && Number.isFinite(Number(body.categoryId))
+        ? Number(body.categoryId)
+        : undefined,
+    serviceId:
+      body.serviceId !== undefined && Number.isFinite(Number(body.serviceId))
+        ? Number(body.serviceId)
+        : undefined,
+    commandText: body.commandText ? String(body.commandText) : undefined,
+  });
+  res.json(result);
 });
 
 app.put('/api/admin/payment-methods/:key', (req, res) => {
@@ -1008,6 +1284,7 @@ app.put('/api/admin/settings', (req, res) => {
       db.setSetting(k, String(parsed));
     } else if (k === 'show_herosms_section' || k === 'show_jap_section') {
       db.setSetting(k, v === '0' ? '0' : '1');
+      db.syncSystemSectionSettingToBotButton(k, db.getSetting(k));
     } else if (k === 'studio_countries_json') {
       try {
         const parsed = JSON.parse(v);
@@ -1019,6 +1296,9 @@ app.put('/api/admin/settings', (req, res) => {
       }
     } else if (v.length <= 2500) {
       db.setSetting(k, v);
+      if (k === 'herosms_section_label' || k === 'jap_section_label') {
+        db.syncSystemSectionSettingToBotButton(k, db.getSetting(k));
+      }
     }
   }
   res.json({ settings: db.getAllSettings() });
@@ -1200,7 +1480,12 @@ app.post('/api/providers/herosms/order', async (req, res) => {
     return;
   }
 
-  const liveRes = await smsClient.getNumberDetailed(cleanCode, cleanCountry);
+  const liveRes = await smsClient.getNumberCleanDetailed(
+    cleanCode,
+    cleanCountry,
+    db.getAllAvoidPhones(),
+    6
+  );
   if (!liveRes.ok || !liveRes.data) {
     res.status(502).json({
       error: liveRes.error || 'تعذر استخراج الرقم من Hero-SMS حالياً. لم يتم خصم أي رصيد.',
@@ -1478,7 +1763,11 @@ app.get('/api/providers/catalog/:providerId', async (req, res) => {
   const q = String(req.query.q ?? '');
   const forceRefresh = req.query.refresh === '1';
   const page = Math.max(1, Number.parseInt(String(req.query.page ?? '1'), 10) || 1);
-  const limit = Math.min(100, Math.max(10, Number.parseInt(String(req.query.limit ?? '24'), 10) || 24));
+  const rawLimit = String(req.query.limit ?? '24').trim().toLowerCase();
+  const limit =
+    rawLimit === 'all'
+      ? 500
+      : Math.min(500, Math.max(10, Number.parseInt(rawLimit, 10) || 24));
 
   const catalog = await fetchProviderFullCatalog(providerId, forceRefresh);
   const paged = filterAndPaginateCatalog(catalog.items, { category, q, page, limit });
@@ -1582,6 +1871,8 @@ app.post('/api/providers/catalog/:providerId/order', async (req, res) => {
       serviceCode: cleanServiceId.toLowerCase(),
       countryId: resolvedCountryId,
       allowSimulationWhenUnconfigured: true,
+      avoidPhones: db.getAllAvoidPhones(),
+      maxDuplicateRetries: 5,
     });
     if (!execRes.ok || !execRes.activationId || !execRes.phoneNumber) {
       res.status(502).json({
@@ -1680,9 +1971,10 @@ app.post('/api/providers/catalog/:providerId/order', async (req, res) => {
 
 app.post('/api/admin/providers/catalog/:providerId/import', async (req, res) => {
   const providerId = String(req.params.providerId ?? '').trim().toLowerCase();
-  const { items, importTopCount } = (req.body ?? {}) as {
+  const { items, importTopCount, categoryId } = (req.body ?? {}) as {
     items?: Array<{ id: string; name: string; category?: string; price: number; min?: number; max?: number }>;
     importTopCount?: number;
+    categoryId?: number;
   };
 
   let targetItems = items;
@@ -1692,7 +1984,7 @@ app.post('/api/admin/providers/catalog/:providerId/import', async (req, res) => 
       res.status(400).json({ error: catalog.error || 'لا توجد خدمات متاحة للاستيراد من هذا المزود حالياً.' });
       return;
     }
-    const count = Math.min(50, Math.max(1, Number.parseInt(String(importTopCount), 10) || 15));
+    const count = Math.min(100, Math.max(1, Number.parseInt(String(importTopCount), 10) || 15));
     targetItems = catalog.items.slice(0, count).map((it) => ({
       id: it.id,
       name: it.name,
@@ -1703,7 +1995,14 @@ app.post('/api/admin/providers/catalog/:providerId/import', async (req, res) => 
     }));
   }
 
-  const result = importProviderServicesToBot(providerId, targetItems ?? []);
+  const parsedCategoryId =
+    categoryId !== undefined && Number.isFinite(Number(categoryId))
+      ? Number(categoryId)
+      : undefined;
+
+  const result = importProviderServicesToBot(providerId, targetItems ?? [], {
+    categoryId: parsedCategoryId,
+  });
   if (!result.ok) {
     res.status(400).json({ error: result.error || 'تعذر استيراد الخدمات.' });
     return;
@@ -1822,6 +2121,8 @@ app.put('/api/sms-config/replacement-policy', (req, res) => {
       body.autoReplaceTimeoutSec !== undefined ? Number(body.autoReplaceTimeoutSec) : undefined,
     maxFreeReplacements:
       body.maxFreeReplacements !== undefined ? Number(body.maxFreeReplacements) : undefined,
+    unlimitedReplacements:
+      typeof body.unlimitedReplacements === 'boolean' ? body.unlimitedReplacements : undefined,
     avoidDuplicateNumbers:
       typeof body.avoidDuplicateNumbers === 'boolean' ? body.avoidDuplicateNumbers : undefined,
     queueEarlyCancelAutoRetry:
@@ -2005,7 +2306,7 @@ const autoReplaceWatchdogTimer = setInterval(() => {
     .finally(() => {
       watchdogRunning = false;
     });
-}, 15_000);
+}, 5_000);
 autoReplaceWatchdogTimer.unref();
 
 

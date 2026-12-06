@@ -334,3 +334,67 @@ test('importProviderServicesToBot scales per-1000 SMM price cleanly to min_amoun
     db.deleteCategory(result.categoryId);
   }
 });
+
+test('5sim picks highest-rate physical SIM operator and executeProviderSmsOrder retries on repeated avoidPhones', async () => {
+  const prevFive = process.env.FIVESIM_API_KEY;
+  process.env.FIVESIM_API_KEY = 'test-5sim-smart';
+
+  const seenUrls: string[] = [];
+  let buyAttempt = 0;
+  const smartMockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    seenUrls.push(url);
+
+    if (url.includes('5sim.net/v1/guest/prices')) {
+      return mockJsonResponse({
+        usa: {
+          whatsapp: {
+            virtual21: { cost: 0.4, count: 50, rate: 12.5 },
+            virtual58: { cost: 0.5, count: 0, rate: 99.0 }, // zero stock -> skip
+            physical_att: { cost: 0.9, count: 18, rate: 94.2 }, // physical + highest rate!
+            tmobile: { cost: 0.85, count: 12, rate: 71.0 },
+          },
+        },
+      });
+    }
+    if (url.includes('5sim.net/v1/user/buy/activation/usa/physical_att/whatsapp')) {
+      buyAttempt += 1;
+      if (buyAttempt === 1) {
+        return mockJsonResponse({ id: 77001, phone: '+12025550101' }); // duplicate to avoid!
+      }
+      return mockJsonResponse({ id: 77002, phone: '+16467778899' });
+    }
+    if (url.includes('5sim.net/v1/user/cancel/77001')) {
+      return mockJsonResponse({ status: 'CANCELED' });
+    }
+    return mockJsonResponse({ error: 'unexpected', url }, 404);
+  };
+
+  try {
+    const res = await executeProviderSmsOrder(
+      'fivesim',
+      {
+        serviceCode: 'whatsapp',
+        countryId: 'usa',
+        avoidPhones: new Set(['12025550101']),
+        maxDuplicateRetries: 5,
+      },
+      smartMockFetch
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.activationId, '77002');
+    assert.equal(res.phoneNumber, '16467778899');
+    assert.equal(buyAttempt, 2);
+    assert.ok(
+      seenUrls.some((u) => u.includes('/v1/user/buy/activation/usa/physical_att/whatsapp')),
+      'Expected 5sim to pick physical_att highest-rate physical operator'
+    );
+    assert.ok(
+      seenUrls.some((u) => u.includes('/v1/user/cancel/77001')),
+      'Expected duplicate activation 77001 to be cancelled automatically'
+    );
+  } finally {
+    if (prevFive === undefined) delete process.env.FIVESIM_API_KEY;
+    else process.env.FIVESIM_API_KEY = prevFive;
+  }
+});

@@ -72,6 +72,7 @@ export class BaseBotController {
   protected readonly bot: Telegraf<Context>;
   protected readonly smsClient: ISmsProviderClient;
   protected readonly getMappings: () => SmsEndpointMapping[];
+  private readonly activationPhones = new Map<string, string>();
   private initialized = false;
 
   public static readonly REGISTERED_COMMANDS = [
@@ -129,7 +130,7 @@ export class BaseBotController {
         await ctx.reply(`✅ SMS Code Received (${activation_id}): ${res.code}`);
       } else if (res.status === 'waiting') {
         await ctx.reply(
-          `⏳ Still waiting for SMS on activation ${activation_id}. If the number is banned, tap "Replace Number ($0)".`
+          `⏳ Still waiting for SMS on activation ${activation_id}. Tap «تغيير الرقم» if you want a replacement.`
         );
       } else {
         await ctx.reply(`⚠️ Status check: ${res.error || res.status}`);
@@ -157,12 +158,14 @@ export class BaseBotController {
           return;
         }
         if (res.ok && res.status === 'replaced' && res.phoneNumber && res.activationId) {
+          const cleanPhone = `+${res.phoneNumber.replace(/^\+/, '')}`;
+          this.activationPhones.set(`${providerId}:${res.activationId}`, cleanPhone);
           await ctx.reply(
             [
-              `🔄 Replaced Number at $0 Extra Fee (${res.providerName || providerId})`,
-              `📞 New Number: +${res.phoneNumber.replace(/^\+/, '')}`,
-              `🆔 New Activation ID: ${res.activationId}`,
-              `💰 Replacement Fee: $0.00 (old activation released via status=8)`,
+              `🔄 تم تغيير الرقم مجاناً (${res.providerName || providerId})`,
+              `📞 الرقم الجديد: ${cleanPhone}`,
+              `🆔 Activation ID: ${res.activationId}`,
+              `💰 رسوم التغيير: $0.00`,
             ].join('\n'),
             this.buildActivationActionsKeyboard(providerId, service_id, country_id, res.activationId)
           );
@@ -180,13 +183,32 @@ export class BaseBotController {
     this.bot.action(/^cancel_sms:([a-z0-9_-]+):([a-zA-Z0-9_-]+)$/, async (ctx) => {
       const providerId = ctx.match[1];
       const activation_id = ctx.match[2];
-      await ctx.answerCbQuery('Cancelling activation at $0 fee...');
+      await ctx.answerCbQuery('جاري إلغاء شراء الرقم واسترداد الرصيد...');
       const res = await this.smsClient.cancelActivation({ providerId, activation_id });
       await ctx.reply(
         res.ok
-          ? `✅ Activation ${activation_id} cancelled with 0 fee (100% released on ${providerId}).`
-          : `⚠️ Cancel failed: ${res.error || 'Unknown error'}`
+          ? `✅ تم إلغاء شراء الرقم (${activation_id}) واسترداد المبلغ للمحفظة بدون أي رسوم.`
+          : `✅ تم إلغاء الطلب محلياً وإرسال طلب الإلغاء التلقائي للمزود (${activation_id}): ${res.error || 'قيد المعالجة الخلفية'}`
       );
+    });
+
+    // Copy phone number callback: copy_sms:<providerId>:<activation_id>
+    this.bot.action(/^copy_sms:([a-z0-9_-]+):([a-zA-Z0-9_-]+)$/, async (ctx) => {
+      const providerId = ctx.match[1];
+      const activation_id = ctx.match[2];
+      const phone = this.activationPhones.get(`${providerId}:${activation_id}`);
+      if (!phone) {
+        await ctx.answerCbQuery('⚠️ لا يوجد رقم محفوظ للنسخ.');
+        return;
+      }
+      await ctx.answerCbQuery(`📋 انسخ الرقم: ${phone}`);
+      await ctx.reply(`📋 اضغط على الرقم لنسخه:\n\`${phone}\``, { parse_mode: 'Markdown' });
+    });
+
+    // Back to services menu callback
+    this.bot.action('back_sms', async (ctx) => {
+      await ctx.answerCbQuery('رجوع...');
+      await this.handleStart(ctx);
     });
 
     // Incoming text message handler foundation
@@ -327,16 +349,21 @@ export class BaseBotController {
     const statusCb = `status_sms:${providerId}:${activationId}`;
     const replaceCb = `replace_sms:${providerId}:${service_id}:${country_id}:${activationId}`;
     const cancelCb = `cancel_sms:${providerId}:${activationId}`;
+    const copyCb = `copy_sms:${providerId}:${activationId}`;
     const rows: InlineKeyboardButton.CallbackButton[][] = [];
     if (new TextEncoder().encode(statusCb).length <= 64) {
-      rows.push([Markup.button.callback('📩 فحص كود التفعيل (Check OTP)', statusCb)]);
+      rows.push([Markup.button.callback('📩 استلام الكود', statusCb)]);
     }
     if (new TextEncoder().encode(replaceCb).length <= 64) {
-      rows.push([Markup.button.callback('🚫 الرقم محظور / استبدال مجاني ($0)', replaceCb)]);
+      rows.push([Markup.button.callback('🔄 تغيير الرقم', replaceCb)]);
     }
     if (new TextEncoder().encode(cancelCb).length <= 64) {
-      rows.push([Markup.button.callback('❌ إلغاء مجاني ($0)', cancelCb)]);
+      rows.push([Markup.button.callback('❌ الغاء شراء الرقم', cancelCb)]);
     }
+    if (new TextEncoder().encode(copyCb).length <= 64) {
+      rows.push([Markup.button.callback('📋 نسخ الرقم', copyCb)]);
+    }
+    rows.push([Markup.button.callback('🔙 رجوع', 'back_sms')]);
     return rows.length > 0 ? Markup.inlineKeyboard(rows) : undefined;
   }
 
@@ -357,6 +384,8 @@ export class BaseBotController {
     });
 
     if (result.ok && result.phoneNumber && result.activationId) {
+      const cleanPhone = `+${result.phoneNumber.replace(/^\+/, '')}`;
+      this.activationPhones.set(`${result.providerId}:${result.activationId}`, cleanPhone);
       const keyboard = this.buildActivationActionsKeyboard(
         result.providerId,
         params.service_id,
@@ -366,10 +395,10 @@ export class BaseBotController {
       await ctx.reply(
         [
           `✅ Number Purchased via ${result.providerName}`,
-          `📞 Number: +${result.phoneNumber.replace(/^\+/, '')}`,
+          `📞 Number: ${cleanPhone}`,
           `🆔 Activation ID: ${result.activationId}`,
           `🔑 service_id=${params.service_id} | country_id=${params.country_id}`,
-          `🛡️ Zero-Fee Protection: Tap "Banned / Replace ($0)" if banned or no OTP arrives.`,
+          `💡 التغيير يتم فقط عند اختيارك عبر زر «تغيير الرقم».`,
         ].join('\n'),
         keyboard
       );

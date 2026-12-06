@@ -729,7 +729,7 @@ export async function fetchProviderServiceCountries(
 
 /**
  * Imports selected live API services from any provider directly into the bot's main catalog (`db`),
- * creating/reusing a dedicated provider category and preventing duplicates.
+ * placing them into a chosen `categoryId` (e.g., «شراء أرقام واتساب») or creating/reusing a dedicated provider category.
  */
 export function importProviderServicesToBot(
   providerId: string,
@@ -740,8 +740,16 @@ export function importProviderServicesToBot(
     price: number;
     min?: number;
     max?: number;
-  }>
-): { ok: boolean; addedCount: number; skippedCount: number; categoryId?: number; error?: string } {
+  }>,
+  opts?: { categoryId?: number; allowDuplicateAcrossCategories?: boolean }
+): {
+  ok: boolean;
+  addedCount: number;
+  skippedCount: number;
+  categoryId?: number;
+  addedServiceIds?: number[];
+  error?: string;
+} {
   const def = getProviderDefinition(providerId);
   if (!def) {
     return { ok: false, addedCount: 0, skippedCount: 0, error: 'المزود غير معروف.' };
@@ -750,31 +758,48 @@ export function importProviderServicesToBot(
     return { ok: false, addedCount: 0, skippedCount: 0, error: 'لم يتم تحديد أي خدمات للاستيراد.' };
   }
 
-  const targetCatName =
-    def.category === 'sms' ? `خدمات أرقام ${def.name} (API)` : `خدمات سوشيال ${def.name} (API)`;
-  const targetIcon = def.category === 'sms' ? '📲' : '🚀';
+  let category =
+    opts?.categoryId && Number.isFinite(opts.categoryId)
+      ? db.getCategoryById(opts.categoryId) ?? undefined
+      : undefined;
 
-  let category = db
-    .getAllCategoriesAdmin()
-    .find((c) => c.name.trim().toLowerCase() === targetCatName.toLowerCase());
   if (!category) {
-    const newCatId = db.addCategory(
-      targetCatName,
-      targetIcon,
-      `جميع الخدمات المستوردة مباشرة عبر API من موقع ${def.name}.`
-    );
-    category = db.getCategoryById(newCatId) ?? undefined;
+    const targetCatName =
+      def.category === 'sms' ? `خدمات أرقام ${def.name} (API)` : `خدمات سوشيال ${def.name} (API)`;
+    const targetIcon = def.category === 'sms' ? '📲' : '🚀';
+
+    category = db
+      .getAllCategoriesAdmin()
+      .find((c) => c.name.trim().toLowerCase() === targetCatName.toLowerCase());
+    if (!category) {
+      const newCatId = db.addCategory(
+        targetCatName,
+        targetIcon,
+        `جميع الخدمات المستوردة مباشرة عبر API من موقع ${def.name}.`
+      );
+      category = db.getCategoryById(newCatId) ?? undefined;
+    }
   }
 
   if (!category) {
-    return { ok: false, addedCount: 0, skippedCount: 0, error: 'تعذر إنشاء قسم للمزود.' };
+    return { ok: false, addedCount: 0, skippedCount: 0, error: 'تعذر إنشاء أو تحديد القسم المستهدف.' };
   }
 
-  const existingKeys = getImportedServiceKeys(def.name);
+  // Deduplicate within the target category (or globally across that provider if not attaching to a custom button section)
+  const targetProviderKey = normalizeProviderKey(def.name);
+  const existingKeys = new Set<string>();
+  for (const svc of db.getAllServicesAdmin(true)) {
+    const pName = normalizeProviderKey(svc.provider_name ?? '');
+    if (pName !== targetProviderKey || !svc.api_service_id) continue;
+    if (opts?.categoryId && svc.category_id !== category.id) continue;
+    existingKeys.add(svc.api_service_id.trim().toLowerCase());
+  }
+
   let addedCount = 0;
   let skippedCount = 0;
+  const addedServiceIds: number[] = [];
 
-  for (const item of servicesToImport.slice(0, 100)) {
+  for (const item of servicesToImport.slice(0, 500)) {
     const cleanId = String(item.id ?? '').trim();
     const cleanName = String(item.name ?? '').trim();
     if (!cleanId || !cleanName) continue;
@@ -809,7 +834,7 @@ export function importProviderServicesToBot(
         ? `خدمة تفعيل رسمية مستوردة عبر API من ${def.name} (كود: ${cleanId})`
         : `${item.category ? `${item.category} • ` : ''}مستوردة عبر API من ${def.name} (#${cleanId})`;
 
-    db.addService(
+    const createdId = db.addService(
       category.id,
       displayName,
       desc,
@@ -822,9 +847,10 @@ export function importProviderServicesToBot(
     );
     existingKeys.add(cleanId.toLowerCase());
     addedCount += 1;
+    addedServiceIds.push(createdId);
   }
 
-  return { ok: true, addedCount, skippedCount, categoryId: category.id };
+  return { ok: true, addedCount, skippedCount, categoryId: category.id, addedServiceIds };
 }
 
 /**

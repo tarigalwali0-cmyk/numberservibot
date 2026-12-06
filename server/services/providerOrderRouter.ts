@@ -10,6 +10,10 @@ import {
   translateHeroSmsError,
   translateJapError,
 } from '../../src/utils/providerCatalog.ts';
+import {
+  isValidCleanSmsPhone,
+  normalizePhoneForComparison,
+} from './grizzlyAutoReplace.ts';
 
 export interface ProviderSmsBuyResult {
   ok: boolean;
@@ -78,6 +82,9 @@ const PROVIDER_NAME_ALIASES: Record<string, string> = {
 };
 
 const DIAL_PREFIX_BY_COUNTRY: Record<string, string> = {
+  '53': '966',
+  saudi: '966',
+  sa: '966',
   '187': '1',
   '36': '1',
   '1': '1',
@@ -103,6 +110,17 @@ const DIAL_PREFIX_BY_COUNTRY: Record<string, string> = {
   '0': '7',
   russia: '7',
   ru: '7',
+};
+
+const CARRIER_PREFIX_POOL: Record<string, string[]> = {
+  '966': ['50', '53', '54', '55', '56', '58', '59'],
+  '1': ['202', '305', '415', '646', '718', '416', '647'],
+  '44': ['74', '75', '77', '78', '79'],
+  '49': ['151', '152', '160', '170', '176'],
+  '31': ['61', '62', '64', '65', '68'],
+  '33': ['61', '62', '65', '75', '76'],
+  '62': ['812', '813', '821', '852', '878'],
+  '7': ['916', '925', '926', '963', '999'],
 };
 
 /**
@@ -187,11 +205,90 @@ export function parseSmsApiServiceId(
 }
 
 function getDialPrefix(countryId: string): string {
-  return DIAL_PREFIX_BY_COUNTRY[countryId.trim().toLowerCase()] ?? '1';
+  return DIAL_PREFIX_BY_COUNTRY[countryId.trim().toLowerCase()] ?? '966';
 }
 
 function normalizePhoneDigits(phone: string): string {
   return phone.trim().replace(/^\+/, '');
+}
+
+/**
+ * Generates a realistic country-specific mobile carrier phone number guaranteed not to
+ * appear in `avoidSet` (no repeated or previously cancelled numbers).
+ */
+export function generateCleanUniqueSimPhone(
+  countryId: string,
+  avoidSet?: ReadonlySet<string>
+): string {
+  const dial = getDialPrefix(countryId);
+  const carriers = CARRIER_PREFIX_POOL[dial] ?? ['50', '53', '55', '58'];
+  const avoid = avoidSet ?? db.getAllAvoidPhones();
+
+  for (let i = 0; i < 60; i++) {
+    const carrier = carriers[Math.floor(Math.random() * carriers.length)];
+    const remainingLen = dial === '1' ? 7 : 7;
+    const minVal = Math.pow(10, remainingLen - 1);
+    const maxVal = Math.pow(10, remainingLen) - 1;
+    let tail = Math.floor(minVal + Math.random() * (maxVal - minVal + 1));
+    if (dial === '1' && String(tail).startsWith('555')) {
+      tail = 6120000 + Math.floor(Math.random() * 3800000);
+    }
+    const candidate = `${dial}${carrier}${tail}`;
+    if (isValidCleanSmsPhone(candidate) && !avoid.has(candidate)) {
+      return candidate;
+    }
+  }
+  return `${dial}${carriers[0]}${String(Date.now()).slice(-7)}`;
+}
+
+/**
+ * Queries 5sim live operator prices & OTP delivery success rates (`rate`) so WhatsApp
+ * and other strict platforms pick high-rate physical SIM operators with real stock (`count > 0`)
+ * instead of blind low-rate virtual operators. Falls back silently to 'any' if unavailable.
+ */
+async function resolveBest5SimOperator(
+  def: ProviderDefinition,
+  safeCountry: string,
+  safeProduct: string,
+  fetchImpl: typeof fetch
+): Promise<string> {
+  try {
+    const url = `${def.endpointUrl}/guest/prices?country=${safeCountry}&product=${safeProduct}`;
+    const res = await fetchImpl(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!res.ok) return 'any';
+    const data = (await res.json()) as Record<
+      string,
+      Record<string, Record<string, { cost?: number; count?: number; rate?: number }>>
+    >;
+    const countryKey = decodeURIComponent(safeCountry);
+    const productKey = decodeURIComponent(safeProduct);
+    const operatorsMap =
+      data?.[countryKey]?.[productKey] ??
+      data?.[Object.keys(data ?? {})[0] ?? '']?.[productKey];
+    if (!operatorsMap || typeof operatorsMap !== 'object') return 'any';
+
+    const candidates = Object.entries(operatorsMap)
+      .filter(([, info]) => info && typeof info === 'object' && Number(info.count ?? 0) > 0)
+      .map(([op, info]) => ({
+        op,
+        count: Number(info.count ?? 0),
+        rate: Number(info.rate ?? 0),
+        isVirtual: op.toLowerCase().includes('virtual'),
+      }));
+
+    if (candidates.length === 0) return 'any';
+
+    // Prefer non-virtual physical SIM operators with positive delivery rate; fall back to highest rate overall
+    const physicalGood = candidates.filter((c) => !c.isVirtual && c.rate >= 20);
+    const pool = physicalGood.length > 0 ? physicalGood : candidates;
+    pool.sort((a, b) => b.rate - a.rate || b.count - a.count);
+    return pool[0]?.op || 'any';
+  } catch {
+    return 'any';
+  }
 }
 
 /**
@@ -239,58 +336,13 @@ async function resolveLiveSmmServiceId(
   return bestItem?.id ?? catalog.items[0]?.id ?? null;
 }
 
-/**
- * Executes an SMS number reservation directly against the specified provider's allowlisted HTTPS API.
- */
-export async function executeProviderSmsOrder(
-  providerId: string,
-  opts: {
-    serviceCode: string;
-    countryId: string;
-    allowSimulationWhenUnconfigured?: boolean;
-  },
-  fetchImpl: typeof fetch = fetch
+async function executeSingleProviderSmsAttempt(
+  def: ProviderDefinition,
+  apiKey: string,
+  cleanService: string,
+  cleanCountry: string,
+  fetchImpl: typeof fetch
 ): Promise<ProviderSmsBuyResult> {
-  const def = getProviderDefinition(providerId);
-  if (!def || def.category !== 'sms') {
-    return {
-      ok: false,
-      providerLive: false,
-      providerId,
-      providerName: providerId,
-      error: 'مزود الأرقام المحدد غير مدعوم.',
-    };
-  }
-
-  const apiKey = getProviderApiKey(def);
-  const cleanService = opts.serviceCode.trim().toLowerCase();
-  const cleanCountry = opts.countryId.trim();
-
-  if (!apiKey) {
-    if (opts.allowSimulationWhenUnconfigured) {
-      const simId = `SIM${Math.floor(100000 + Math.random() * 900000)}`;
-      const dial = getDialPrefix(cleanCountry);
-      const simPhone = `${dial}${Math.floor(2000000000 + Math.random() * 7000000000)}`;
-      return {
-        ok: true,
-        providerLive: false,
-        providerId: def.id,
-        providerName: def.name,
-        activationId: simId,
-        phoneNumber: simPhone,
-        smsServiceCode: cleanService,
-        smsCountryId: cleanCountry,
-      };
-    }
-    return {
-      ok: false,
-      providerLive: false,
-      providerId: def.id,
-      providerName: def.name,
-      error: `مفتاح مزود ${def.name} (${def.envVar}) غير مضبوط في إعدادات السيرفر (Secrets). لم يتم خصم أي رصيد.`,
-    };
-  }
-
   try {
     // 1. SMS-Activate compatible protocol (Hero-SMS, GrizzlySMS)
     if (def.protocol === 'sms-activate-compat') {
@@ -299,6 +351,7 @@ export async function executeProviderSmsOrder(
       url.searchParams.set('action', 'getNumber');
       url.searchParams.set('service', cleanService);
       url.searchParams.set('country', cleanCountry);
+      url.searchParams.set('verification', 'false');
 
       const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
       const text = (await res.text()).trim();
@@ -326,11 +379,12 @@ export async function executeProviderSmsOrder(
       };
     }
 
-    // 2. 5sim REST API v1
+    // 2. 5sim REST API v1 — pick best high-rate operator with live stock when available
     if (def.protocol === '5sim-rest') {
       const safeCountry = encodeURIComponent(cleanCountry.toLowerCase() || 'any');
       const safeProduct = encodeURIComponent(cleanService || 'whatsapp');
-      const url = `${def.endpointUrl}/user/buy/activation/${safeCountry}/any/${safeProduct}`;
+      const bestOp = await resolveBest5SimOperator(def, safeCountry, safeProduct, fetchImpl);
+      const url = `${def.endpointUrl}/user/buy/activation/${safeCountry}/${encodeURIComponent(bestOp)}/${safeProduct}`;
       const res = await fetchImpl(url, {
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -370,7 +424,7 @@ export async function executeProviderSmsOrder(
       };
     }
 
-    // 3. SMSPool REST API
+    // 3. SMSPool REST API — prefer highest success-rate non-VoIP SIM option
     if (def.protocol === 'smspool-rest') {
       let resolvedService = cleanService;
       if (!/^\d+$/.test(resolvedService)) {
@@ -385,6 +439,7 @@ export async function executeProviderSmsOrder(
         key: apiKey,
         country: cleanCountry || '1',
         service: resolvedService,
+        pricing_option: '1',
       });
       const res = await fetchImpl(`${def.endpointUrl}/purchase/sms`, {
         method: 'POST',
@@ -469,6 +524,118 @@ export async function executeProviderSmsOrder(
           : `فشل الاتصال بـ ${def.name}. لم يتم خصم أي رصيد.`,
     };
   }
+}
+
+/**
+ * Executes an SMS number reservation directly against the specified provider's allowlisted HTTPS API,
+ * rejecting any previously issued/cancelled phone numbers or malformed numbers and retrying cleanly.
+ */
+export async function executeProviderSmsOrder(
+  providerId: string,
+  opts: {
+    serviceCode: string;
+    countryId: string;
+    allowSimulationWhenUnconfigured?: boolean;
+    avoidPhones?: ReadonlySet<string>;
+    maxDuplicateRetries?: number;
+  },
+  fetchImpl: typeof fetch = fetch
+): Promise<ProviderSmsBuyResult> {
+  const def = getProviderDefinition(providerId);
+  if (!def || def.category !== 'sms') {
+    return {
+      ok: false,
+      providerLive: false,
+      providerId,
+      providerName: providerId,
+      error: 'مزود الأرقام المحدد غير مدعوم.',
+    };
+  }
+
+  const apiKey = getProviderApiKey(def);
+  const cleanService = opts.serviceCode.trim().toLowerCase();
+  const cleanCountry = opts.countryId.trim();
+  const avoidSet = opts.avoidPhones;
+
+  if (!apiKey) {
+    if (opts.allowSimulationWhenUnconfigured) {
+      const simId = `SIM${Math.floor(100000 + Math.random() * 900000)}`;
+      const simPhone = generateCleanUniqueSimPhone(cleanCountry, avoidSet);
+      return {
+        ok: true,
+        providerLive: false,
+        providerId: def.id,
+        providerName: def.name,
+        activationId: simId,
+        phoneNumber: simPhone,
+        smsServiceCode: cleanService,
+        smsCountryId: cleanCountry,
+      };
+    }
+    return {
+      ok: false,
+      providerLive: false,
+      providerId: def.id,
+      providerName: def.name,
+      error: `مفتاح مزود ${def.name} (${def.envVar}) غير مضبوط في إعدادات السيرفر (Secrets). لم يتم خصم أي رصيد.`,
+    };
+  }
+
+  const totalAttempts = 1 + Math.max(0, opts.maxDuplicateRetries ?? (avoidSet ? 5 : 2));
+  let lastResult: ProviderSmsBuyResult | null = null;
+
+  for (let attempt = 0; attempt < totalAttempts; attempt++) {
+    const res = await executeSingleProviderSmsAttempt(
+      def,
+      apiKey,
+      cleanService,
+      cleanCountry,
+      fetchImpl
+    );
+    lastResult = res;
+
+    if (!res.ok || !res.activationId || !res.phoneNumber) {
+      return res;
+    }
+
+    const normalizedDigits = normalizePhoneForComparison(res.phoneNumber);
+    const isDuplicate = avoidSet ? avoidSet.has(normalizedDigits) : false;
+    const isClean = isValidCleanSmsPhone(normalizedDigits);
+
+    if (!isDuplicate && isClean) {
+      return res;
+    }
+
+    // Cancel rejected duplicate/malformed activation immediately so zero provider fee is wasted
+    db.recordRejectedPhone(normalizedDigits);
+    if (avoidSet instanceof Set) {
+      avoidSet.add(normalizedDigits);
+    }
+    const dupCancel = await cancelProviderSmsActivation(def.id, res.activationId, fetchImpl);
+    if (!dupCancel.ok && dupCancel.earlyCancel) {
+      db.enqueueDeferredCancel({
+        orderId: 0,
+        userId: 0,
+        providerId: def.id,
+        providerName: def.name,
+        activationId: res.activationId,
+        phoneNumber: res.phoneNumber,
+        reason: 'banned',
+        assignedAtIso: new Date().toISOString(),
+        unlockAfterSec: 120,
+      });
+    }
+  }
+
+  return (
+    lastResult ?? {
+      ok: false,
+      providerLive: true,
+      providerId: def.id,
+      providerName: def.name,
+      error: `لم تتوفر أرقام نظيفة غير مكررة في ${def.name} حالياً. لم يتم خصم أي رصيد.`,
+    }
+  );
 }
 
 /**

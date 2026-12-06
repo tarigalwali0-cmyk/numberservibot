@@ -1,0 +1,151 @@
+export type SmsOrderDefaultButtonKey =
+  | 'check_code'
+  | 'swap_number'
+  | 'cancel_order'
+  | 'copy_number'
+  | 'back_home';
+
+export type NavDefaultButtonKey = 'back_main' | 'back_categories' | 'admin_panel';
+
+export interface DefaultSystemButtonItem<K extends string = string> {
+  key: K;
+  label: string;
+  defaultLabel: string;
+  description: string;
+  is_active: boolean;
+}
+
+export interface DefaultSystemButtonsConfig {
+  smsOrderButtons: DefaultSystemButtonItem<SmsOrderDefaultButtonKey>[];
+  navButtons: DefaultSystemButtonItem<NavDefaultButtonKey>[];
+}
+
+export const DEFAULT_SMS_ORDER_BUTTONS: ReadonlyArray<
+  DefaultSystemButtonItem<SmsOrderDefaultButtonKey>
+> = [
+  {
+    key: 'check_code',
+    label: '📩 استلام الكود',
+    defaultLabel: '📩 استلام الكود',
+    description: 'فحص وصول كود التفعيل (OTP) للرقم المشتَرى',
+    is_active: true,
+  },
+  {
+    key: 'swap_number',
+    label: '🔄 تغيير الرقم',
+    defaultLabel: '🔄 تغيير الرقم',
+    description: 'استبدال الرقم يدوياً برقم جديد نظيف مجاناً',
+    is_active: true,
+  },
+  {
+    key: 'cancel_order',
+    label: '❌ الغاء شراء الرقم',
+    defaultLabel: '❌ الغاء شراء الرقم',
+    description: 'إلغاء الطلب فوراً واسترداد 100% من الرصيد للمحفظة',
+    is_active: true,
+  },
+  {
+    key: 'copy_number',
+    label: '📋 نسخ الرقم',
+    defaultLabel: '📋 نسخ الرقم',
+    description: 'عرض ونسخ رقم الهاتف سريعاً داخل المحادثة',
+    is_active: true,
+  },
+  {
+    key: 'back_home',
+    label: '🔙 رجوع',
+    defaultLabel: '🔙 رجوع',
+    description: 'العودة إلى القائمة الرئيسية للبوت',
+    is_active: true,
+  },
+];
+
+export const DEFAULT_NAV_BUTTONS: ReadonlyArray<DefaultSystemButtonItem<NavDefaultButtonKey>> = [
+  {
+    key: 'back_main',
+    label: '🔙 العودة للقائمة الرئيسية',
+    defaultLabel: '🔙 العودة للقائمة الرئيسية',
+    description: 'زر الرجوع الافتراضي في جميع القوائم الفرعية',
+    is_active: true,
+  },
+  {
+    key: 'back_categories',
+    label: '🔙 العودة للأقسام',
+    defaultLabel: '🔙 العودة للأقسام',
+    description: 'زر الرجوع من داخل الخدمات إلى قائمة الأقسام',
+    is_active: true,
+  },
+  {
+    key: 'admin_panel',
+    label: '⚙️ لوحة تحكم الإدارة (Admin)',
+    defaultLabel: '⚙️ لوحة تحكم الإدارة (Admin)',
+    description: 'زر دخول الأدمن الظاهر أسفل القائمة الرئيسية للمشرف',
+    is_active: true,
+  },
+];
+
+export function createDefaultSystemButtonsConfig(): DefaultSystemButtonsConfig {
+  return {
+    smsOrderButtons: DEFAULT_SMS_ORDER_BUTTONS.map((item) => ({ ...item })),
+    navButtons: DEFAULT_NAV_BUTTONS.map((item) => ({ ...item })),
+  };
+}
+
+export function validateDefaultSystemButtonPatch(input: {
+  label?: unknown;
+  is_active?: unknown;
+}): {
+  ok: boolean;
+  label?: string;
+  is_active?: boolean;
+  error?: string;
+} {
+  let cleanLabel: string | undefined;
+  if (input.label !== undefined) {
+    cleanLabel = String(input.label ?? '').trim();
+    if (!cleanLabel || cleanLabel.length > 64) {
+      return {
+        ok: false,
+        error: 'اسم الزر الافتراضي يجب أن يكون بين 1 و 64 حرفاً.',
+      };
+    }
+  }
+
+  let cleanActive: boolean | undefined;
+  if (input.is_active !== undefined) {
+    cleanActive = Boolean(input.is_active);
+  }
+
+  if (cleanLabel === undefined && cleanActive === undefined) {
+    return { ok: false, error: 'لم يتم إرسال أي تعديلات لتحديث الزر.' };
+  }
+
+  return {
+    ok: true,
+    label: cleanLabel,
+    is_active: cleanActive,
+  };
+}
+
+export function buildSmsOrderActionRows(
+  orderId: number,
+  items?: ReadonlyArray<DefaultSystemButtonItem<SmsOrderDefaultButtonKey>>
+): Array<Array<{ text: string; callback_data: string }>> {
+  const source = items && items.length > 0 ? items : DEFAULT_SMS_ORDER_BUTTONS;
+  const callbackMap: Record<SmsOrderDefaultButtonKey, string> = {
+    check_code: `chk_sms_${orderId}`,
+    swap_number: `swap_sms_${orderId}`,
+    cancel_order: `cncl_sms_${orderId}`,
+    copy_number: `copy_sms_${orderId}`,
+    back_home: 'main_menu',
+  };
+
+  return source
+    .filter((btn) => btn.is_active)
+    .map((btn) => [
+      {
+        text: btn.label.trim() || btn.defaultLabel,
+        callback_data: callbackMap[btn.key],
+      },
+    ]);
+}

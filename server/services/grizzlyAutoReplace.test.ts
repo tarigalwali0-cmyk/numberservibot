@@ -3,18 +3,22 @@ import assert from 'node:assert/strict';
 import { db } from '../db.ts';
 import {
   computeCooldownRemainingSeconds,
+  DEFAULT_SMS_REPLACEMENT_POLICY,
   evaluateAutoReplaceTrigger,
   evaluateDeferredCancelJob,
+  getSmsReplacementPolicy,
   isPreviouslyRejectedPhone,
   normalizeReplacementPolicy,
   parseSmsCallbackOrderId,
   updateSmsReplacementPolicy,
 } from './grizzlyAutoReplace.ts';
 import {
+  cancelHeroSmsOrder,
   replaceHeroSmsOrderNumber,
   runAutoReplaceWatchdogSweep,
   runDeferredCancelBackgroundWorker,
 } from './smsOrderActions.ts';
+import { smsClient } from './smsService.ts';
 
 test('normalizeReplacementPolicy clamps timeoutSec and maxFreeReplacements safely', () => {
   const clampedLow = normalizeReplacementPolicy({
@@ -44,11 +48,12 @@ test('parseSmsCallbackOrderId supports both single-segment and legacy two-segmen
   });
 });
 
-test('evaluateAutoReplaceTrigger handles pending banned queue, timeout trigger, and cap', () => {
+test('evaluateAutoReplaceTrigger handles pending banned queue, timeout trigger, capped mode, and unlimited mode', () => {
   const policy = normalizeReplacementPolicy({
     autoReplaceEnabled: true,
     autoReplaceTimeoutSec: 120,
     maxFreeReplacements: 3,
+    unlimitedReplacements: false,
   });
   const now = Date.parse('2026-12-03T12:05:00.000Z');
 
@@ -87,7 +92,7 @@ test('evaluateAutoReplaceTrigger handles pending banned queue, timeout trigger, 
   assert.equal(d3.shouldRun, true);
   assert.equal(d3.reason, 'banned');
 
-  // Max replacements reached -> blocked
+  // Max replacements reached when unlimitedReplacements is false -> blocked
   const cappedOrder = {
     ...timedOutOrder,
     replace_count: 3,
@@ -95,6 +100,21 @@ test('evaluateAutoReplaceTrigger handles pending banned queue, timeout trigger, 
   const d4 = evaluateAutoReplaceTrigger(cappedOrder, policy, now);
   assert.equal(d4.shouldRun, false);
   assert.equal(d4.limitReached, true);
+
+  // When unlimitedReplacements is true (default), even 15 swaps must NOT hit limitReached
+  const unlimitedPolicy = normalizeReplacementPolicy({
+    autoReplaceEnabled: true,
+    autoReplaceTimeoutSec: 120,
+    maxFreeReplacements: 3,
+    unlimitedReplacements: true,
+  });
+  const dUnlimited = evaluateAutoReplaceTrigger(
+    { ...timedOutOrder, replace_count: 15 },
+    unlimitedPolicy,
+    now
+  );
+  assert.equal(dUnlimited.limitReached, false);
+  assert.equal(dUnlimited.shouldRun, true);
 
   assert.equal(
     computeCooldownRemainingSeconds('2026-12-03T12:04:00.000Z', 120, now),
@@ -196,6 +216,7 @@ test('GrizzlySMS zero-fee replacement cancels via status=8 first, skips duplicat
     ]);
     assert.deepEqual(db.getOrderById(order.id)?.replaced_phones, ['+966500001111']);
   } finally {
+    updateSmsReplacementPolicy(DEFAULT_SMS_REPLACEMENT_POLICY);
     if (prevKey === undefined) delete process.env.GRIZZLY_SMS_API_KEY;
     else process.env.GRIZZLY_SMS_API_KEY = prevKey;
   }
@@ -275,7 +296,7 @@ test('GrizzlySMS strict mode (instantSwapWithBackgroundCancel=false) queues EARL
     assert.equal(db.getOrderById(order.id)?.pending_auto_replace, false);
     assert.equal(db.getUser(userId)!.balance, balanceBefore); // Still $0 extra!
   } finally {
-    updateSmsReplacementPolicy({ instantSwapWithBackgroundCancel: true });
+    updateSmsReplacementPolicy(DEFAULT_SMS_REPLACEMENT_POLICY);
     if (prevKey === undefined) delete process.env.GRIZZLY_SMS_API_KEY;
     else process.env.GRIZZLY_SMS_API_KEY = prevKey;
   }
@@ -406,7 +427,247 @@ test('Instant Swap + Background Auto-Cancel immediately books a new number at $0
     assert.equal(updatedJob.status, 'cancelled');
     assert.ok(updatedJob.completed_at);
   } finally {
+    updateSmsReplacementPolicy(DEFAULT_SMS_REPLACEMENT_POLICY);
     if (prevKey === undefined) delete process.env.GRIZZLY_SMS_API_KEY;
     else process.env.GRIZZLY_SMS_API_KEY = prevKey;
+  }
+});
+
+test('Default SMS policy disables automatic replacement so watchdog never swaps without customer selection', async () => {
+  const freshDefaults = normalizeReplacementPolicy();
+  assert.equal(freshDefaults.autoReplaceEnabled, false);
+  assert.equal(freshDefaults.queueEarlyCancelAutoRetry, false);
+
+  const policy = getSmsReplacementPolicy();
+  assert.equal(policy.autoReplaceEnabled, false);
+  assert.equal(policy.queueEarlyCancelAutoRetry, false);
+
+  const order = db.createOrder({
+    userId: 500100200,
+    serviceId: 0,
+    serviceNameOverride: 'WhatsApp Saudi Arabia (GrizzlySMS)',
+    apiTypeOverride: 'sms',
+    targetLink: '+966505556666',
+    quantity: 1,
+    cost: 1.5,
+    activationId: 'SIM_NOAUTO_1',
+    phoneNumber: '+966505556666',
+    smsServiceCode: 'wa',
+    smsCountryId: '53',
+    providerId: 'grizzlysms',
+    providerName: 'GrizzlySMS',
+  });
+  assert.ok(order);
+
+  // Even 10 minutes later, evaluateAutoReplaceTrigger and watchdog must NOT auto-replace
+  const tenMinutesLater = Date.now() + 600_000;
+  const decision = evaluateAutoReplaceTrigger(order, policy, tenMinutesLater);
+  assert.equal(decision.shouldRun, false);
+  assert.equal(decision.reason, null);
+
+  const events = await runAutoReplaceWatchdogSweep(undefined, { nowMs: tenMinutesLater });
+  assert.equal(
+    events.some((e) => e.order.id === order.id && e.type === 'auto_replaced'),
+    false
+  );
+  assert.equal(db.getOrderById(order.id)?.phone_number, '+966505556666');
+});
+
+test('cancelHeroSmsOrder immediately cancels, verifies 100% wallet refund, and auto-cancels provider via background queue on EARLY_CANCEL_DENIED or transient error', async () => {
+  const prevKey = process.env.GRIZZLY_SMS_API_KEY;
+  process.env.GRIZZLY_SMS_API_KEY = 'test-grizzly-key';
+
+  try {
+    const userId = 500100200;
+    const balanceBeforeStart = db.getUser(userId)!.balance;
+
+    // Case 1: Provider returns EARLY_CANCEL_DENIED -> customer MUST get immediate refund + background provider cancel job
+    const orderEarly = db.createOrder({
+      userId,
+      serviceId: 0,
+      serviceNameOverride: 'WhatsApp Saudi Arabia (GrizzlySMS)',
+      apiTypeOverride: 'sms',
+      targetLink: '+966502223344',
+      quantity: 1,
+      cost: 2.25,
+      activationId: 'GRZ_CNCL_1',
+      phoneNumber: '+966502223344',
+      smsServiceCode: 'wa',
+      smsCountryId: '53',
+      providerId: 'grizzlysms',
+      providerName: 'GrizzlySMS',
+    });
+    assert.ok(orderEarly);
+    assert.equal(
+      db.getUser(userId)!.balance,
+      Number((balanceBeforeStart - 2.25).toFixed(2))
+    );
+
+    const earlyDenyFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      const action = url.searchParams.get('action') ?? '';
+      if (action === 'getStatus') return new Response('STATUS_WAIT_CODE', { status: 200 });
+      if (action === 'setStatus') return new Response('EARLY_CANCEL_DENIED', { status: 200 });
+      return new Response('ERR', { status: 400 });
+    };
+
+    const resEarly = await cancelHeroSmsOrder(orderEarly.id, {
+      requestingUserId: userId,
+      fetchImpl: earlyDenyFetch,
+    });
+
+    assert.equal(resEarly.status, 'cancelled');
+    assert.equal(resEarly.refundedAmount, 2.25);
+    assert.equal(resEarly.newBalance, balanceBeforeStart);
+    assert.equal(db.getUser(userId)!.balance, balanceBeforeStart);
+    assert.equal(resEarly.providerCancelQueued, true);
+    assert.ok(resEarly.deferredCancelJobId);
+    assert.equal(db.getOrderById(orderEarly.id)?.status, 'cancelled');
+    assert.equal(db.getAllAvoidPhones().has('966502223344'), true);
+
+    // Background worker automatically cancels on provider once cooldown unlocks
+    let workerCancelledId = '';
+    const bgOkFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.searchParams.get('action') === 'setStatus' && url.searchParams.get('status') === '8') {
+        workerCancelledId = url.searchParams.get('id') ?? '';
+        return new Response('ACCESS_CANCEL', { status: 200 });
+      }
+      return new Response('ERR', { status: 400 });
+    };
+    const sweep = await runDeferredCancelBackgroundWorker({
+      nowMs: Date.now() + 130_000,
+      fetchImpl: bgOkFetch,
+    });
+    assert.equal(workerCancelledId, 'GRZ_CNCL_1');
+    assert.ok(sweep.cancelled >= 1);
+
+    // Case 2: Transient network failure on provider cancel -> still refunds immediately + fast background retry
+    const orderNetErr = db.createOrder({
+      userId,
+      serviceId: 0,
+      serviceNameOverride: 'WhatsApp Saudi Arabia (GrizzlySMS)',
+      apiTypeOverride: 'sms',
+      targetLink: '+966504445566',
+      quantity: 1,
+      cost: 1.75,
+      activationId: 'GRZ_CNCL_2',
+      phoneNumber: '+966504445566',
+      smsServiceCode: 'wa',
+      smsCountryId: '53',
+      providerId: 'grizzlysms',
+      providerName: 'GrizzlySMS',
+    });
+    assert.ok(orderNetErr);
+
+    const netFailFetch: typeof fetch = async () => {
+      throw new Error('ECONNRESET');
+    };
+    const resNet = await cancelHeroSmsOrder(orderNetErr.id, {
+      requestingUserId: userId,
+      fetchImpl: netFailFetch,
+    });
+
+    assert.equal(resNet.status, 'cancelled');
+    assert.equal(resNet.refundedAmount, 1.75);
+    assert.equal(resNet.newBalance, balanceBeforeStart);
+    assert.equal(db.getUser(userId)!.balance, balanceBeforeStart);
+    assert.equal(resNet.providerCancelQueued, true);
+    assert.ok(resNet.deferredCancelJobId);
+
+    // Verify fast background job unlocks cleanly after 1.5s
+    let netRetryCancelled = '';
+    const sweepFast = await runDeferredCancelBackgroundWorker({
+      nowMs: Date.now() + 2_000,
+      fetchImpl: async (input) => {
+        const url = new URL(String(input));
+        netRetryCancelled = url.searchParams.get('id') ?? '';
+        return new Response('ACCESS_CANCEL', { status: 200 });
+      },
+    });
+    assert.equal(netRetryCancelled, 'GRZ_CNCL_2');
+    assert.ok(sweepFast.cancelled >= 1);
+  } finally {
+    if (prevKey === undefined) delete process.env.GRIZZLY_SMS_API_KEY;
+    else process.env.GRIZZLY_SMS_API_KEY = prevKey;
+  }
+});
+
+test('Unlimited number swaps (> 6 consecutive replacements) work at $0 extra fee with zero repeated phones and clean initial booking', async () => {
+  updateSmsReplacementPolicy({
+    ...DEFAULT_SMS_REPLACEMENT_POLICY,
+    unlimitedReplacements: true,
+    maxFreeReplacements: 2,
+    avoidDuplicateNumbers: true,
+  });
+
+  const userId = 500100200;
+  const order = db.createOrder({
+    userId,
+    serviceId: 0,
+    serviceNameOverride: 'WhatsApp USA (+1)',
+    apiTypeOverride: 'sms',
+    targetLink: '+12025550101',
+    quantity: 1,
+    cost: 1.5,
+    activationId: 'SIM_UNLIM_0',
+    phoneNumber: '+12025550101',
+    smsServiceCode: 'wa',
+    smsCountryId: '187',
+    providerId: 'herosms',
+    providerName: 'Hero-SMS',
+  });
+  assert.ok(order);
+  const balanceAfterPurchase = db.getUser(userId)!.balance;
+
+  const seenPhones = new Set<string>(['12025550101']);
+  for (let i = 1; i <= 7; i++) {
+    const swap = await replaceHeroSmsOrderNumber(order.id, {
+      reason: 'manual',
+      requestingUserId: userId,
+    });
+    assert.equal(swap.status, 'replaced');
+    assert.equal(swap.unlimitedReplacements, true);
+    assert.equal(swap.replaceCount, i);
+    assert.ok(swap.newPhone);
+    const digits = swap.newPhone.replace(/[^0-9]/g, '');
+    assert.equal(seenPhones.has(digits), false, `Swap #${i} repeated phone ${digits}`);
+    seenPhones.add(digits);
+  }
+  assert.equal(db.getUser(userId)!.balance, balanceAfterPurchase); // $0.00 extra across 7 swaps!
+
+  // Clean booking rejects dummy/previously cancelled phones via smsClient.getNumberCleanDetailed
+  const prevHeroKey = process.env.HERO_SMS_API_KEY;
+  process.env.HERO_SMS_API_KEY = 'test-hero-clean';
+  const origFetch = globalThis.fetch;
+  let attempt = 0;
+  const cancelledCalls: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    const action = url.searchParams.get('action') ?? '';
+    if (action === 'getNumber') {
+      attempt += 1;
+      if (attempt === 1) return new Response('ACCESS_NUMBER:BAD_1:0000000000', { status: 200 }); // invalid all-zeros
+      if (attempt === 2) return new Response('ACCESS_NUMBER:DUP_2:12025550101', { status: 200 }); // already in avoid set
+      return new Response('ACCESS_NUMBER:CLEAN_3:13058881122', { status: 200 });
+    }
+    if (action === 'setStatus' && url.searchParams.get('status') === '8') {
+      cancelledCalls.push(url.searchParams.get('id') ?? '');
+      return new Response('ACCESS_CANCEL', { status: 200 });
+    }
+    return new Response('ERR', { status: 400 });
+  }) as typeof fetch;
+
+  try {
+    const cleanRes = await smsClient.getNumberCleanDetailed('wa', '187', db.getAllAvoidPhones(), 6);
+    assert.equal(cleanRes.ok, true);
+    assert.equal(cleanRes.data?.id, 'CLEAN_3');
+    assert.equal(cleanRes.data?.phone, '13058881122');
+    assert.deepEqual(cancelledCalls, ['BAD_1', 'DUP_2']);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevHeroKey === undefined) delete process.env.HERO_SMS_API_KEY;
+    else process.env.HERO_SMS_API_KEY = prevHeroKey;
+    updateSmsReplacementPolicy(DEFAULT_SMS_REPLACEMENT_POLICY);
   }
 });

@@ -221,9 +221,57 @@ test('Telegraf BaseBotController handles /start, /buy <service_id> <country_id>,
     country_id: '53',
     service_id: 'wa',
   });
-  assert.ok(sentMessages.some((m) => m.text.includes('ACT-9901')));
+  const buyReply = sentMessages.find((m) => m.text.includes('ACT-9901'));
+  assert.ok(buyReply);
+  const inlineRows = (
+    buyReply.extra as {
+      reply_markup?: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+    }
+  )?.reply_markup?.inline_keyboard;
+  assert.ok(inlineRows);
+  const actionLabels = inlineRows.flat().map((b) => b.text);
+  assert.equal(actionLabels.length, 5);
+  assert.ok(actionLabels[0].includes('استلام الكود'));
+  assert.ok(actionLabels[1].includes('تغيير الرقم'));
+  assert.ok(actionLabels[2].includes('الغاء شراء الرقم'));
+  assert.ok(actionLabels[3].includes('نسخ الرقم'));
+  assert.ok(actionLabels[4].includes('رجوع'));
 
-  // 4. Dispatch parameterized inline button callback buy_sms:smspool:tg:187
+  // 4. Dispatch copy_sms & back_sms callbacks
+  await bot.handleUpdate({
+    update_id: 20,
+    callback_query: {
+      id: 'cb-copy',
+      from: { id: 1001, is_bot: false, first_name: 'Tester' },
+      chat_instance: 'ci-1',
+      data: 'copy_sms:grizzlysms:ACT-9901',
+      message: {
+        message_id: 2,
+        date: 1700000001,
+        chat: { id: 1001, type: 'private', first_name: 'Tester' },
+        text: 'purchased',
+      },
+    },
+  });
+  assert.ok(sentMessages.some((m) => m.text.includes('+966501234567')));
+
+  await bot.handleUpdate({
+    update_id: 21,
+    callback_query: {
+      id: 'cb-back',
+      from: { id: 1001, is_bot: false, first_name: 'Tester' },
+      chat_instance: 'ci-1',
+      data: 'back_sms',
+      message: {
+        message_id: 2,
+        date: 1700000001,
+        chat: { id: 1001, type: 'private', first_name: 'Tester' },
+        text: 'purchased',
+      },
+    },
+  });
+
+  // 5. Dispatch parameterized inline button callback buy_sms:smspool:tg:187
   await bot.handleUpdate({
     update_id: 3,
     callback_query: {
@@ -245,9 +293,9 @@ test('Telegraf BaseBotController handles /start, /buy <service_id> <country_id>,
     country_id: '187',
     service_id: 'tg',
   });
-  assert.equal(cbAnswers.length, 1);
+  assert.ok(cbAnswers.length >= 3);
 
-  // 5. Test controller dry-run command verification
+  // 6. Test controller dry-run command verification
   const dryRun = await controller.testParameterizedCommand({
     providerId: 'grizzlysms',
     country_id: '53',

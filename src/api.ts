@@ -3,7 +3,13 @@ import type {
   BootstrapData,
   BotButtonRowWidth,
   BotButtonTargetType,
+  BotCommandActionType,
+  BotCommandRecord,
+  BotCommandScope,
+  BotFlowTestResult,
   BotMenuButtonRecord,
+  CategoryRecord,
+  DefaultSystemButtonsConfig,
   DeferredCancelRecord,
   OrderRecord,
   ProviderDirectoryItem,
@@ -62,6 +68,8 @@ export const api = {
       order: OrderRecord;
       refundedAmount: number;
       newBalance: number;
+      providerCancelQueued?: boolean;
+      deferredCancelJobId?: number;
     }>(`/api/orders/${orderId}/cancel-sms`, {
       method: 'POST',
       body: JSON.stringify({ userId }),
@@ -88,6 +96,7 @@ export const api = {
       retryAfterSeconds?: number;
       replaceCount?: number;
       maxFreeReplacements?: number;
+      unlimitedReplacements?: boolean;
       backgroundCancelQueued?: boolean;
       deferredCancelJobId?: number;
       error?: string;
@@ -266,10 +275,41 @@ export const api = {
     ),
 
   resetDefaultBotButtons: () =>
-    request<{ ok: boolean; botButtons: BotMenuButtonRecord[] }>(
+    request<{ ok: boolean; botButtons: BotMenuButtonRecord[]; settings?: Record<string, string> }>(
       '/api/admin/bot-buttons/reset-defaults',
       { method: 'POST' }
     ),
+
+  bulkToggleDefaultMainButtons: (is_active: boolean) =>
+    request<{ ok: boolean; botButtons: BotMenuButtonRecord[]; settings: Record<string, string> }>(
+      '/api/admin/bot-buttons/bulk-default',
+      {
+        method: 'POST',
+        body: JSON.stringify({ is_active }),
+      }
+    ),
+
+  updateDefaultSystemButton: (payload: {
+    group: 'sms_order' | 'nav';
+    key: string;
+    label?: string;
+    is_active?: boolean;
+  }) =>
+    request<{ ok: boolean; defaultSystemButtons: DefaultSystemButtonsConfig }>(
+      '/api/admin/default-buttons/system',
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  resetAllDefaultButtons: () =>
+    request<{
+      ok: boolean;
+      botButtons: BotMenuButtonRecord[];
+      defaultSystemButtons: DefaultSystemButtonsConfig;
+      settings: Record<string, string>;
+    }>('/api/admin/default-buttons/reset-all', { method: 'POST' }),
 
   cleanupBotButtons: () =>
     request<{
@@ -278,6 +318,108 @@ export const api = {
       removedOrphans: number;
       botButtons: BotMenuButtonRecord[];
     }>('/api/admin/bot-buttons/cleanup', { method: 'POST' }),
+
+  // Core & Custom Telegram Bot Slash Commands
+  getBotCommands: () =>
+    request<{ botCommands: BotCommandRecord[] }>('/api/admin/bot-commands'),
+
+  createBotCommand: (payload: {
+    command: string;
+    description: string;
+    action_type: BotCommandActionType;
+    action_value: string;
+    reply_message?: string | null;
+    scope?: BotCommandScope;
+    is_active?: boolean;
+  }) =>
+    request<{ command: BotCommandRecord; botCommands: BotCommandRecord[] }>(
+      '/api/admin/bot-commands',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  updateBotCommand: (
+    id: number,
+    payload: Partial<{
+      command: string;
+      description: string;
+      action_type: BotCommandActionType;
+      action_value: string;
+      reply_message: string | null;
+      scope: BotCommandScope;
+      is_active: boolean;
+    }>
+  ) =>
+    request<{ command: BotCommandRecord; botCommands: BotCommandRecord[] }>(
+      `/api/admin/bot-commands/${id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  toggleBotCommandActive: (id: number) =>
+    request<{ command: BotCommandRecord; botCommands: BotCommandRecord[] }>(
+      `/api/admin/bot-commands/${id}/toggle`,
+      { method: 'POST' }
+    ),
+
+  moveBotCommand: (id: number, direction: 'up' | 'down') =>
+    request<{ botCommands: BotCommandRecord[] }>(`/api/admin/bot-commands/${id}/move`, {
+      method: 'POST',
+      body: JSON.stringify({ direction }),
+    }),
+
+  deleteBotCommand: (id: number) =>
+    request<{ ok: boolean; botCommands: BotCommandRecord[] }>(
+      `/api/admin/bot-commands/${id}`,
+      { method: 'DELETE' }
+    ),
+
+  syncBotCommandsWithTelegram: () =>
+    request<{
+      ok: boolean;
+      syncedToTelegram: boolean;
+      payload: { commands: Array<{ command: string; description: string }> };
+      error?: string;
+    }>('/api/admin/bot-commands/sync-telegram', { method: 'POST' }),
+
+  resetDefaultBotCommands: () =>
+    request<{ ok: boolean; botCommands: BotCommandRecord[] }>(
+      '/api/admin/bot-commands/reset-defaults',
+      { method: 'POST' }
+    ),
+
+  createWizardSectionButton: (payload: {
+    label: string;
+    icon?: string;
+    description?: string;
+    rowWidth?: BotButtonRowWidth;
+    replyMessage?: string | null;
+    existingCategoryId?: number;
+  }) =>
+    request<{
+      ok: boolean;
+      category: CategoryRecord;
+      button: BotMenuButtonRecord;
+      categories: CategoryRecord[];
+      botButtons: BotMenuButtonRecord[];
+    }>('/api/admin/wizard/create-section-button', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  testWizardBotFlow: (payload: {
+    categoryId?: number;
+    serviceId?: number;
+    commandText?: string;
+  }) =>
+    request<BotFlowTestResult>('/api/admin/wizard/test-bot-flow', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   updatePaymentMethod: (key: string, details: string, title?: string) =>
     request(`/api/admin/payment-methods/${key}`, {
@@ -658,9 +800,10 @@ export const api = {
     payload: {
       items?: Array<{ id: string; name: string; category?: string; price: number; min?: number; max?: number }>;
       importTopCount?: number;
+      categoryId?: number;
     }
   ) =>
-    request<{ ok: boolean; addedCount: number; skippedCount: number; categoryId?: number }>(
+    request<{ ok: boolean; addedCount: number; skippedCount: number; categoryId?: number; addedServiceIds?: number[] }>(
       `/api/admin/providers/catalog/${encodeURIComponent(providerId)}/import`,
       {
         method: 'POST',

@@ -493,6 +493,8 @@ export function buildTelegramMainMenuKeyboard(
     showJap?: boolean;
     heroLabel?: string;
     japLabel?: string;
+    adminLabel?: string;
+    showAdminButton?: boolean;
   }
 ): TelegramInlineButton[][] {
   const packed = packBotButtonRows(buttons, {
@@ -515,8 +517,13 @@ export function buildTelegramMainMenuKeyboard(
     }
   }
 
-  if (opts.isAdmin) {
-    kb.push([{ text: '⚙️ لوحة تحكم الإدارة (Admin)', callback_data: 'admin_dashboard' }]);
+  if (opts.isAdmin && opts.showAdminButton !== false) {
+    kb.push([
+      {
+        text: opts.adminLabel?.trim() || '⚙️ لوحة تحكم الإدارة (Admin)',
+        callback_data: 'admin_dashboard',
+      },
+    ]);
   }
 
   return kb;

@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  ArrowRight,
   CheckCircle2,
   Copy,
   CreditCard,
@@ -170,9 +171,17 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
           title: 'تم استلام الكود مسبقاً',
         });
       } else {
-        onNotify(`تم إلغاء الطلب مجاناً (0 رسوم) واسترداد $${res.refundedAmount.toFixed(2)} إلى محفظتك.`, 'info', {
-          title: 'تم الإلغاء والاسترداد 100%',
-        });
+        const bgNote = res.providerCancelQueued
+          ? ' ويتم إلغاء الحجز من الموقع تلقائياً وسريعاً في الخلفية.'
+          : '';
+        onNotify(
+          `تم إلغاء شراء الرقم فوراً (0 رسوم) واسترداد $${res.refundedAmount.toFixed(2)} إلى محفظتك. رصيدك الحالي: $${res.newBalance.toFixed(2)}${bgNote}`,
+          'success',
+          {
+            title: 'تم الإلغاء الفوري والاسترداد 100%',
+            duration: 6000,
+          }
+        );
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'تعذر إلغاء الطلب.', 'error');
@@ -183,33 +192,32 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
 
   const handleReplaceSms = async (
     orderId: number,
-    reason: 'banned' | 'no_code' | 'manual' = 'banned'
+    reason: 'banned' | 'no_code' | 'manual' = 'manual'
   ) => {
     setBusySmsOrderId(orderId);
     try {
       const res = await api.replaceSmsOrder(orderId, {
         reason,
-        queueIfEarlyCancel: true,
+        queueIfEarlyCancel: false,
         userId: data.currentUser.telegram_id,
       });
       await onRefresh();
       if (res.status === 'replaced' && res.newPhone) {
         if (res.backgroundCancelQueued) {
           onNotify(
-            `تم حجز الرقم الجديد ${res.newPhone} لك فوراً بدون أي انتظار! والرقم القديم تحت المراقبة وسيُلغى تلقائياً في الخلفية فور انتهاء مهلة الموقع ($0.00 رسوم).`,
+            `تم تغيير الرقم وحجز الرقم الجديد ${res.newPhone} لك فوراً ($0.00)! والرقم السابق سيُلغى في الخلفية فور انتهاء مهلة الموقع.`,
             'success',
             {
-              title: '⚡ تم تغيير الرقم فوراً بدون تأخير ($0)',
+              title: '⚡ تم تغيير الرقم فوراً ($0)',
               duration: 7000,
             }
           );
         } else {
           onNotify(
-            `تم إلغاء الرقم القديم عبر status=8 ($0 رسوم) وحجز رقم جديد فوراً: ${res.newPhone} بدون أي خصم إضافي!`,
+            `تم إلغاء الرقم القديم ($0 رسوم) وحجز رقم جديد فوراً: ${res.newPhone} بدون أي خصم إضافي!`,
             'success',
             {
-              title:
-                reason === 'banned' ? 'تم استبدال الرقم المحظور ($0)' : 'تم استبدال الرقم مجاناً ($0)',
+              title: 'تم تغيير الرقم مجاناً ($0)',
             }
           );
         }
@@ -278,8 +286,9 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
   };
 
   const copyText = (text: string) => {
-    void navigator.clipboard?.writeText(text);
-    onNotify('تم النسخ إلى الحافظة بنجاح.', 'info', { title: 'تم النسخ', duration: 2500 });
+    if (!text) return;
+    void navigator.clipboard?.writeText(text).catch(() => {});
+    onNotify(`تم النسخ إلى الحافظة بنجاح: ${text}`, 'info', { title: 'تم النسخ', duration: 2500 });
   };
 
   const showHeroSection = data.settings.show_herosms_section !== '0';
@@ -804,34 +813,22 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                     <div className="space-y-2.5 pt-1">
                       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/5 px-3 py-2 text-[11px]">
                         <div className="flex flex-wrap items-center gap-2 text-emerald-300 font-semibold">
-                          <span>🛡️ حماية الاستبدال المجاني ($0.00 رسوم)</span>
+                          <span>🛡️ التحكم بالرقم (الاستبدال يتم فقط عند اختيار العميل)</span>
                           <span className="rounded bg-slate-900 px-2 py-0.5 font-mono text-[10px] text-slate-200">
-                            استبدالات: {order.replace_count ?? 0} / {data.replacementPolicy?.maxFreeReplacements ?? 5}
+                            التغييرات: {order.replace_count ?? 0}{' '}
+                            {data.replacementPolicy?.unlimitedReplacements !== false
+                              ? '(غير محدود ∞)'
+                              : `/ ${data.replacementPolicy?.maxFreeReplacements ?? 5}`}
                           </span>
-                          {order.pending_auto_replace ? (
-                            <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-300">
-                              ⏳ مجدول للاستبدال التلقائي فور انتهاء مهلة الموقع
-                            </span>
-                          ) : data.replacementPolicy?.instantSwapWithBackgroundCancel !== false ? (
-                            <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
-                              ⚡ استبدال فوري بدون انتظار (إلغاء القديم تلقائياً في الخلفية)
-                            </span>
-                          ) : data.replacementPolicy?.autoReplaceEnabled ? (
-                            <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[10px] text-sky-300">
-                              🤖 استبدال تلقائي بعد {data.replacementPolicy.autoReplaceTimeoutSec}ث إذا لم يصل الكود
-                            </span>
-                          ) : null}
                         </div>
                         <span className="text-[10px] text-slate-400">
-                          {data.replacementPolicy?.instantSwapWithBackgroundCancel !== false
-                            ? 'احجز رقماً جديداً بضغطة واحدة فوراً — والنظام يتولى مراقبة وإلغاء الرقم الملغي في الخلفية تلقائياً'
-                            : 'يتم إلغاء الرقم القديم أولاً عبر status=8 لضمان استرداد 100% من المزود'}
+                          اضغط «تغيير الرقم» إذا رغبت برقم جديد، أو «استلام الكود» للتحقق من وصول الرسالة.
                         </span>
                       </div>
 
                       {order.replaced_phones && order.replaced_phones.length > 0 && (
                         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
-                          <span>الأرقام المستبدلة مجاناً:</span>
+                          <span>الأرقام السابقة:</span>
                           {order.replaced_phones.map((oldP) => (
                             <span
                               key={oldP}
@@ -844,33 +841,23 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                         </div>
                       )}
 
-                      <div className="flex flex-wrap gap-2">
+                      <div className="flex flex-wrap gap-2" data-testid={`sms-actions-${order.id}`}>
                         <button
                           type="button"
                           disabled={busySmsOrderId === order.id}
                           onClick={() => handleCheckSms(order.id)}
                           className="flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
                         >
-                          <RefreshCw className="h-3.5 w-3.5" /> فحص كود التفعيل الآن
+                          <RefreshCw className="h-3.5 w-3.5" /> استلام الكود
                         </button>
                         <button
                           type="button"
                           disabled={busySmsOrderId === order.id}
-                          onClick={() => handleReplaceSms(order.id, 'banned')}
-                          className="flex items-center gap-1.5 rounded-lg bg-amber-500/20 border border-amber-500/40 px-3.5 py-2 text-xs font-bold text-amber-300 hover:bg-amber-500/30 disabled:opacity-50"
+                          onClick={() => handleReplaceSms(order.id, 'manual')}
+                          className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/20 px-3.5 py-2 text-xs font-bold text-amber-300 hover:bg-amber-500/30 disabled:opacity-50"
                         >
                           <Repeat className="h-3.5 w-3.5" />
-                          {busySmsOrderId === order.id
-                            ? 'جاري الاستبدال المجاني...'
-                            : '🚫 الرقم محظور — استبدال مجاني ($0)'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busySmsOrderId === order.id}
-                          onClick={() => handleReplaceSms(order.id, 'no_code')}
-                          className="flex items-center gap-1.5 rounded-lg bg-indigo-500/15 border border-indigo-500/35 px-3.5 py-2 text-xs font-bold text-indigo-300 hover:bg-indigo-500/25 disabled:opacity-50"
-                        >
-                          <Repeat className="h-3.5 w-3.5" /> لم يصل الكود — رقم جديد ($0)
+                          {busySmsOrderId === order.id ? 'جاري تغيير الرقم...' : 'تغيير الرقم'}
                         </button>
                         <button
                           type="button"
@@ -878,7 +865,23 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                           onClick={() => handleCancelSms(order.id)}
                           className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
                         >
-                          <XCircle className="h-3.5 w-3.5" /> إلغاء واسترداد 100%
+                          <XCircle className="h-3.5 w-3.5" /> الغاء شراء الرقم
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busySmsOrderId === order.id}
+                          onClick={() => copyText(order.phone_number || order.target_link || '')}
+                          className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-bold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
+                        >
+                          <Copy className="h-3.5 w-3.5" /> نسخ الرقم
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busySmsOrderId === order.id}
+                          onClick={() => setSection('catalog')}
+                          className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                        >
+                          <ArrowRight className="h-3.5 w-3.5" /> رجوع
                         </button>
                       </div>
                     </div>

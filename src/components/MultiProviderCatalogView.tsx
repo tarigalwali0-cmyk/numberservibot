@@ -106,6 +106,8 @@ export default function MultiProviderCatalogView({
   const [searchQ, setSearchQ] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [page, setPage] = useState(1);
+  const [pageLimit, setPageLimit] = useState<number>(100);
+  const [importTargetCategoryId, setImportTargetCategoryId] = useState<string>('');
   const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [importingId, setImportingId] = useState<string | null>(null);
   const [importingBatch, setImportingBatch] = useState(false);
@@ -149,7 +151,7 @@ export default function MultiProviderCatalogView({
   const loadCatalog = useCallback(
     async (
       providerId: string,
-      opts?: { q?: string; category?: string; page?: number; refresh?: boolean }
+      opts?: { q?: string; category?: string; page?: number; limit?: number; refresh?: boolean }
     ) => {
       setLoadingCatalog(true);
       try {
@@ -157,7 +159,7 @@ export default function MultiProviderCatalogView({
           q: opts?.q ?? searchQ,
           category: opts?.category ?? selectedCategory,
           page: opts?.page ?? page,
-          limit: 24,
+          limit: opts?.limit ?? pageLimit,
           refresh: opts?.refresh,
         });
         setItems(res.items);
@@ -185,7 +187,7 @@ export default function MultiProviderCatalogView({
         setLoadingCatalog(false);
       }
     },
-    [page, searchQ, selectedCategory]
+    [page, pageLimit, searchQ, selectedCategory]
   );
 
   useEffect(() => {
@@ -201,10 +203,15 @@ export default function MultiProviderCatalogView({
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      void loadCatalog(selectedProviderId, { q: searchQ, category: selectedCategory, page: 1 });
+      void loadCatalog(selectedProviderId, {
+        q: searchQ,
+        category: selectedCategory,
+        page: 1,
+        limit: pageLimit,
+      });
     }, 180);
     return () => clearTimeout(timer);
-  }, [selectedProviderId, searchQ, selectedCategory]);
+  }, [selectedProviderId, searchQ, selectedCategory, pageLimit]);
 
   const handleSelectProvider = (providerId: string) => {
     setSelectedProviderId(providerId);
@@ -427,6 +434,9 @@ export default function MultiProviderCatalogView({
   const handleImportSingle = async (item: ProviderCatalogServiceItem) => {
     setImportingId(item.id);
     try {
+      const catId = importTargetCategoryId
+        ? Number.parseInt(importTargetCategoryId, 10)
+        : undefined;
       const res = await api.importProviderCatalogServices(item.providerId, {
         items: [
           {
@@ -438,15 +448,16 @@ export default function MultiProviderCatalogView({
             max: item.max,
           },
         ],
+        categoryId: Number.isFinite(catId) ? catId : undefined,
       });
       await Promise.all([
         onCatalogUpdated(),
-        loadCatalog(selectedProviderId, { page }),
+        loadCatalog(selectedProviderId, { page, limit: pageLimit }),
       ]);
       onNotify(
         res.addedCount > 0
           ? `تمت إضافة «${item.name}» إلى كتالوج البوت والمتجر بنجاح.`
-          : `الخدمة «${item.name}» مضافة مسبقاً في البوت.`,
+          : `الخدمة «${item.name}» مضافة مسبقاً في هذا القسم.`,
         res.addedCount > 0 ? 'success' : 'info'
       );
     } catch (err) {
@@ -459,12 +470,16 @@ export default function MultiProviderCatalogView({
   const handleImportBatch = async (count: number) => {
     setImportingBatch(true);
     try {
+      const catId = importTargetCategoryId
+        ? Number.parseInt(importTargetCategoryId, 10)
+        : undefined;
       const res = await api.importProviderCatalogServices(selectedProviderId, {
         importTopCount: count,
+        categoryId: Number.isFinite(catId) ? catId : undefined,
       });
       await Promise.all([
         onCatalogUpdated(),
-        loadCatalog(selectedProviderId, { page }),
+        loadCatalog(selectedProviderId, { page, limit: pageLimit }),
       ]);
       onNotify(
         `تم استيراد ${res.addedCount} خدمة جديدة من ${providerMeta.providerName} إلى البوت (${res.skippedCount} موجودة مسبقاً).`,
@@ -637,7 +652,7 @@ export default function MultiProviderCatalogView({
         </div>
 
         <div className="grid gap-2.5 md:grid-cols-12">
-          <div className="relative md:col-span-6">
+          <div className="relative md:col-span-4">
             <Search className="pointer-events-none absolute right-3 top-2.5 h-4 w-4 text-slate-400" />
             <input
               type="text"
@@ -648,7 +663,7 @@ export default function MultiProviderCatalogView({
               className="w-full rounded-xl border border-slate-700 bg-slate-950 py-2 pr-9 pl-3 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
             />
           </div>
-          <div className="md:col-span-6">
+          <div className="md:col-span-3">
             <select
               aria-label="تصفية حسب قسم المزود"
               value={selectedCategory}
@@ -663,6 +678,35 @@ export default function MultiProviderCatalogView({
               ))}
             </select>
           </div>
+          <div className="md:col-span-2">
+            <select
+              aria-label="عدد الخدمات المعروضة"
+              value={String(pageLimit)}
+              onChange={(e) => setPageLimit(Number.parseInt(e.target.value, 10) || 100)}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+            >
+              <option value="24">عرض 24 خدمة</option>
+              <option value="100">عرض 100 خدمة</option>
+              <option value="500">عرض الكل (500)</option>
+            </select>
+          </div>
+          {isAdmin && (
+            <div className="md:col-span-3">
+              <select
+                aria-label="القسم المستهدف عند الإضافة للبوت"
+                value={importTargetCategoryId}
+                onChange={(e) => setImportTargetCategoryId(e.target.value)}
+                className="w-full rounded-xl border border-emerald-500/35 bg-slate-950 px-3 py-2 text-xs text-emerald-200 focus:border-emerald-400 focus:outline-none"
+              >
+                <option value="">القسم التلقائي لـ {providerMeta.providerName}</option>
+                {botCategories.map((cat) => (
+                  <option key={cat.id} value={String(cat.id)}>
+                    أضف إلى: {cat.icon} {cat.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </div>
       </div>
 

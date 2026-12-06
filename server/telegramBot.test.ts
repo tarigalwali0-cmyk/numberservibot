@@ -812,3 +812,377 @@ test('Hero-SMS 1-tap swap cancels old reservation, books fresh number at $0 extr
   }
 });
 
+test('Telegram SMS order actions render only the exact 5 customer buttons and support copying the number', async () => {
+  const calls = setupMockTransport();
+  const origIsConfigured = smsClient.isConfigured.bind(smsClient);
+  const origGetStatus = smsClient.getStatusAndCode.bind(smsClient);
+  const origSetStatusDetailed = smsClient.setStatusDetailed.bind(smsClient);
+  const origGetNumberDetailed = smsClient.getNumberDetailed.bind(smsClient);
+
+  smsClient.isConfigured = () => true;
+  smsClient.getStatusAndCode = async () => ({ status: 'waiting', message: 'waiting' });
+  smsClient.setStatusDetailed = async () => ({ ok: true, raw: 'ACCESS_CANCEL' });
+  smsClient.getNumberDetailed = async () => ({
+    ok: true,
+    data: { id: 'LIVE_5BTN_NEW', phone: '966551122334' },
+  });
+
+  try {
+    const order = db.createOrder({
+      userId: ADMIN_ID,
+      serviceId: 0,
+      serviceNameOverride: 'واتساب السعودية (GrizzlySMS)',
+      apiTypeOverride: 'sms',
+      targetLink: '+966500112233',
+      quantity: 1,
+      cost: 1.5,
+      activationId: 'LIVE_5BTN_OLD',
+      phoneNumber: '+966500112233',
+      smsServiceCode: 'wa',
+      smsCountryId: '53',
+    })!;
+
+    // Trigger manual swap -> response must use the exact 5 buttons
+    await telegramBot.handleUpdate({
+      update_id: 260,
+      callback_query: {
+        id: 'cq_5btn_swap',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: `swap_sms_${order.id}`,
+        message: { message_id: 195, chat: { id: ADMIN_ID } },
+      },
+    });
+
+    const editCall = [...calls].reverse().find((c) => c.method === 'editMessageText');
+    assert.ok(editCall);
+    const kb = (
+      editCall.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard;
+    const flatButtons = kb.flat();
+    assert.equal(flatButtons.length, 5);
+    assert.deepEqual(
+      flatButtons.map((b) => b.callback_data),
+      [
+        `chk_sms_${order.id}`,
+        `swap_sms_${order.id}`,
+        `cncl_sms_${order.id}`,
+        `copy_sms_${order.id}`,
+        'main_menu',
+      ]
+    );
+    assert.ok(flatButtons[0].text.includes('استلام الكود'));
+    assert.ok(flatButtons[1].text.includes('تغيير الرقم'));
+    assert.ok(flatButtons[2].text.includes('الغاء شراء الرقم'));
+    assert.ok(flatButtons[3].text.includes('نسخ الرقم'));
+    assert.ok(flatButtons[4].text.includes('رجوع'));
+
+    // Ensure removed legacy button labels do not exist
+    const allTexts = flatButtons.map((b) => b.text).join(' ');
+    assert.equal(allTexts.includes('الرقم محظور'), false);
+    assert.equal(allTexts.includes('لم يصل الكود'), false);
+
+    // Click copy button -> sends phone number in answerCallbackQuery and copyable message
+    await telegramBot.handleUpdate({
+      update_id: 261,
+      callback_query: {
+        id: 'cq_5btn_copy',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: `copy_sms_${order.id}`,
+        message: { message_id: 195, chat: { id: ADMIN_ID } },
+      },
+    });
+    const cbAnswer = [...calls].reverse().find((c) => c.method === 'answerCallbackQuery');
+    assert.ok(String(cbAnswer?.payload.text).includes('+966551122334'));
+    const copyMsg = [...calls].reverse().find((c) => c.method === 'sendMessage');
+    assert.ok(String(copyMsg?.payload.text).includes('+966551122334'));
+  } finally {
+    smsClient.isConfigured = origIsConfigured;
+    smsClient.getStatusAndCode = origGetStatus;
+    smsClient.setStatusDetailed = origSetStatusDetailed;
+    smsClient.getNumberDetailed = origGetNumberDetailed;
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('Telegram bot executes saved core commands, custom category commands, and rejects disabled commands', async () => {
+  const calls = setupMockTransport();
+  db.resetDefaultBotCommands();
+
+  try {
+    // 1. Core /services command opens categories menu
+    await telegramBot.handleUpdate({
+      update_id: 301,
+      message: {
+        message_id: 301,
+        chat: { id: ADMIN_ID },
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        text: '/services',
+      },
+    });
+    const servicesMsg = [...calls].reverse().find((c) => c.method === 'sendMessage');
+    assert.ok(servicesMsg);
+    const svcCallbacks = (
+      servicesMsg.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data?: string }>>;
+      }
+    ).inline_keyboard
+      .flat()
+      .map((b) => b.callback_data);
+    assert.ok(svcCallbacks.includes('herosms_apps_p_0'));
+
+    // 2. Core /help command lists active commands
+    await telegramBot.handleUpdate({
+      update_id: 302,
+      message: {
+        message_id: 302,
+        chat: { id: ADMIN_ID },
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        text: '/help',
+      },
+    });
+    const helpMsg = [...calls].reverse().find((c) => c.method === 'sendMessage');
+    assert.ok(String(helpMsg?.payload.text).includes('/services'));
+
+    // 3. Custom slash command pointing to a custom category
+    const cats = db.getCategories();
+    const targetCat = cats[0]!;
+    const customCmd = db.addBotCommand({
+      command: 'my_custom_cat',
+      description: 'فتح قسم مخصص',
+      action_type: 'category',
+      action_value: String(targetCat.id),
+      scope: 'public',
+      is_active: true,
+    });
+
+    await telegramBot.handleUpdate({
+      update_id: 303,
+      message: {
+        message_id: 303,
+        chat: { id: ADMIN_ID },
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        text: '/my_custom_cat',
+      },
+    });
+    const catMsg = [...calls].reverse().find((c) => c.method === 'sendMessage');
+    assert.ok(String(catMsg?.payload.text).includes(targetCat.name));
+
+    // 4. Disabling the command blocks execution with friendly warning
+    db.toggleBotCommandActive(customCmd.id);
+    await telegramBot.handleUpdate({
+      update_id: 304,
+      message: {
+        message_id: 304,
+        chat: { id: ADMIN_ID },
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        text: '/my_custom_cat',
+      },
+    });
+    const disabledMsg = [...calls].reverse().find((c) => c.method === 'sendMessage');
+    assert.ok(String(disabledMsg?.payload.text).includes('معطّل'));
+
+    db.deleteBotCommand(customCmd.id);
+  } finally {
+    db.resetDefaultBotCommands();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('Step-by-step WhatsApp button setup imports provider services and passes live bot flow verifier', async () => {
+  const { importProviderServicesToBot } = await import('./services/multiProviderCatalogService');
+
+  // Step A: Create WhatsApp main section + active main-menu button
+  const catId = db.addCategory('شراء أرقام واتساب (اختبار)', '📱', 'أرقام واتساب نظيفة ومضمونة');
+  const btn = db.addBotButton({
+    label: '📱 شراء أرقام واتساب (اختبار)',
+    target_type: 'category',
+    target_value: String(catId),
+    row_width: 'full',
+    is_active: true,
+  });
+
+  // Step B: Import a service from GrizzlySMS directly into this category/button
+  const imported = importProviderServicesToBot(
+    'grizzlysms',
+    [{ id: 'wa:53', name: 'واتساب السعودية النظيف', price: 1.85 }],
+    { categoryId: catId }
+  );
+  assert.equal(imported.ok, true);
+  assert.equal(imported.addedCount, 1);
+  assert.equal(imported.categoryId, catId);
+  const createdSvcId = imported.addedServiceIds?.[0];
+  assert.ok(createdSvcId);
+
+  // Step C: Execute live end-to-end bot verifier (simulates /start -> button click -> service click -> command)
+  const report = await telegramBot.testBotButtonAndServicesFlow({
+    categoryId: catId,
+    serviceId: createdSvcId,
+    commandText: '/services',
+  });
+
+  assert.equal(report.ok, true);
+  assert.equal(report.checks.startMenuHasButton, true);
+  assert.equal(report.checks.buttonOpensCategory, true);
+  assert.equal(report.checks.servicesFoundInButton, 1);
+  assert.equal(report.checks.serviceOpensWithProvider, true);
+  assert.equal(report.checks.commandExecuted, true);
+  assert.ok(report.steps.some((s) => s.screenText.includes('Grizzly')));
+
+  // Cleanup test fixtures so default dashboard data stays clean
+  db.deleteService(createdSvcId);
+  db.deleteBotButton(btn.id);
+  db.deleteCategory(catId);
+});
+
+test('Dashboard controls default bot main menu, SMS order, navigation, and admin buttons in real-time', async () => {
+  const calls = setupMockTransport();
+  const origIsConfigured = smsClient.isConfigured.bind(smsClient);
+  const origGetStatus = smsClient.getStatusAndCode.bind(smsClient);
+  const origSetStatusDetailed = smsClient.setStatusDetailed.bind(smsClient);
+  const origGetNumberDetailed = smsClient.getNumberDetailed.bind(smsClient);
+
+  smsClient.isConfigured = () => true;
+  smsClient.getStatusAndCode = async () => ({ status: 'waiting', message: 'waiting' });
+  smsClient.setStatusDetailed = async () => ({ ok: true, raw: 'ACCESS_CANCEL' });
+  smsClient.getNumberDetailed = async () => ({
+    ok: true,
+    data: { id: 'LIVE_DEF_BTN_NEW', phone: '966559988776' },
+  });
+
+  try {
+    db.resetDefaultBotButtons();
+    db.resetDefaultSystemButtonsConfig();
+
+    const heroBtn = db
+      .getBotButtons(true)
+      .find((b) => b.target_type === 'builtin' && b.target_value === 'herosms_apps_p_0')!;
+    const profileBtn = db
+      .getBotButtons(true)
+      .find((b) => b.target_type === 'builtin' && b.target_value === 'my_profile')!;
+
+    // Rename Hero-SMS button, set custom reply on my_profile, rename admin_panel & back_main
+    db.updateBotButton(heroBtn.id, { label: '📱 أرقام هيرو المميزة' });
+    db.updateBotButton(profileBtn.id, {
+      label: '💳 محفظتي الخاصة',
+      reply_message: 'رصيد محفظتك المخصص هو {balance}',
+    });
+    db.updateDefaultSystemButton('nav', 'admin_panel', { label: '🛠 إدارة المشرف المخصصة' });
+    db.updateDefaultSystemButton('nav', 'back_main', { label: '🏠 الرئيسية السريعة' });
+
+    // /start reflects renamed default buttons and admin panel label
+    await telegramBot.handleUpdate({
+      update_id: 401,
+      message: {
+        message_id: 401,
+        chat: { id: ADMIN_ID },
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        text: '/start',
+      },
+    });
+    const startMsg = [...calls].reverse().find((c) => c.method === 'sendMessage')!;
+    const startTexts = (
+      startMsg.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string }>> }
+    ).inline_keyboard
+      .flat()
+      .map((b) => b.text);
+    assert.ok(startTexts.includes('📱 أرقام هيرو المميزة'));
+    assert.ok(startTexts.includes('💳 محفظتي الخاصة'));
+    assert.ok(startTexts.includes('🛠 إدارة المشرف المخصصة'));
+
+    // Clicking my_profile includes custom builtin reply_message + custom back_main button
+    await telegramBot.handleUpdate({
+      update_id: 402,
+      callback_query: {
+        id: 'cq_def_profile',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: 'my_profile',
+        message: { message_id: 402, chat: { id: ADMIN_ID } },
+      },
+    });
+    const profileEdit = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    assert.ok(String(profileEdit.payload.text).includes('رصيد محفظتك المخصص هو'));
+    const profileButtons = (
+      profileEdit.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string }>> }
+    ).inline_keyboard
+      .flat()
+      .map((b) => b.text);
+    assert.ok(profileButtons.includes('🏠 الرئيسية السريعة'));
+
+    // Hide grizzlysms button -> /services should omit mp_sms_grizzlysms_p_0
+    const grizzlyBtn = db
+      .getBotButtons(true)
+      .find((b) => b.target_type === 'builtin' && b.target_value === 'mp_sms_grizzlysms_p_0')!;
+    db.updateBotButton(grizzlyBtn.id, { is_active: false });
+    await telegramBot.handleUpdate({
+      update_id: 403,
+      callback_query: {
+        id: 'cq_def_cats',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: 'categories_menu',
+        message: { message_id: 403, chat: { id: ADMIN_ID } },
+      },
+    });
+    const catsEdit = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    const catsCallbacks = (
+      catsEdit.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data?: string }>>;
+      }
+    ).inline_keyboard
+      .flat()
+      .map((b) => b.callback_data);
+    assert.equal(catsCallbacks.includes('mp_sms_grizzlysms_p_0'), false);
+
+    // Customize SMS order action buttons (rename check_code & hide copy_number)
+    db.updateDefaultSystemButton('sms_order', 'check_code', { label: '✅ فحص الكود الآن' });
+    db.updateDefaultSystemButton('sms_order', 'copy_number', { is_active: false });
+
+    const order = db.createOrder({
+      userId: ADMIN_ID,
+      serviceId: 0,
+      serviceNameOverride: 'واتساب المخصص',
+      apiTypeOverride: 'sms',
+      targetLink: '+966500998877',
+      quantity: 1,
+      cost: 1.5,
+      activationId: 'LIVE_DEF_BTN_OLD',
+      phoneNumber: '+966500998877',
+      smsServiceCode: 'wa',
+      smsCountryId: '53',
+    })!;
+
+    await telegramBot.handleUpdate({
+      update_id: 404,
+      callback_query: {
+        id: 'cq_def_swap',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: `swap_sms_${order.id}`,
+        message: { message_id: 404, chat: { id: ADMIN_ID } },
+      },
+    });
+    const smsEdit = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    const smsButtons = (
+      smsEdit.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.equal(smsButtons.length, 4);
+    assert.equal(smsButtons[0].text, '✅ فحص الكود الآن');
+    assert.equal(
+      smsButtons.some((b) => b.callback_data === `copy_sms_${order.id}`),
+      false
+    );
+  } finally {
+    db.resetDefaultBotButtons();
+    db.resetDefaultSystemButtonsConfig();
+    smsClient.isConfigured = origIsConfigured;
+    smsClient.getStatusAndCode = origGetStatus;
+    smsClient.setStatusDetailed = origSetStatusDetailed;
+    smsClient.getNumberDetailed = origGetNumberDetailed;
+    telegramBot.setApiTransport(null);
+  }
+});
+
+
+

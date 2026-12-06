@@ -346,7 +346,8 @@ export const BotButtonsManager: React.FC<Props> = ({
     }
   };
 
-  const supportsCustomReply = targetType === 'service' || targetType === 'category';
+  const supportsCustomReply =
+    targetType === 'service' || targetType === 'category' || targetType === 'builtin';
 
   return (
     <div className="space-y-6">
@@ -622,7 +623,9 @@ export const BotButtonsManager: React.FC<Props> = ({
                       ? 'مثال: أهلاً {user_name}! خدمة {service_name} متاحة الآن بسعر ${price} عبر {provider} مع استبدال فوري مجاني.'
                       : targetType === 'category'
                         ? 'مثال: مرحباً {user_name}! تصفح أحدث خدمات {category_name} بأسعار مخفضة وتنفيذ تلقائي.'
-                        : 'اكتب الرسالة التوضيحية أو العروض التي ستظهر للعميل...'
+                        : targetType === 'builtin'
+                          ? 'مثال: أهلاً {user_name}! رصيدك الحالي ${balance}. اختر القسم أو الإجراء المطلوب:'
+                          : 'اكتب الرسالة التوضيحية أو العروض التي ستظهر للعميل...'
                   }
                   className="w-full rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-xs text-white placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
                 />
@@ -882,6 +885,11 @@ export const BotButtonsManager: React.FC<Props> = ({
                       <span className="text-[11px] font-medium text-slate-400">
                         ({btn.row_width === 'full' ? 'عرض كامل' : 'نصف صف'})
                       </span>
+                      {btn.is_system && (
+                        <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-bold text-sky-300">
+                          زر افتراضي
+                        </span>
+                      )}
                       {effectiveReply && (
                         <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
                           <MessageSquareText className="h-3 w-3" />
@@ -1188,7 +1196,8 @@ export const BotButtonsManager: React.FC<Props> = ({
                     )}
 
                     {(editDraft.target_type === 'service' ||
-                      editDraft.target_type === 'category') && (
+                      editDraft.target_type === 'category' ||
+                      editDraft.target_type === 'builtin') && (
                       <div className="space-y-1.5">
                         <label className="block text-[11px] font-semibold text-amber-300">
                           رسالة الرد المخصصة عند الضغط (اتركها فارغة لاستخدام الرد الافتراضي):
@@ -1237,7 +1246,8 @@ export const BotButtonsManager: React.FC<Props> = ({
                               target_value: editDraft.target_value,
                               reply_message:
                                 editDraft.target_type === 'service' ||
-                                editDraft.target_type === 'category'
+                                editDraft.target_type === 'category' ||
+                                editDraft.target_type === 'builtin'
                                   ? editDraft.reply_message.trim() || null
                                   : null,
                               row_width: editDraft.row_width,

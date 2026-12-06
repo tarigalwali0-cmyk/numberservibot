@@ -13,12 +13,13 @@ import {
   Wallet,
 } from 'lucide-react';
 import { api } from '../api';
-import type { ProviderDirectoryItem } from '../types';
+import type { CategoryRecord, ProviderDirectoryItem } from '../types';
 import type { NotifyFn } from '../utils/toastQueue';
 import MultiProviderCatalogView from './MultiProviderCatalogView';
 
 interface Props {
   providers: ProviderDirectoryItem[];
+  botCategories?: CategoryRecord[];
   adminUserId: number;
   adminBalance: number;
   profitMarginDraft: string;
@@ -31,6 +32,7 @@ type ProviderFilterTab = 'all' | 'sms' | 'smm';
 
 export default function ProviderHubSection({
   providers,
+  botCategories = [],
   adminUserId,
   adminBalance,
   profitMarginDraft,
@@ -39,7 +41,7 @@ export default function ProviderHubSection({
   onNotify,
 }: Props) {
   const [filterTab, setFilterTab] = useState<ProviderFilterTab>('all');
-  const [browseProviderId, setBrowseProviderId] = useState<string | null>(null);
+  const [browseProviderId, setBrowseProviderId] = useState<string>('herosms');
   const [syncingProviders, setSyncingProviders] = useState(false);
   const [syncSummary, setSyncSummary] = useState<{
     heroApps: number;
@@ -441,7 +443,12 @@ export default function ProviderHubSection({
 
                   <button
                     type="button"
-                    onClick={() => setBrowseProviderId(provider.id)}
+                    onClick={() => {
+                      setBrowseProviderId(provider.id);
+                      document
+                        .getElementById('provider-api-catalog-explorer')
+                        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    }}
                     className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs font-bold text-sky-300 transition hover:bg-sky-500/20"
                   >
                     <Layers className="h-3.5 w-3.5" />
@@ -495,7 +502,7 @@ export default function ProviderHubSection({
       </div>
 
       {/* Embedded Live API Services Explorer & 1-Click Bot Importer */}
-      <div className="space-y-3 border-t border-slate-800 pt-6">
+      <div id="provider-api-catalog-explorer" className="space-y-3 border-t border-slate-800 pt-6">
         <div className="flex items-center justify-between">
           <h4 className="text-sm font-bold text-white">
             استعراض واستيراد جميع الخدمات الحية من المواقع المرتبطة عبر API
@@ -505,7 +512,8 @@ export default function ProviderHubSection({
           userId={adminUserId}
           userBalance={adminBalance}
           isAdmin={true}
-          initialProviderId={browseProviderId ?? 'fivesim'}
+          initialProviderId={browseProviderId}
+          botCategories={botCategories}
           onOrderSuccess={onSyncComplete}
           onCatalogUpdated={onSyncComplete}
           onNotify={onNotify}

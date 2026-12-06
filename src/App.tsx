@@ -107,13 +107,14 @@ export default function App() {
   const [mappingSearch, setMappingSearch] = useState('');
   const [bulkTogglingMappings, setBulkTogglingMappings] = useState(false);
 
-  // GrizzlySMS Zero-Fee Auto-Replacement Policy State
+  // SMS Number Replacement Policy State (Customer-initiated only by default)
   const [policyDraft, setPolicyDraft] = useState<SmsReplacementPolicy>({
-    autoReplaceEnabled: true,
+    autoReplaceEnabled: false,
     autoReplaceTimeoutSec: 120,
     maxFreeReplacements: 5,
+    unlimitedReplacements: true,
     avoidDuplicateNumbers: true,
-    queueEarlyCancelAutoRetry: true,
+    queueEarlyCancelAutoRetry: false,
     instantSwapWithBackgroundCancel: true,
   });
   const [savingPolicy, setSavingPolicy] = useState(false);
@@ -1104,19 +1105,19 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* GrizzlySMS Zero-Fee Auto-Replacement Policy */}
+                {/* Customer-Initiated Zero-Fee SMS Replacement Policy */}
                 <div className="rounded-2xl border border-emerald-500/30 bg-gradient-to-r from-slate-900 via-slate-900 to-emerald-950/30 p-5 space-y-4">
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div className="space-y-1">
                       <h3 className="flex items-center gap-2 text-base font-bold text-white">
                         <Shield className="h-4 w-4 text-emerald-400" />
-                        GrizzlySMS Zero-Fee Banned / No-Code Auto-Replacement Policy
+                        Customer-Initiated SMS Replacement Policy (Auto-Replace OFF)
                       </h3>
                       <p className="text-xs text-slate-300">
-                        Always cancels the old activation via{' '}
-                        <code className="text-emerald-300">setStatus(status=8)</code> first for a 100%
-                        provider refund before requesting a fresh number — guaranteeing{' '}
-                        <strong className="text-emerald-300">$0.00 extra fee</strong> on GrizzlySMS.
+                        Automatic timeout number swapping is disabled — numbers are only replaced when the customer explicitly taps{' '}
+                        <strong className="text-emerald-300">«تغيير الرقم»</strong>, cancelling the old activation via{' '}
+                        <code className="text-emerald-300">setStatus(status=8)</code> with{' '}
+                        <strong className="text-emerald-300">$0.00 extra fee</strong>.
                       </p>
                     </div>
                     <button
@@ -1126,7 +1127,7 @@ export default function App() {
                       className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-extrabold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
                     >
                       <Save className="h-3.5 w-3.5" />
-                      {savingPolicy ? 'Saving...' : 'Save Zero-Fee Policy'}
+                      {savingPolicy ? 'Saving...' : 'Save Replacement Policy'}
                     </button>
                   </div>
 
@@ -1149,7 +1150,7 @@ export default function App() {
                           Instant Swap + Background Cancel
                         </div>
                         <div className="mt-0.5 text-[11px] text-emerald-100/80">
-                          Books a fresh number immediately with zero delay while silently monitoring &amp; cancelling the old number once unlocked.
+                          When a customer clicks «تغيير الرقم», books a fresh number immediately while cancelling the old number in the background once unlocked.
                         </div>
                       </div>
                     </label>
@@ -1164,9 +1165,9 @@ export default function App() {
                         className="mt-0.5 h-4 w-4 accent-emerald-500"
                       />
                       <div>
-                        <div className="font-bold text-white">Auto-Replace on No OTP</div>
+                        <div className="font-bold text-white">Auto-Replace on Timeout (Optional)</div>
                         <div className="mt-0.5 text-[11px] text-slate-400">
-                          Automatically swap number at $0 if no code arrives within timeout.
+                          Disabled by default so numbers only change on customer selection.
                         </div>
                       </div>
                     </label>
@@ -1184,9 +1185,9 @@ export default function App() {
                         className="mt-0.5 h-4 w-4 accent-emerald-500"
                       />
                       <div>
-                        <div className="font-bold text-white">Auto-Queue Early Cancel</div>
+                        <div className="font-bold text-white">Auto-Queue Early Cancel (Optional)</div>
                         <div className="mt-0.5 text-[11px] text-slate-400">
-                          Fallback wait-queue if instant swap is disabled during cooldown.
+                          Disabled by default; no background auto-replacement without customer trigger.
                         </div>
                       </div>
                     </label>
@@ -1209,6 +1210,45 @@ export default function App() {
                     </label>
 
                     <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-3 space-y-2">
+                      <label className="flex cursor-pointer items-center justify-between gap-2 text-xs">
+                        <span className="font-bold text-emerald-300">Unlimited Changes (∞)</span>
+                        <input
+                          type="checkbox"
+                          checked={policyDraft.unlimitedReplacements !== false}
+                          onChange={(e) =>
+                            setPolicyDraft((p) => ({
+                              ...p,
+                              unlimitedReplacements: e.target.checked,
+                            }))
+                          }
+                          className="h-4 w-4 accent-emerald-400"
+                        />
+                      </label>
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-[11px] font-semibold text-slate-300">
+                          {policyDraft.unlimitedReplacements !== false ? 'Swap Limit' : 'Max Free Swaps'}
+                        </label>
+                        {policyDraft.unlimitedReplacements !== false ? (
+                          <span className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 font-mono text-[11px] font-bold text-emerald-300">
+                            Unlimited ∞
+                          </span>
+                        ) : (
+                          <input
+                            type="number"
+                            min={1}
+                            max={10}
+                            aria-label="Max free replacements per order"
+                            value={policyDraft.maxFreeReplacements}
+                            onChange={(e) =>
+                              setPolicyDraft((p) => ({
+                                ...p,
+                                maxFreeReplacements: Number.parseInt(e.target.value, 10) || 5,
+                              }))
+                            }
+                            className="w-20 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-right font-mono text-xs text-emerald-300"
+                          />
+                        )}
+                      </div>
                       <div className="flex items-center justify-between gap-2">
                         <label className="text-[11px] font-semibold text-slate-300">
                           Timeout (sec)
@@ -1228,25 +1268,6 @@ export default function App() {
                           className="w-20 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-right font-mono text-xs text-sky-300"
                         />
                       </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="text-[11px] font-semibold text-slate-300">
-                          Max Free Swaps
-                        </label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={10}
-                          aria-label="Max free replacements per order"
-                          value={policyDraft.maxFreeReplacements}
-                          onChange={(e) =>
-                            setPolicyDraft((p) => ({
-                              ...p,
-                              maxFreeReplacements: Number.parseInt(e.target.value, 10) || 5,
-                            }))
-                          }
-                          className="w-20 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-right font-mono text-xs text-emerald-300"
-                        />
-                      </div>
                     </div>
                   </div>
                 </div>
@@ -1262,8 +1283,8 @@ export default function App() {
                         Pending / {(smsConfig.deferredCancels ?? []).length} Total)
                       </h3>
                       <p className="text-xs text-slate-400">
-                        Replaced numbers waiting out provider cancel cooldowns are tracked here and cancelled automatically via{' '}
-                        <code className="text-sky-300">status=8</code> every 15s — users get their new number immediately with zero delay.
+                        Cancelled or replaced numbers waiting out provider cancel cooldowns are tracked here and cancelled automatically via{' '}
+                        <code className="text-sky-300">status=8</code> every 5s — users get instant refunds &amp; fresh numbers with zero delay.
                       </p>
                     </div>
                     <button

@@ -6,17 +6,19 @@ export interface SmsReplacementPolicy {
   autoReplaceEnabled: boolean;
   autoReplaceTimeoutSec: number;
   maxFreeReplacements: number;
+  unlimitedReplacements: boolean;
   avoidDuplicateNumbers: boolean;
   queueEarlyCancelAutoRetry: boolean;
   instantSwapWithBackgroundCancel: boolean;
 }
 
 export const DEFAULT_SMS_REPLACEMENT_POLICY: SmsReplacementPolicy = {
-  autoReplaceEnabled: true,
+  autoReplaceEnabled: false,
   autoReplaceTimeoutSec: 120,
   maxFreeReplacements: 5,
+  unlimitedReplacements: true,
   avoidDuplicateNumbers: true,
-  queueEarlyCancelAutoRetry: true,
+  queueEarlyCancelAutoRetry: false,
   instantSwapWithBackgroundCancel: true,
 };
 
@@ -24,6 +26,7 @@ const POLICY_SETTING_KEYS = {
   enabled: 'grizzly_auto_replace_enabled',
   timeoutSec: 'grizzly_auto_replace_timeout_sec',
   maxFree: 'grizzly_max_free_replacements',
+  unlimited: 'grizzly_unlimited_replacements',
   avoidDup: 'grizzly_avoid_same_number',
   queueEarly: 'grizzly_queue_early_cancel',
   instantBgCancel: 'grizzly_instant_bg_cancel',
@@ -48,6 +51,10 @@ export function normalizeReplacementPolicy(
     maxFreeReplacements: Number.isFinite(maxRaw)
       ? Math.min(10, Math.max(1, Math.round(maxRaw)))
       : DEFAULT_SMS_REPLACEMENT_POLICY.maxFreeReplacements,
+    unlimitedReplacements:
+      raw?.unlimitedReplacements !== undefined
+        ? Boolean(raw.unlimitedReplacements)
+        : DEFAULT_SMS_REPLACEMENT_POLICY.unlimitedReplacements,
     avoidDuplicateNumbers:
       raw?.avoidDuplicateNumbers !== undefined
         ? Boolean(raw.avoidDuplicateNumbers)
@@ -65,7 +72,7 @@ export function normalizeReplacementPolicy(
 
 export function getSmsReplacementPolicy(): SmsReplacementPolicy {
   return normalizeReplacementPolicy({
-    autoReplaceEnabled: db.getSetting(POLICY_SETTING_KEYS.enabled, '1') !== '0',
+    autoReplaceEnabled: db.getSetting(POLICY_SETTING_KEYS.enabled, '0') === '1',
     autoReplaceTimeoutSec: Number.parseInt(
       db.getSetting(POLICY_SETTING_KEYS.timeoutSec, String(DEFAULT_SMS_REPLACEMENT_POLICY.autoReplaceTimeoutSec)),
       10
@@ -74,8 +81,9 @@ export function getSmsReplacementPolicy(): SmsReplacementPolicy {
       db.getSetting(POLICY_SETTING_KEYS.maxFree, String(DEFAULT_SMS_REPLACEMENT_POLICY.maxFreeReplacements)),
       10
     ),
+    unlimitedReplacements: db.getSetting(POLICY_SETTING_KEYS.unlimited, '1') !== '0',
     avoidDuplicateNumbers: db.getSetting(POLICY_SETTING_KEYS.avoidDup, '1') !== '0',
-    queueEarlyCancelAutoRetry: db.getSetting(POLICY_SETTING_KEYS.queueEarly, '1') !== '0',
+    queueEarlyCancelAutoRetry: db.getSetting(POLICY_SETTING_KEYS.queueEarly, '0') === '1',
     instantSwapWithBackgroundCancel: db.getSetting(POLICY_SETTING_KEYS.instantBgCancel, '1') !== '0',
   });
 }
@@ -88,6 +96,7 @@ export function updateSmsReplacementPolicy(
   db.setSetting(POLICY_SETTING_KEYS.enabled, next.autoReplaceEnabled ? '1' : '0');
   db.setSetting(POLICY_SETTING_KEYS.timeoutSec, String(next.autoReplaceTimeoutSec));
   db.setSetting(POLICY_SETTING_KEYS.maxFree, String(next.maxFreeReplacements));
+  db.setSetting(POLICY_SETTING_KEYS.unlimited, next.unlimitedReplacements ? '1' : '0');
   db.setSetting(POLICY_SETTING_KEYS.avoidDup, next.avoidDuplicateNumbers ? '1' : '0');
   db.setSetting(POLICY_SETTING_KEYS.queueEarly, next.queueEarlyCancelAutoRetry ? '1' : '0');
   db.setSetting(
@@ -99,6 +108,19 @@ export function updateSmsReplacementPolicy(
 
 export function normalizePhoneForComparison(phone: string | null | undefined): string {
   return String(phone ?? '').replace(/[^0-9]/g, '');
+}
+
+/**
+ * Validates that a booked phone number looks like a real routable E.164 mobile number
+ * (8-15 digits, not empty, not repeated identical digits or obvious sequential dummy pattern).
+ */
+export function isValidCleanSmsPhone(phone: string | null | undefined): boolean {
+  const digits = normalizePhoneForComparison(phone);
+  if (digits.length < 8 || digits.length > 15) return false;
+  // Reject all-identical digits (e.g. 0000000000, 1111111111) or obvious 1234567890 dummy string
+  if (/^(\d)\1+$/.test(digits)) return false;
+  if (digits === '123456789' || digits === '1234567890') return false;
+  return true;
 }
 
 export function isPreviouslyRejectedPhone(
@@ -163,7 +185,7 @@ export function evaluateAutoReplaceTrigger(
   }
 
   const usedCount = order.replace_count ?? 0;
-  if (usedCount >= policy.maxFreeReplacements) {
+  if (policy.unlimitedReplacements === false && usedCount >= policy.maxFreeReplacements) {
     return { shouldRun: false, reason: null, remainingSeconds: 0, limitReached: true };
   }
 

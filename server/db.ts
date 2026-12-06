@@ -19,8 +19,31 @@ import {
   type BotButtonTargetType,
   type BotMenuButtonRecord,
 } from './services/botMenuBuilder.ts';
+import {
+  DEFAULT_BOT_COMMANDS,
+  normalizeCommandName,
+  type BotCommandActionType,
+  type BotCommandRecord,
+  type BotCommandScope,
+} from './services/botCommandsRegistry.ts';
+import {
+  createDefaultSystemButtonsConfig,
+  type DefaultSystemButtonsConfig,
+  type NavDefaultButtonKey,
+  type SmsOrderDefaultButtonKey,
+} from './services/defaultBotButtonsConfig.ts';
 
-export type { BotButtonRowWidth, BotButtonTargetType, BotMenuButtonRecord };
+export type {
+  BotButtonRowWidth,
+  BotButtonTargetType,
+  BotMenuButtonRecord,
+  BotCommandActionType,
+  BotCommandRecord,
+  BotCommandScope,
+  DefaultSystemButtonsConfig,
+  NavDefaultButtonKey,
+  SmsOrderDefaultButtonKey,
+};
 
 export interface UserRecord {
   telegram_id: number;
@@ -160,7 +183,10 @@ class InMemoryDatabase {
   private paymentMethods: Record<string, PaymentMethod> = {};
   private providerOverrides = new Map<string, ProviderItemOverride>();
   private botButtons = new Map<number, BotMenuButtonRecord>();
+  private botCommands = new Map<number, BotCommandRecord>();
+  private defaultSystemButtons: DefaultSystemButtonsConfig = createDefaultSystemButtonsConfig();
   private deferredCancels = new Map<number, DeferredCancelRecord>();
+  private rejectedPhones = new Set<string>();
 
   private nextAccountId = 1001;
   private nextCategoryId = 1;
@@ -170,6 +196,7 @@ class InMemoryDatabase {
   private nextChannelId = 1;
   private nextBroadcastId = 1;
   private nextBotButtonId = 1;
+  private nextBotCommandId = 1;
   private nextDeferredCancelId = 1;
 
   constructor() {
@@ -179,6 +206,8 @@ class InMemoryDatabase {
   private seedDefaults() {
     this.paymentMethods = structuredClone(DEFAULT_PAYMENT_METHODS);
     this.seedDefaultBotButtons();
+    this.seedDefaultBotCommands();
+    this.defaultSystemButtons = createDefaultSystemButtonsConfig();
 
     // Seed default text settings matching original Python defaults
     this.settings.set(
@@ -952,7 +981,42 @@ class InMemoryDatabase {
       created_at: new Date().toISOString(),
     };
     this.orders.set(id, order);
+    if (order.phone_number) {
+      this.recordRejectedPhone(order.phone_number);
+    }
     return order;
+  }
+
+  private normalizeDigits(phone: string | null | undefined): string {
+    return String(phone ?? '').replace(/[^0-9]/g, '');
+  }
+
+  recordRejectedPhone(phone: string | null | undefined): void {
+    const digits = this.normalizeDigits(phone);
+    if (digits.length >= 6) {
+      this.rejectedPhones.add(digits);
+    }
+  }
+
+  getAllAvoidPhones(extraPhones: ReadonlyArray<string | null | undefined> = []): Set<string> {
+    const set = new Set<string>(this.rejectedPhones);
+    for (const order of this.orders.values()) {
+      if (order.phone_number) {
+        const d = this.normalizeDigits(order.phone_number);
+        if (d.length >= 6) set.add(d);
+      }
+      if (Array.isArray(order.replaced_phones)) {
+        for (const p of order.replaced_phones) {
+          const d = this.normalizeDigits(p);
+          if (d.length >= 6) set.add(d);
+        }
+      }
+    }
+    for (const p of extraPhones) {
+      const d = this.normalizeDigits(p);
+      if (d.length >= 6) set.add(d);
+    }
+    return set;
   }
 
   replaceSmsOrderNumber(
@@ -965,6 +1029,10 @@ class InMemoryDatabase {
     if (!order || order.status === 'cancelled' || order.status === 'completed') return null;
     const normalizedPhone = newPhoneNumber.startsWith('+') ? newPhoneNumber : `+${newPhoneNumber}`;
     const prevPhone = order.phone_number?.trim();
+    if (prevPhone) {
+      this.recordRejectedPhone(prevPhone);
+    }
+    this.recordRejectedPhone(normalizedPhone);
     const history = Array.isArray(order.replaced_phones) ? [...order.replaced_phones] : [];
     if (prevPhone && !history.includes(prevPhone)) {
       history.push(prevPhone);
@@ -1058,6 +1126,11 @@ class InMemoryDatabase {
     const order = this.orders.get(orderId);
     if (!order || order.status === 'cancelled' || order.status === 'completed') return null;
     order.status = 'cancelled';
+    order.pending_auto_replace = false;
+    order.auto_replace_reason = null;
+    if (order.phone_number) {
+      this.recordRejectedPhone(order.phone_number);
+    }
     const user = this.users.get(order.user_id);
     if (user) {
       user.balance = Number((user.balance + order.cost).toFixed(2));
@@ -1218,6 +1291,32 @@ class InMemoryDatabase {
     return record;
   }
 
+  private syncBotButtonToSectionSettings(btn: BotMenuButtonRecord): void {
+    if (!btn.is_system || btn.target_type !== 'builtin') return;
+    if (btn.target_value === 'herosms_apps_p_0') {
+      this.settings.set('herosms_section_label', btn.label);
+      this.settings.set('show_herosms_section', btn.is_active ? '1' : '0');
+    } else if (btn.target_value === 'jap_cats_p_0') {
+      this.settings.set('jap_section_label', btn.label);
+      this.settings.set('show_jap_section', btn.is_active ? '1' : '0');
+    }
+  }
+
+  syncSystemSectionSettingToBotButton(key: string, value: string): void {
+    for (const btn of this.botButtons.values()) {
+      if (!btn.is_system || btn.target_type !== 'builtin') continue;
+      if (key === 'herosms_section_label' && btn.target_value === 'herosms_apps_p_0' && value.trim()) {
+        btn.label = value.trim();
+      } else if (key === 'jap_section_label' && btn.target_value === 'jap_cats_p_0' && value.trim()) {
+        btn.label = value.trim();
+      } else if (key === 'show_herosms_section' && btn.target_value === 'herosms_apps_p_0') {
+        btn.is_active = value !== '0';
+      } else if (key === 'show_jap_section' && btn.target_value === 'jap_cats_p_0') {
+        btn.is_active = value !== '0';
+      }
+    }
+  }
+
   updateBotButton(
     id: number,
     updates: Partial<
@@ -1231,14 +1330,6 @@ class InMemoryDatabase {
     if (!btn) return null;
     if (updates.label !== undefined && updates.label.trim()) {
       btn.label = updates.label.trim();
-      // Sync system Hero-SMS / JAP label setting if renamed via button manager
-      if (btn.is_system && btn.target_type === 'builtin') {
-        if (btn.target_value === 'herosms_apps_p_0') {
-          this.settings.set('herosms_section_label', btn.label);
-        } else if (btn.target_value === 'jap_cats_p_0') {
-          this.settings.set('jap_section_label', btn.label);
-        }
-      }
     }
     if (updates.target_type !== undefined) {
       btn.target_type = updates.target_type;
@@ -1258,6 +1349,7 @@ class InMemoryDatabase {
     if (updates.sort_order !== undefined && Number.isFinite(updates.sort_order)) {
       btn.sort_order = updates.sort_order;
     }
+    this.syncBotButtonToSectionSettings(btn);
     return btn;
   }
 
@@ -1265,7 +1357,18 @@ class InMemoryDatabase {
     const btn = this.botButtons.get(id);
     if (!btn) return null;
     btn.is_active = !btn.is_active;
+    this.syncBotButtonToSectionSettings(btn);
     return btn;
+  }
+
+  bulkToggleDefaultMainButtons(isActive: boolean): BotMenuButtonRecord[] {
+    for (const btn of this.botButtons.values()) {
+      if (btn.is_system) {
+        btn.is_active = isActive;
+        this.syncBotButtonToSectionSettings(btn);
+      }
+    }
+    return this.getBotButtons(true);
   }
 
   moveBotButton(id: number, direction: 'up' | 'down'): BotMenuButtonRecord[] {
@@ -1322,7 +1425,49 @@ class InMemoryDatabase {
 
   resetDefaultBotButtons(): BotMenuButtonRecord[] {
     this.seedDefaultBotButtons();
+    this.settings.set('show_herosms_section', '1');
+    this.settings.set('show_jap_section', '1');
+    this.settings.set('herosms_section_label', '📱 جميع برمجيات Hero-SMS');
+    this.settings.set('jap_section_label', '🚀 جميع خدمات JAP');
     return this.getBotButtons(true);
+  }
+
+  // ---- Default System & SMS Order Action Buttons ----
+  getDefaultSystemButtonsConfig(): DefaultSystemButtonsConfig {
+    return structuredClone(this.defaultSystemButtons);
+  }
+
+  getDefaultNavButton(key: NavDefaultButtonKey): { label: string; is_active: boolean } {
+    const found = this.defaultSystemButtons.navButtons.find((b) => b.key === key);
+    if (!found) {
+      return { label: '🔙 العودة للقائمة الرئيسية', is_active: true };
+    }
+    return { label: found.label, is_active: found.is_active };
+  }
+
+  updateDefaultSystemButton(
+    group: 'sms_order' | 'nav',
+    key: string,
+    patch: { label?: string; is_active?: boolean }
+  ): DefaultSystemButtonsConfig | null {
+    const list =
+      group === 'sms_order'
+        ? this.defaultSystemButtons.smsOrderButtons
+        : this.defaultSystemButtons.navButtons;
+    const item = list.find((b) => b.key === key);
+    if (!item) return null;
+    if (patch.label !== undefined && patch.label.trim()) {
+      item.label = patch.label.trim();
+    }
+    if (patch.is_active !== undefined) {
+      item.is_active = Boolean(patch.is_active);
+    }
+    return this.getDefaultSystemButtonsConfig();
+  }
+
+  resetDefaultSystemButtonsConfig(): DefaultSystemButtonsConfig {
+    this.defaultSystemButtons = createDefaultSystemButtonsConfig();
+    return this.getDefaultSystemButtonsConfig();
   }
 
   // ---- Background Deferred Cancellation Queue (Zero-Delay Number Swap) ----
@@ -1350,8 +1495,12 @@ class InMemoryDatabase {
     const nowMs = Date.now();
     const assignedMs = params.assignedAtIso ? Date.parse(params.assignedAtIso) : nowMs;
     const baseMs = Number.isFinite(assignedMs) ? assignedMs : nowMs;
-    const unlockSec = Math.max(10, params.unlockAfterSec ?? 120);
-    const unlockMs = Math.max(nowMs + 5_000, baseMs + unlockSec * 1000);
+    const rawUnlock = params.unlockAfterSec ?? 120;
+    const unlockSec = Math.max(0, rawUnlock);
+    const unlockMs =
+      unlockSec <= 2
+        ? nowMs + Math.max(500, unlockSec * 1000)
+        : Math.max(nowMs + 5_000, baseMs + unlockSec * 1000);
     const expiresMs = nowMs + Math.max(5, params.ttlMinutes ?? 25) * 60 * 1000;
 
     const id = this.nextDeferredCancelId++;
@@ -1421,6 +1570,162 @@ class InMemoryDatabase {
     if (!job) return null;
     Object.assign(job, patch);
     return job;
+  }
+
+  // ---- Core & Custom Telegram Slash Commands ----
+  private seedDefaultBotCommands(): void {
+    this.botCommands.clear();
+    const now = new Date().toISOString();
+    for (const def of DEFAULT_BOT_COMMANDS) {
+      const id = this.nextBotCommandId++;
+      this.botCommands.set(id, {
+        id,
+        ...def,
+        created_at: now,
+      });
+    }
+  }
+
+  getBotCommands(includeInactive = false): BotCommandRecord[] {
+    const all = Array.from(this.botCommands.values());
+    const list = includeInactive ? all : all.filter((c) => c.is_active);
+    return list.sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
+  }
+
+  getBotCommandById(id: number): BotCommandRecord | null {
+    return this.botCommands.get(id) ?? null;
+  }
+
+  getBotCommandByName(command: string): BotCommandRecord | null {
+    const target = normalizeCommandName(command);
+    if (!target) return null;
+    for (const cmd of this.botCommands.values()) {
+      if (normalizeCommandName(cmd.command) === target) return cmd;
+    }
+    return null;
+  }
+
+  addBotCommand(params: {
+    command: string;
+    description: string;
+    action_type: BotCommandActionType;
+    action_value: string;
+    reply_message?: string | null;
+    scope?: BotCommandScope;
+    is_active?: boolean;
+  }): BotCommandRecord {
+    const cleanCmd = normalizeCommandName(params.command);
+    const existing = this.getBotCommandByName(cleanCmd);
+    if (existing) {
+      existing.description = params.description.trim();
+      existing.action_type = params.action_type;
+      existing.action_value = params.action_value.trim();
+      existing.reply_message = params.reply_message?.trim() || null;
+      if (params.scope) existing.scope = params.scope;
+      if (params.is_active !== undefined) existing.is_active = Boolean(params.is_active);
+      return existing;
+    }
+
+    const all = this.getBotCommands(true);
+    const maxSort = all.reduce((acc, c) => Math.max(acc, c.sort_order), 0);
+    const id = this.nextBotCommandId++;
+    const record: BotCommandRecord = {
+      id,
+      command: cleanCmd,
+      description: params.description.trim(),
+      action_type: params.action_type,
+      action_value: params.action_value.trim(),
+      reply_message: params.reply_message?.trim() || null,
+      scope: params.scope === 'admin' ? 'admin' : 'public',
+      sort_order: maxSort + 10,
+      is_active: params.is_active ?? true,
+      is_system: false,
+      created_at: new Date().toISOString(),
+    };
+    this.botCommands.set(id, record);
+    return record;
+  }
+
+  updateBotCommand(
+    id: number,
+    updates: Partial<
+      Pick<
+        BotCommandRecord,
+        | 'command'
+        | 'description'
+        | 'action_type'
+        | 'action_value'
+        | 'reply_message'
+        | 'scope'
+        | 'is_active'
+        | 'sort_order'
+      >
+    >
+  ): BotCommandRecord | null {
+    const cmd = this.botCommands.get(id);
+    if (!cmd) return null;
+    if (updates.command !== undefined) {
+      const normalized = normalizeCommandName(updates.command);
+      if (normalized) cmd.command = normalized;
+    }
+    if (updates.description !== undefined && updates.description.trim()) {
+      cmd.description = updates.description.trim();
+    }
+    if (updates.action_type !== undefined) {
+      cmd.action_type = updates.action_type;
+    }
+    if (updates.action_value !== undefined && updates.action_value.trim()) {
+      cmd.action_value = updates.action_value.trim();
+    }
+    if (updates.reply_message !== undefined) {
+      cmd.reply_message = updates.reply_message?.trim() || null;
+    }
+    if (updates.scope === 'public' || updates.scope === 'admin') {
+      cmd.scope = updates.scope;
+    }
+    if (updates.is_active !== undefined) {
+      cmd.is_active = Boolean(updates.is_active);
+    }
+    if (updates.sort_order !== undefined && Number.isFinite(updates.sort_order)) {
+      cmd.sort_order = updates.sort_order;
+    }
+    return cmd;
+  }
+
+  toggleBotCommandActive(id: number): BotCommandRecord | null {
+    const cmd = this.botCommands.get(id);
+    if (!cmd) return null;
+    cmd.is_active = !cmd.is_active;
+    return cmd;
+  }
+
+  moveBotCommand(id: number, direction: 'up' | 'down'): BotCommandRecord[] {
+    const ordered = this.getBotCommands(true);
+    const idx = ordered.findIndex((c) => c.id === id);
+    if (idx === -1) return ordered;
+    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (swapIdx < 0 || swapIdx >= ordered.length) return ordered;
+
+    const current = ordered[idx];
+    const neighbor = ordered[swapIdx];
+    const tempSort = current.sort_order;
+    current.sort_order = neighbor.sort_order;
+    neighbor.sort_order = tempSort;
+
+    const reordered = this.getBotCommands(true);
+    reordered.forEach((c, i) => {
+      c.sort_order = (i + 1) * 10;
+    });
+    return reordered;
+  }
+
+  deleteBotCommand(id: number): boolean {
+    return this.botCommands.delete(id);
+  }
+
+  resetDefaultBotCommands(): BotCommandRecord[] {
+    this.seedDefaultBotCommands();
+    return this.getBotCommands(true);
   }
 }
 

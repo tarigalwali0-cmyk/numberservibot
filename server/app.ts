@@ -573,6 +573,24 @@ app.get('/api/admin/overview', (_req, res) => {
       japConfigured: smmClient.isConfigured(),
     },
     providerDirectory: listProviderDirectory(),
+    databaseSummary: db.getDatabaseSummary(),
+  });
+});
+
+app.get('/api/admin/database/status', (_req, res) => {
+  res.json({ ok: true, ...db.getDatabaseSummary() });
+});
+
+app.post('/api/admin/database/save', (_req, res) => {
+  const saved = db.saveAllToDatabase();
+  res.json({
+    ...saved,
+    categories: db.getAllCategoriesAdmin(),
+    services: db.getAllServicesAdmin(true),
+    botButtons: db.getBotButtons(true),
+    botCommands: db.getBotCommands(true),
+    defaultSystemButtons: db.getDefaultSystemButtonsConfig(),
+    settings: db.getAllSettings(),
   });
 });
 
@@ -844,13 +862,31 @@ app.post('/api/admin/bot-buttons', (req, res) => {
     res.status(400).json({ error: parentCheck.error });
     return;
   }
-  if (norm.target_type === 'service' && !db.getServiceById(Number(norm.target_value))) {
-    res.status(400).json({ error: 'الخدمة المحددة غير موجودة في قاعدة البيانات.' });
-    return;
+  if (norm.target_type === 'service') {
+    const targetSvc = db.getServiceById(Number(norm.target_value));
+    if (!targetSvc) {
+      res.status(400).json({ error: 'الخدمة المحددة غير موجودة في قاعدة البيانات.' });
+      return;
+    }
+    if (norm.is_active !== false) {
+      if (!targetSvc.is_active) {
+        db.updateService(targetSvc.id, { is_active: true });
+      }
+      const targetCat = db.getCategoryById(targetSvc.category_id);
+      if (targetCat && !targetCat.is_active) {
+        db.updateCategory(targetCat.id, { is_active: true });
+      }
+    }
   }
-  if (norm.target_type === 'category' && !db.getCategoryById(Number(norm.target_value))) {
-    res.status(400).json({ error: 'القسم المحدد غير موجود في قاعدة البيانات.' });
-    return;
+  if (norm.target_type === 'category') {
+    const targetCat = db.getCategoryById(Number(norm.target_value));
+    if (!targetCat) {
+      res.status(400).json({ error: 'القسم المحدد غير موجود في قاعدة البيانات.' });
+      return;
+    }
+    if (norm.is_active !== false && !targetCat.is_active) {
+      db.updateCategory(targetCat.id, { is_active: true });
+    }
   }
   if (norm.target_type === 'provider' && !getProviderDefinition(norm.target_value)) {
     res.status(400).json({ error: 'مزود الخدمة المحدد غير معروف.' });
@@ -858,7 +894,58 @@ app.post('/api/admin/bot-buttons', (req, res) => {
   }
 
   const created = db.addBotButton(norm);
-  res.status(201).json({ button: created, botButtons: db.getBotButtons(true) });
+  res.status(201).json({
+    button: created,
+    botButtons: db.getBotButtons(true),
+    services: db.getAllServicesAdmin(true),
+    categories: db.getAllCategoriesAdmin(),
+  });
+});
+
+app.post('/api/admin/bot-buttons/:id/link-services', (req, res) => {
+  const parentId = Number.parseInt(req.params.id, 10);
+  if (!Number.isFinite(parentId) || parentId <= 0) {
+    res.status(400).json({ error: 'معرف الزر الفرعي غير صالح.' });
+    return;
+  }
+  const body = (req.body ?? {}) as {
+    serviceIds?: unknown;
+    rowWidth?: string;
+    activateHiddenTargets?: boolean;
+    replyMessage?: string | null;
+  };
+  const serviceIds = Array.isArray(body.serviceIds)
+    ? body.serviceIds.map((v) => Number.parseInt(String(v), 10)).filter((n) => Number.isFinite(n) && n > 0)
+    : [];
+  if (serviceIds.length === 0) {
+    res.status(400).json({ error: 'يرجى تحديد خدمة واحدة على الأقل للربط.' });
+    return;
+  }
+  if (serviceIds.length > 50) {
+    res.status(400).json({ error: 'الحد الأقصى لربط الخدمات في الدفعة الواحدة هو 50 خدمة.' });
+    return;
+  }
+
+  const result = db.linkServicesToSubmenuButton(parentId, serviceIds, {
+    rowWidth: body.rowWidth === 'half' ? 'half' : 'full',
+    activateHiddenTargets: body.activateHiddenTargets !== false,
+    replyMessage: body.replyMessage ?? null,
+  });
+  if (!result.ok) {
+    res.status(400).json({ error: result.error || 'تعذر ربط الخدمات بالزر الفرعي.' });
+    return;
+  }
+
+  res.status(201).json({
+    ok: true,
+    addedButtons: result.addedButtons,
+    addedCount: result.addedButtons.length,
+    skippedServiceIds: result.skippedServiceIds,
+    activatedServiceIds: result.activatedServiceIds,
+    botButtons: db.getBotButtons(true),
+    services: db.getAllServicesAdmin(true),
+    categories: db.getAllCategoriesAdmin(),
+  });
 });
 
 app.post('/api/admin/bot-buttons/batch', (req, res) => {
@@ -992,13 +1079,31 @@ app.patch('/api/admin/bot-buttons/:id', (req, res) => {
     res.status(400).json({ error: parentCheck.error });
     return;
   }
-  if (norm.target_type === 'service' && !db.getServiceById(Number(norm.target_value))) {
-    res.status(400).json({ error: 'الخدمة المحددة غير موجودة.' });
-    return;
+  if (norm.target_type === 'service') {
+    const targetSvc = db.getServiceById(Number(norm.target_value));
+    if (!targetSvc) {
+      res.status(400).json({ error: 'الخدمة المحددة غير موجودة.' });
+      return;
+    }
+    if (norm.is_active !== false) {
+      if (!targetSvc.is_active) {
+        db.updateService(targetSvc.id, { is_active: true });
+      }
+      const targetCat = db.getCategoryById(targetSvc.category_id);
+      if (targetCat && !targetCat.is_active) {
+        db.updateCategory(targetCat.id, { is_active: true });
+      }
+    }
   }
-  if (norm.target_type === 'category' && !db.getCategoryById(Number(norm.target_value))) {
-    res.status(400).json({ error: 'القسم المحدد غير موجود.' });
-    return;
+  if (norm.target_type === 'category') {
+    const targetCat = db.getCategoryById(Number(norm.target_value));
+    if (!targetCat) {
+      res.status(400).json({ error: 'القسم المحدد غير موجود.' });
+      return;
+    }
+    if (norm.is_active !== false && !targetCat.is_active) {
+      db.updateCategory(targetCat.id, { is_active: true });
+    }
   }
   if (norm.target_type === 'provider' && !getProviderDefinition(norm.target_value)) {
     res.status(400).json({ error: 'مزود الخدمة المحدد غير معروف.' });

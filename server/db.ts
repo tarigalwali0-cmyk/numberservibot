@@ -13,6 +13,10 @@ import {
   type DailyPerformancePoint,
 } from '../src/utils/dailyMetrics.ts';
 import {
+  SqliteDatabasePersistence,
+  type PersistedDatabaseSnapshot,
+} from './dbPersistence.ts';
+import {
   DEFAULT_BOT_MENU_BUTTONS,
   findDuplicateAndOrphanBotButtons,
   type BotButtonRowWidth,
@@ -199,8 +203,153 @@ class InMemoryDatabase {
   private nextBotCommandId = 1;
   private nextDeferredCancelId = 1;
 
-  constructor() {
-    this.seedDefaults();
+  private persistence: SqliteDatabasePersistence;
+  private persistSuspended = false;
+
+  constructor(dbFilePath?: string | null) {
+    this.persistence = new SqliteDatabasePersistence(dbFilePath);
+    const snapshot = this.persistence.loadSnapshot();
+    if (snapshot) {
+      this.hydrateFromSnapshot(snapshot);
+    } else {
+      this.persistSuspended = true;
+      try {
+        this.seedDefaults();
+      } finally {
+        this.persistSuspended = false;
+      }
+      this.persist();
+    }
+  }
+
+  private buildSnapshot(): Omit<PersistedDatabaseSnapshot, 'lastSavedAt'> {
+    return {
+      users: Array.from(this.users.values()),
+      categories: Array.from(this.categories.values()),
+      services: Array.from(this.services.values()),
+      deposits: Array.from(this.deposits.values()),
+      orders: Array.from(this.orders.values()),
+      settings: Array.from(this.settings.entries()),
+      paymentMethods: structuredClone(this.paymentMethods),
+      requiredChannels: Array.from(this.requiredChannels.values()),
+      broadcastLogs: [...this.broadcastLogs],
+      providerOverrides: Array.from(this.providerOverrides.values()),
+      botButtons: Array.from(this.botButtons.values()),
+      botCommands: Array.from(this.botCommands.values()),
+      defaultSystemButtons: structuredClone(this.defaultSystemButtons),
+      deferredCancels: Array.from(this.deferredCancels.values()),
+      rejectedPhones: Array.from(this.rejectedPhones.values()),
+      counters: {
+        nextAccountId: this.nextAccountId,
+        nextCategoryId: this.nextCategoryId,
+        nextServiceId: this.nextServiceId,
+        nextDepositId: this.nextDepositId,
+        nextOrderId: this.nextOrderId,
+        nextChannelId: this.nextChannelId,
+        nextBroadcastId: this.nextBroadcastId,
+        nextBotButtonId: this.nextBotButtonId,
+        nextBotCommandId: this.nextBotCommandId,
+        nextDeferredCancelId: this.nextDeferredCancelId,
+      },
+    };
+  }
+
+  private hydrateFromSnapshot(snapshot: PersistedDatabaseSnapshot): void {
+    this.users = new Map(snapshot.users.map((u) => [u.telegram_id, u]));
+    this.categories = new Map(snapshot.categories.map((c) => [c.id, c]));
+    this.services = new Map(snapshot.services.map((s) => [s.id, s]));
+    this.deposits = new Map(snapshot.deposits.map((d) => [d.id, d]));
+    this.orders = new Map(snapshot.orders.map((o) => [o.id, o]));
+    this.settings = new Map(snapshot.settings);
+    this.paymentMethods =
+      Object.keys(snapshot.paymentMethods).length > 0
+        ? snapshot.paymentMethods
+        : structuredClone(DEFAULT_PAYMENT_METHODS);
+    this.requiredChannels = new Map(snapshot.requiredChannels.map((ch) => [ch.id, ch]));
+    this.broadcastLogs = [...snapshot.broadcastLogs];
+    this.providerOverrides = new Map(
+      snapshot.providerOverrides.map((ov) => [
+        this.providerOverrideKey(ov.provider, ov.itemId),
+        ov,
+      ])
+    );
+    this.botButtons = new Map(snapshot.botButtons.map((b) => [b.id, b]));
+    this.botCommands = new Map(snapshot.botCommands.map((c) => [c.id, c]));
+    this.defaultSystemButtons = snapshot.defaultSystemButtons;
+    this.deferredCancels = new Map(snapshot.deferredCancels.map((dc) => [dc.id, dc]));
+    this.rejectedPhones = new Set(snapshot.rejectedPhones);
+
+    this.nextAccountId = snapshot.counters.nextAccountId;
+    this.nextCategoryId = snapshot.counters.nextCategoryId;
+    this.nextServiceId = snapshot.counters.nextServiceId;
+    this.nextDepositId = snapshot.counters.nextDepositId;
+    this.nextOrderId = snapshot.counters.nextOrderId;
+    this.nextChannelId = snapshot.counters.nextChannelId;
+    this.nextBroadcastId = snapshot.counters.nextBroadcastId;
+    this.nextBotButtonId = snapshot.counters.nextBotButtonId;
+    this.nextBotCommandId = snapshot.counters.nextBotCommandId;
+    this.nextDeferredCancelId = snapshot.counters.nextDeferredCancelId;
+  }
+
+  private persist(): string {
+    if (this.persistSuspended) return new Date().toISOString();
+    return this.persistence.saveSnapshot(this.buildSnapshot());
+  }
+
+  getDatabaseSummary() {
+    const allButtons = Array.from(this.botButtons.values());
+    const rootButtons = allButtons.filter((b) => (b.parent_button_id ?? null) === null).length;
+    const childButtons = allButtons.filter((b) => (b.parent_button_id ?? null) !== null).length;
+    const submenus = allButtons.filter((b) => b.target_type === 'submenu').length;
+    const linkedServiceButtons = allButtons.filter((b) => b.target_type === 'service').length;
+    const activeServices = Array.from(this.services.values()).filter((s) => {
+      const cat = this.categories.get(s.category_id);
+      return Boolean(s.is_active && cat?.is_active);
+    }).length;
+
+    return {
+      persistent: this.persistence.isPersistent(),
+      dbPath: this.persistence.getDbPath(),
+      lastSavedAt: this.persistence.getLastSavedAt(),
+      counts: {
+        categories: this.categories.size,
+        services: this.services.size,
+        activeServices,
+        botButtons: allButtons.length,
+        rootButtons,
+        submenus,
+        childButtons,
+        linkedServiceButtons,
+        botCommands: this.botCommands.size,
+        users: this.users.size,
+        orders: this.orders.size,
+      },
+    };
+  }
+
+  saveAllToDatabase() {
+    // Ensure active service-linked buttons never silently break because parent category/service was inactive
+    for (const btn of this.botButtons.values()) {
+      if (!btn.is_active || btn.target_type !== 'service') continue;
+      const svcId = Number.parseInt(btn.target_value, 10);
+      if (!Number.isFinite(svcId)) continue;
+      const svc = this.services.get(svcId);
+      if (svc) {
+        if (!svc.is_active) svc.is_active = true;
+        const cat = this.categories.get(svc.category_id);
+        if (cat && !cat.is_active) cat.is_active = true;
+      }
+    }
+    const savedAt = this.persistence.saveSnapshot(this.buildSnapshot());
+    return {
+      ok: true,
+      savedAt,
+      ...this.getDatabaseSummary(),
+    };
+  }
+
+  closePersistence(): void {
+    this.persistence.close();
   }
 
   private seedDefaults() {
@@ -493,8 +642,16 @@ class InMemoryDatabase {
   ): UserRecord {
     const existing = this.users.get(telegramId);
     if (existing) {
-      existing.username = username || existing.username;
-      existing.first_name = firstName || existing.first_name;
+      let changed = false;
+      if (username && existing.username !== username) {
+        existing.username = username;
+        changed = true;
+      }
+      if (firstName && existing.first_name !== firstName) {
+        existing.first_name = firstName;
+        changed = true;
+      }
+      if (changed) this.persist();
       return existing;
     }
 
@@ -523,6 +680,7 @@ class InMemoryDatabase {
       }
     }
 
+    this.persist();
     return user;
   }
 
@@ -549,6 +707,7 @@ class InMemoryDatabase {
     const nextBalance = Number((user.balance + delta).toFixed(2));
     if (nextBalance < 0) return null;
     user.balance = nextBalance;
+    this.persist();
     return user;
   }
 
@@ -556,6 +715,7 @@ class InMemoryDatabase {
     const user = this.findUserByIdOrAccount(identifier);
     if (!user) return null;
     user.is_banned = !user.is_banned;
+    this.persist();
     return user;
   }
 
@@ -598,6 +758,7 @@ class InMemoryDatabase {
         description.trim() || 'اختر الخدمة المطلوبة لعرض التفاصيل وتأكيد الطلب:',
       is_active: true,
     });
+    this.persist();
     return id;
   }
 
@@ -619,6 +780,7 @@ class InMemoryDatabase {
     if (updates.is_active !== undefined) {
       cat.is_active = Boolean(updates.is_active);
     }
+    this.persist();
     return cat;
   }
 
@@ -626,6 +788,7 @@ class InMemoryDatabase {
     const cat = this.categories.get(id);
     if (!cat) return null;
     cat.is_active = !cat.is_active;
+    this.persist();
     return cat;
   }
 
@@ -647,6 +810,7 @@ class InMemoryDatabase {
         this.botButtons.delete(btnId);
       }
     }
+    this.persist();
     return true;
   }
 
@@ -738,6 +902,7 @@ class InMemoryDatabase {
       provider_name: providerName,
       is_active: true,
     });
+    this.persist();
     return id;
   }
 
@@ -745,6 +910,7 @@ class InMemoryDatabase {
     const svc = this.services.get(serviceId);
     if (!svc) return null;
     svc.price = Number(newPrice.toFixed(2));
+    this.persist();
     return svc;
   }
 
@@ -795,6 +961,7 @@ class InMemoryDatabase {
     if (updates.api_service_id !== undefined) {
       svc.api_service_id = updates.api_service_id?.trim() || null;
     }
+    this.persist();
     return svc;
   }
 
@@ -802,6 +969,7 @@ class InMemoryDatabase {
     const svc = this.services.get(serviceId);
     if (!svc) return null;
     svc.is_active = !svc.is_active;
+    this.persist();
     return svc;
   }
 
@@ -813,6 +981,7 @@ class InMemoryDatabase {
           this.botButtons.delete(btnId);
         }
       }
+      this.persist();
     }
     return deleted;
   }
@@ -840,6 +1009,7 @@ class InMemoryDatabase {
       created_at: new Date().toISOString(),
     };
     this.deposits.set(id, deposit);
+    this.persist();
     return deposit;
   }
 
@@ -861,6 +1031,7 @@ class InMemoryDatabase {
     if (user) {
       user.balance = Number((user.balance + dep.amount).toFixed(2));
     }
+    this.persist();
     return dep;
   }
 
@@ -868,6 +1039,7 @@ class InMemoryDatabase {
     const dep = this.deposits.get(depositId);
     if (!dep || dep.status !== 'pending') return null;
     dep.status = 'rejected';
+    this.persist();
     return dep;
   }
 
@@ -913,6 +1085,7 @@ class InMemoryDatabase {
     }
 
     this.providerOverrides.set(key, existing);
+    this.persist();
     return existing;
   }
 
@@ -983,6 +1156,7 @@ class InMemoryDatabase {
     if (order.phone_number) {
       this.recordRejectedPhone(order.phone_number);
     }
+    this.persist();
     return order;
   }
 
@@ -992,8 +1166,9 @@ class InMemoryDatabase {
 
   recordRejectedPhone(phone: string | null | undefined): void {
     const digits = this.normalizeDigits(phone);
-    if (digits.length >= 6) {
+    if (digits.length >= 6 && !this.rejectedPhones.has(digits)) {
       this.rejectedPhones.add(digits);
+      this.persist();
     }
   }
 
@@ -1046,6 +1221,7 @@ class InMemoryDatabase {
     order.last_number_assigned_at = new Date().toISOString();
     order.pending_auto_replace = false;
     order.auto_replace_reason = reason ?? null;
+    this.persist();
     return order;
   }
 
@@ -1058,6 +1234,7 @@ class InMemoryDatabase {
     if (!order || order.status !== 'processing') return null;
     order.pending_auto_replace = pending;
     order.auto_replace_reason = pending ? (reason ?? 'banned') : null;
+    this.persist();
     return order;
   }
 
@@ -1071,6 +1248,7 @@ class InMemoryDatabase {
     const order = this.orders.get(orderId);
     if (!order) return null;
     order.status = status;
+    this.persist();
     return order;
   }
 
@@ -1085,6 +1263,7 @@ class InMemoryDatabase {
     order.channel_notified = notified;
     order.channel_message = message;
     order.channel_notification_error = error;
+    this.persist();
     return order;
   }
 
@@ -1118,6 +1297,7 @@ class InMemoryDatabase {
     if (!order) return null;
     order.sms_code = code;
     order.status = 'completed';
+    this.persist();
     return order;
   }
 
@@ -1134,6 +1314,7 @@ class InMemoryDatabase {
     if (user) {
       user.balance = Number((user.balance + order.cost).toFixed(2));
     }
+    this.persist();
     return order;
   }
 
@@ -1177,6 +1358,7 @@ class InMemoryDatabase {
 
   setSetting(key: string, value: string): void {
     this.settings.set(key, value);
+    this.persist();
   }
 
   getAllSettings(): Record<string, string> {
@@ -1194,6 +1376,7 @@ class InMemoryDatabase {
     if (title && title.trim()) {
       existing.title = title.trim();
     }
+    this.persist();
     return existing;
   }
 
@@ -1212,6 +1395,7 @@ class InMemoryDatabase {
       is_active: true,
     };
     this.requiredChannels.set(id, record);
+    this.persist();
     return record;
   }
 
@@ -1219,6 +1403,7 @@ class InMemoryDatabase {
     const chan = this.requiredChannels.get(id);
     if (!chan || !chan.is_active) return false;
     chan.is_active = false;
+    this.persist();
     return true;
   }
 
@@ -1232,6 +1417,7 @@ class InMemoryDatabase {
       created_at: new Date().toISOString(),
     };
     this.broadcastLogs.unshift(log);
+    this.persist();
     return log;
   }
 
@@ -1308,6 +1494,7 @@ class InMemoryDatabase {
       created_at: new Date().toISOString(),
     };
     this.botButtons.set(id, record);
+    this.persist();
     return record;
   }
 
@@ -1335,6 +1522,7 @@ class InMemoryDatabase {
         btn.is_active = value !== '0';
       }
     }
+    this.persist();
   }
 
   updateBotButton(
@@ -1380,6 +1568,7 @@ class InMemoryDatabase {
       btn.sort_order = updates.sort_order;
     }
     this.syncBotButtonToSectionSettings(btn);
+    this.persist();
     return btn;
   }
 
@@ -1388,6 +1577,7 @@ class InMemoryDatabase {
     if (!btn) return null;
     btn.is_active = !btn.is_active;
     this.syncBotButtonToSectionSettings(btn);
+    this.persist();
     return btn;
   }
 
@@ -1398,6 +1588,7 @@ class InMemoryDatabase {
         this.syncBotButtonToSectionSettings(btn);
       }
     }
+    this.persist();
     return this.getBotButtons(true);
   }
 
@@ -1425,6 +1616,7 @@ class InMemoryDatabase {
       const prevSlot = i > 0 ? reorderedSiblings[i - 1].sort_order : -Infinity;
       b.sort_order = slot <= prevSlot ? prevSlot + 10 : slot;
     });
+    this.persist();
     return this.getBotButtons(true);
   }
 
@@ -1444,7 +1636,117 @@ class InMemoryDatabase {
     for (const delId of toDelete) {
       this.botButtons.delete(delId);
     }
+    this.persist();
     return true;
+  }
+
+  linkServicesToSubmenuButton(
+    parentButtonId: number,
+    serviceIds: number[],
+    opts?: {
+      rowWidth?: BotButtonRowWidth;
+      activateHiddenTargets?: boolean;
+      replyMessage?: string | null;
+    }
+  ): {
+    ok: boolean;
+    addedButtons: BotMenuButtonRecord[];
+    skippedServiceIds: number[];
+    activatedServiceIds: number[];
+    error?: string;
+  } {
+    const parent = this.botButtons.get(parentButtonId);
+    if (!parent) {
+      return {
+        ok: false,
+        addedButtons: [],
+        skippedServiceIds: [],
+        activatedServiceIds: [],
+        error: 'الزر الفرعي أو الأب المحدد غير موجود.',
+      };
+    }
+    if (parent.is_system || parent.target_type === 'url' || parent.target_type === 'builtin') {
+      return {
+        ok: false,
+        addedButtons: [],
+        skippedServiceIds: [],
+        activatedServiceIds: [],
+        error: 'لا يمكن ربط خدمات داخل هذا النوع من الأزرار.',
+      };
+    }
+
+    const rowWidth: BotButtonRowWidth = opts?.rowWidth === 'half' ? 'half' : 'full';
+    const activateHidden = opts?.activateHiddenTargets !== false;
+
+    this.persistSuspended = true;
+    const addedButtons: BotMenuButtonRecord[] = [];
+    const skippedServiceIds: number[] = [];
+    const activatedServiceIds: number[] = [];
+
+    try {
+      if (parent.target_type !== 'submenu') {
+        const prompt =
+          parent.reply_message?.trim() ||
+          (parent.target_type === 'text' ? parent.target_value.trim() : '') ||
+          'اختر الخدمة المطلوبة من الأسفل:';
+        parent.target_type = 'submenu';
+        parent.target_value = prompt;
+        parent.reply_message = prompt;
+      }
+
+      const existingLinkedIds = new Set(
+        this.getBotButtonsByParent(parentButtonId, true)
+          .filter((b) => b.target_type === 'service')
+          .map((b) => b.target_value.trim())
+      );
+
+      for (const rawId of serviceIds) {
+        const svcId = Number(rawId);
+        if (!Number.isFinite(svcId) || svcId <= 0) continue;
+        const svc = this.services.get(svcId);
+        if (!svc) {
+          skippedServiceIds.push(svcId);
+          continue;
+        }
+        const cat = this.categories.get(svc.category_id);
+        if (activateHidden) {
+          if (!svc.is_active) {
+            svc.is_active = true;
+            activatedServiceIds.push(svc.id);
+          }
+          if (cat && !cat.is_active) {
+            cat.is_active = true;
+          }
+        }
+        if (existingLinkedIds.has(String(svc.id))) {
+          skippedServiceIds.push(svc.id);
+          continue;
+        }
+        const iconPrefix = cat?.icon ? `${cat.icon} ` : '🏷️ ';
+        const btnLabel = `${iconPrefix}${svc.name}`.trim().slice(0, 64);
+        const created = this.addBotButton({
+          label: btnLabel,
+          target_type: 'service',
+          target_value: String(svc.id),
+          reply_message: opts?.replyMessage?.trim() || svc.reply_message || null,
+          parent_button_id: parentButtonId,
+          row_width: rowWidth,
+          is_active: true,
+        });
+        existingLinkedIds.add(String(svc.id));
+        addedButtons.push(created);
+      }
+    } finally {
+      this.persistSuspended = false;
+    }
+
+    this.persist();
+    return {
+      ok: true,
+      addedButtons,
+      skippedServiceIds,
+      activatedServiceIds,
+    };
   }
 
   cleanupDuplicateAndOrphanBotButtons(): {
@@ -1467,6 +1769,7 @@ class InMemoryDatabase {
     normalized.forEach((b, i) => {
       b.sort_order = (i + 1) * 10;
     });
+    this.persist();
     return {
       removedDuplicates: plan.duplicateIds.length,
       removedOrphans: plan.orphanIds.length,
@@ -1477,6 +1780,7 @@ class InMemoryDatabase {
   clearAllBotButtons(): { deletedCount: number; botButtons: BotMenuButtonRecord[] } {
     const deletedCount = this.botButtons.size;
     this.botButtons.clear();
+    this.persist();
     return {
       deletedCount,
       botButtons: [],
@@ -1489,6 +1793,7 @@ class InMemoryDatabase {
     this.settings.set('show_jap_section', '1');
     this.settings.set('herosms_section_label', '📱 جميع برمجيات Hero-SMS');
     this.settings.set('jap_section_label', '🚀 جميع خدمات JAP');
+    this.persist();
     return this.getBotButtons(true);
   }
 
@@ -1522,11 +1827,13 @@ class InMemoryDatabase {
     if (patch.is_active !== undefined) {
       item.is_active = Boolean(patch.is_active);
     }
+    this.persist();
     return this.getDefaultSystemButtonsConfig();
   }
 
   resetDefaultSystemButtonsConfig(): DefaultSystemButtonsConfig {
     this.defaultSystemButtons = createDefaultSystemButtonsConfig();
+    this.persist();
     return this.getDefaultSystemButtonsConfig();
   }
 
@@ -1594,6 +1901,7 @@ class InMemoryDatabase {
         this.deferredCancels.delete(old.id);
       }
     }
+    this.persist();
     return record;
   }
 
@@ -1629,6 +1937,7 @@ class InMemoryDatabase {
     const job = this.deferredCancels.get(id);
     if (!job) return null;
     Object.assign(job, patch);
+    this.persist();
     return job;
   }
 
@@ -1683,6 +1992,7 @@ class InMemoryDatabase {
       existing.reply_message = params.reply_message?.trim() || null;
       if (params.scope) existing.scope = params.scope;
       if (params.is_active !== undefined) existing.is_active = Boolean(params.is_active);
+      this.persist();
       return existing;
     }
 
@@ -1703,6 +2013,7 @@ class InMemoryDatabase {
       created_at: new Date().toISOString(),
     };
     this.botCommands.set(id, record);
+    this.persist();
     return record;
   }
 
@@ -1749,6 +2060,7 @@ class InMemoryDatabase {
     if (updates.sort_order !== undefined && Number.isFinite(updates.sort_order)) {
       cmd.sort_order = updates.sort_order;
     }
+    this.persist();
     return cmd;
   }
 
@@ -1756,6 +2068,7 @@ class InMemoryDatabase {
     const cmd = this.botCommands.get(id);
     if (!cmd) return null;
     cmd.is_active = !cmd.is_active;
+    this.persist();
     return cmd;
   }
 
@@ -1776,17 +2089,25 @@ class InMemoryDatabase {
     reordered.forEach((c, i) => {
       c.sort_order = (i + 1) * 10;
     });
+    this.persist();
     return reordered;
   }
 
   deleteBotCommand(id: number): boolean {
-    return this.botCommands.delete(id);
+    const deleted = this.botCommands.delete(id);
+    if (deleted) this.persist();
+    return deleted;
   }
 
   resetDefaultBotCommands(): BotCommandRecord[] {
     this.seedDefaultBotCommands();
+    this.persist();
     return this.getBotCommands(true);
   }
+}
+
+export function createDatabaseInstance(dbFilePath?: string | null): InMemoryDatabase {
+  return new InMemoryDatabase(dbFilePath);
 }
 
 export const db = new InMemoryDatabase();

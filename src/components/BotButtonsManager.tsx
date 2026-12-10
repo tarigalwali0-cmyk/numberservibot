@@ -158,6 +158,16 @@ export const BotButtonsManager: React.FC<Props> = ({
   });
   const [busyId, setBusyId] = useState<number | null>(null);
 
+  // Batch service linking & database save state
+  const [savingAllDatabase, setSavingAllDatabase] = useState(false);
+  const [lastSavedSummary, setLastSavedSummary] = useState<string | null>(null);
+  const [showBatchLinkPanel, setShowBatchLinkPanel] = useState(false);
+  const [batchServiceSearch, setBatchServiceSearch] = useState('');
+  const [batchCategoryFilter, setBatchCategoryFilter] = useState<string>('all');
+  const [batchSelectedServiceIds, setBatchSelectedServiceIds] = useState<number[]>([]);
+  const [batchRowWidth, setBatchRowWidth] = useState<BotButtonRowWidth>('full');
+  const [linkingBatchServices, setLinkingBatchServices] = useState(false);
+
   const buttonMap = useMemo(() => new Map(buttons.map((b) => [b.id, b])), [buttons]);
 
   const activeParentButton = useMemo(
@@ -191,6 +201,8 @@ export const BotButtonsManager: React.FC<Props> = ({
     setActiveParentId(nextParentId);
     setEditingId(null);
     setShowAllLevelsInList(false);
+    setShowBatchLinkPanel(false);
+    setBatchSelectedServiceIds([]);
     if (nextParentId != null) {
       const target = buttonMap.get(nextParentId);
       setParentPromptDraft(target?.reply_message || target?.target_value || DEFAULT_SUBMENU_PROMPT_TEXT);
@@ -644,11 +656,150 @@ export const BotButtonsManager: React.FC<Props> = ({
     }
   };
 
+  const alreadyLinkedServiceIdsInCurrentParent = useMemo(() => {
+    if (!activeParentButton) return new Set<number>();
+    const set = new Set<number>();
+    for (const btn of buttons) {
+      if ((btn.parent_button_id ?? null) === activeParentButton.id && btn.target_type === 'service') {
+        const sid = Number.parseInt(btn.target_value, 10);
+        if (Number.isFinite(sid) && sid > 0) set.add(sid);
+      }
+    }
+    return set;
+  }, [buttons, activeParentButton]);
+
+  const batchFilteredServices = useMemo(() => {
+    const q = batchServiceSearch.trim().toLowerCase();
+    return services.filter((s) => {
+      if (batchCategoryFilter !== 'all' && String(s.category_id) !== batchCategoryFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        (s.provider_name || '').toLowerCase().includes(q) ||
+        (s.category_name || '').toLowerCase().includes(q) ||
+        (s.api_service_id || '').toLowerCase().includes(q)
+      );
+    });
+  }, [services, batchCategoryFilter, batchServiceSearch]);
+
+  const handleSaveAllToDatabase = async () => {
+    setSavingAllDatabase(true);
+    try {
+      // Flush pending submenu prompt edit if changed
+      if (activeParentButton) {
+        const cleanPrompt = parentPromptDraft.trim() || DEFAULT_SUBMENU_PROMPT_TEXT;
+        const currentPrompt =
+          activeParentButton.reply_message?.trim() || activeParentButton.target_value?.trim() || '';
+        if (cleanPrompt !== currentPrompt) {
+          await api.updateBotButton(activeParentButton.id, {
+            target_type: 'submenu',
+            target_value: cleanPrompt,
+            reply_message: cleanPrompt,
+          });
+        }
+      }
+
+      // Flush open inline edit card if user clicked Save All directly
+      if (editingId != null && editDraft.label.trim()) {
+        const valToSave =
+          editDraft.target_type === 'submenu'
+            ? editDraft.target_value.trim() || DEFAULT_SUBMENU_PROMPT_TEXT
+            : editDraft.target_value;
+        await api.updateBotButton(editingId, {
+          label: editDraft.label.trim(),
+          target_type: editDraft.target_type,
+          target_value: valToSave,
+          reply_message:
+            editDraft.target_type === 'submenu'
+              ? valToSave
+              : editDraft.target_type === 'service' ||
+                  editDraft.target_type === 'category' ||
+                  editDraft.target_type === 'builtin'
+                ? editDraft.reply_message.trim() || null
+                : null,
+          parent_button_id: editDraft.parent_button_id,
+          row_width: editDraft.row_width,
+        });
+        setEditingId(null);
+      }
+
+      const res = await api.saveDatabaseState();
+      await onRefresh();
+      const summaryText = `تم حفظ ${res.counts.botButtons} زر (${res.counts.childButtons} زر فرعي و ${res.counts.linkedServiceButtons} رابط خدمة) و ${res.counts.activeServices} خدمة مفعلة في قاعدة البيانات بنجاح.`;
+      setLastSavedSummary(summaryText);
+      onNotify(summaryText, 'success', {
+        title: 'تم الحفظ في قاعدة البيانات',
+      });
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'تعذر حفظ التعديلات في قاعدة البيانات.',
+        'error'
+      );
+    } finally {
+      setSavingAllDatabase(false);
+    }
+  };
+
+  const handleBatchLinkServicesToSubmenu = async () => {
+    if (!activeParentButton || batchSelectedServiceIds.length === 0) {
+      onNotify('يرجى تحديد خدمة واحدة على الأقل لربطها بالزر الفرعي.', 'warning');
+      return;
+    }
+    setLinkingBatchServices(true);
+    try {
+      const res = await api.linkServicesToSubmenu(activeParentButton.id, {
+        serviceIds: batchSelectedServiceIds,
+        rowWidth: batchRowWidth,
+        activateHiddenTargets: true,
+      });
+      await api.saveDatabaseState();
+      await onRefresh();
+      setBatchSelectedServiceIds([]);
+      setShowBatchLinkPanel(false);
+      setPreviewCallback(`submenu_btn_${activeParentButton.id}`);
+      onNotify(
+        res.addedCount > 0
+          ? `تم ربط وحفظ ${res.addedCount} خدمة داخل «${activeParentButton.label}» في قاعدة البيانات بنجاح!`
+          : 'الخدمات المحددة مربوطة بالفعل داخل هذا الزر.',
+        res.addedCount > 0 ? 'success' : 'info',
+        { title: 'ربط الخدمات بالزر الفرعي' }
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر ربط الخدمات المحددة.', 'error');
+    } finally {
+      setLinkingBatchServices(false);
+    }
+  };
+
   const supportsCustomReply =
     targetType === 'service' || targetType === 'category' || targetType === 'builtin';
 
   return (
     <div className="space-y-6">
+      {/* Persistent Save-All Action Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-3.5">
+        <div className="space-y-0.5">
+          <div className="text-sm font-bold text-white">
+            حفظ جميع الأزرار والخدمات المربوطة في قاعدة البيانات
+          </div>
+          <p className="text-xs text-slate-300">
+            {lastSavedSummary ||
+              `تُحفظ التعديلات تلقائياً — ويمكنك الضغط هنا لتأكيد حفظ جميع الأزرار (${buttons.length}) والخدمات المربوطة وتفعيلها فوراً.`}
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={savingAllDatabase}
+          onClick={() => void handleSaveAllToDatabase()}
+          className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50 whitespace-nowrap"
+        >
+          <Save className="h-4 w-4" />
+          {savingAllDatabase ? 'جاري الحفظ...' : 'حفظ جميع التعديلات في قاعدة البيانات'}
+        </button>
+      </div>
+
       {/* Nested Sub-Menu Level & Breadcrumb Bar */}
       <div
         className={`rounded-2xl border p-4 space-y-3 ${
@@ -696,6 +847,18 @@ export const BotButtonsManager: React.FC<Props> = ({
 
           {activeParentButton ? (
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowBatchLinkPanel((prev) => !prev)}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
+                  showBatchLinkPanel
+                    ? 'border-emerald-400 bg-emerald-500 text-slate-950'
+                    : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                }`}
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                {showBatchLinkPanel ? 'إغلاق ربط الخدمات المتعدد' : 'ربط خدمات متعددة بالداخل'}
+              </button>
               <button
                 type="button"
                 disabled={populatingPresets}
@@ -748,6 +911,122 @@ export const BotButtonsManager: React.FC<Props> = ({
               >
                 <Save className="h-3.5 w-3.5" />
                 {savingParentPrompt ? 'جاري الحفظ...' : 'حفظ نص الترحيب'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {activeParentButton && showBatchLinkPanel && (
+          <div className="space-y-3 border-t border-emerald-500/25 pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-emerald-300">
+                  اختر الخدمات المضافة لربطها كأزرار فرعية داخل «{activeParentButton.label}» وحفظها فوراً
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  سيتم تفعيل الخدمات المختارة وقسمها تلقائياً لضمان عملها فوراً داخل بوت التلجرام.
+                </div>
+              </div>
+              <span className="text-xs font-bold text-sky-300">
+                المحدد: {batchSelectedServiceIds.length} خدمة
+              </span>
+            </div>
+
+            <div className="grid gap-2 sm:grid-cols-12">
+              <div className="relative sm:col-span-5">
+                <Search className="pointer-events-none absolute right-3 top-2.5 h-3.5 w-3.5 text-slate-500" />
+                <input
+                  type="text"
+                  value={batchServiceSearch}
+                  onChange={(e) => setBatchServiceSearch(e.target.value)}
+                  placeholder="ابحث عن خدمة مضافة أو مستوردة..."
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pr-8 pl-3 text-xs text-white placeholder:text-slate-500"
+                />
+              </div>
+              <select
+                value={batchCategoryFilter}
+                onChange={(e) => setBatchCategoryFilter(e.target.value)}
+                className="sm:col-span-4 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              >
+                <option value="all">كل الأقسام ({categories.length})</option>
+                {categories.map((c) => (
+                  <option key={c.id} value={String(c.id)}>
+                    {c.icon} {c.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={batchRowWidth}
+                onChange={(e) => setBatchRowWidth(e.target.value as BotButtonRowWidth)}
+                className="sm:col-span-3 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              >
+                <option value="full">تخطيط: عرض كامل</option>
+                <option value="half">تخطيط: نصف صف</option>
+              </select>
+            </div>
+
+            <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950 p-2 space-y-1">
+              {batchFilteredServices.length === 0 ? (
+                <div className="py-4 text-center text-xs text-slate-500">
+                  لا توجد خدمات مطابقة للبحث الحالي.
+                </div>
+              ) : (
+                batchFilteredServices.map((svc) => {
+                  const alreadyLinked = alreadyLinkedServiceIdsInCurrentParent.has(svc.id);
+                  const isChecked = batchSelectedServiceIds.includes(svc.id);
+                  return (
+                    <label
+                      key={svc.id}
+                      className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs transition ${
+                        alreadyLinked
+                          ? 'bg-slate-900/60 text-slate-500'
+                          : isChecked
+                            ? 'bg-emerald-500/15 text-emerald-100 cursor-pointer'
+                            : 'hover:bg-slate-900 text-slate-200 cursor-pointer'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <input
+                          type="checkbox"
+                          disabled={alreadyLinked}
+                          checked={alreadyLinked || isChecked}
+                          onChange={(e) => {
+                            if (alreadyLinked) return;
+                            setBatchSelectedServiceIds((prev) =>
+                              e.target.checked
+                                ? [...prev, svc.id]
+                                : prev.filter((id) => id !== svc.id)
+                            );
+                          }}
+                          className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-emerald-500"
+                        />
+                        <span className="truncate font-semibold">
+                          {svc.category_icon ? `${svc.category_icon} ` : ''}
+                          {svc.name}
+                        </span>
+                      </span>
+                      <span className="shrink-0 font-mono text-[11px] text-slate-400">
+                        {alreadyLinked
+                          ? 'مربوط بالفعل'
+                          : `$${svc.price.toFixed(2)}${svc.provider_name ? ` • ${svc.provider_name}` : ''}`}
+                      </span>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={linkingBatchServices || batchSelectedServiceIds.length === 0}
+                onClick={() => void handleBatchLinkServicesToSubmenu()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {linkingBatchServices
+                  ? 'جاري الربط والحفظ...'
+                  : `ربط وحفظ ${batchSelectedServiceIds.length} خدمة في قاعدة البيانات`}
               </button>
             </div>
           </div>

@@ -1517,16 +1517,16 @@ class TelegramBotBridge {
     }
     if (callbackId) await this.answerCallback(callbackId);
     const linkedProvider = resolveProviderForService(svc);
-    const matchedSvcBtn = db
-      .getBotButtons()
-      .find(
-        (b) =>
-          b.is_active &&
-          b.target_type === 'service' &&
-          b.target_value.trim() === String(svcId) &&
-          Boolean(b.reply_message?.trim())
-      );
-    const customTemplate = matchedSvcBtn?.reply_message?.trim() || svc.reply_message?.trim() || null;
+    const activeSvcButtons = db
+      .getBotButtons(false)
+      .filter((b) => b.target_type === 'service' && b.target_value.trim() === String(svcId));
+    const matchedReplyBtn = activeSvcButtons.find((b) => Boolean(b.reply_message?.trim()));
+    const matchedSubmenuChildBtn = activeSvcButtons.find((b) => b.parent_button_id != null);
+    const parentSubmenuBtn =
+      matchedSubmenuChildBtn?.parent_button_id != null
+        ? db.getBotButtonById(matchedSubmenuChildBtn.parent_button_id)
+        : null;
+    const customTemplate = matchedReplyBtn?.reply_message?.trim() || svc.reply_message?.trim() || null;
     const renderedCustomReply = customTemplate
       ? renderServiceReplyMessage(customTemplate, {
           serviceName: svc.name,
@@ -1555,6 +1555,14 @@ class TelegramBotBridge {
         text += 'اضغط على «تأكيد وطلب الخدمة الآن» للمتابعة.';
         kb.push([{ text: '⚡ تأكيد وطلب الخدمة الآن', callback_data: `order_start_${svc.id}` }]);
       }
+      if (parentSubmenuBtn && parentSubmenuBtn.is_active) {
+        kb.push([
+          {
+            text: `⬅️ رجوع إلى ${parentSubmenuBtn.label.slice(0, 28)}`,
+            callback_data: `submenu_btn_${parentSubmenuBtn.id}`,
+          },
+        ]);
+      }
       kb.push([{ text: '🔙 العودة للخدمات', callback_data: `cat_${svc.category_id}` }]);
       await this.sendOrEdit(chatId, msgId, text, kb);
       return;
@@ -1581,6 +1589,14 @@ class TelegramBotBridge {
     } else {
       text += 'اضغط على «تأكيد وطلب الخدمة» للمتابعة.';
       kb.push([{ text: '⚡ تأكيد وطلب الخدمة الآن', callback_data: `order_start_${svc.id}` }]);
+    }
+    if (parentSubmenuBtn && parentSubmenuBtn.is_active) {
+      kb.push([
+        {
+          text: `⬅️ رجوع إلى ${parentSubmenuBtn.label.slice(0, 28)}`,
+          callback_data: `submenu_btn_${parentSubmenuBtn.id}`,
+        },
+      ]);
     }
     kb.push([{ text: '🔙 العودة للخدمات', callback_data: `cat_${svc.category_id}` }]);
     await this.sendOrEdit(chatId, msgId, text, kb, 'Markdown');

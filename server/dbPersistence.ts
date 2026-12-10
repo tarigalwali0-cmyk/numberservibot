@@ -1,0 +1,744 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { PaymentMethod } from './config.ts';
+import type {
+  BotCommandRecord,
+  BotMenuButtonRecord,
+  BroadcastLogRecord,
+  CategoryRecord,
+  DefaultSystemButtonsConfig,
+  DeferredCancelRecord,
+  DepositRecord,
+  OrderRecord,
+  ProviderItemOverride,
+  RequiredChannelRecord,
+  ServiceRecord,
+  UserRecord,
+} from './db.ts';
+
+export interface PersistedDatabaseSnapshot {
+  users: UserRecord[];
+  categories: CategoryRecord[];
+  services: ServiceRecord[];
+  deposits: DepositRecord[];
+  orders: OrderRecord[];
+  settings: Array<[string, string]>;
+  paymentMethods: Record<string, PaymentMethod>;
+  requiredChannels: RequiredChannelRecord[];
+  broadcastLogs: BroadcastLogRecord[];
+  providerOverrides: ProviderItemOverride[];
+  botButtons: BotMenuButtonRecord[];
+  botCommands: BotCommandRecord[];
+  defaultSystemButtons: DefaultSystemButtonsConfig;
+  deferredCancels: DeferredCancelRecord[];
+  rejectedPhones: string[];
+  counters: {
+    nextAccountId: number;
+    nextCategoryId: number;
+    nextServiceId: number;
+    nextDepositId: number;
+    nextOrderId: number;
+    nextChannelId: number;
+    nextBroadcastId: number;
+    nextBotButtonId: number;
+    nextBotCommandId: number;
+    nextDeferredCancelId: number;
+  };
+  lastSavedAt: string;
+}
+
+export function resolveDefaultDbPath(explicitPath?: string | null): string | null {
+  if (explicitPath === null) return null;
+  if (typeof explicitPath === 'string' && explicitPath.trim()) {
+    return explicitPath.trim() === ':memory:' ? null : explicitPath.trim();
+  }
+  const envPath = (process.env.BOT_DB_PATH ?? '').trim();
+  if (envPath) {
+    return envPath === ':memory:' ? null : envPath;
+  }
+  if (process.env.NODE_ENV === 'test' || process.env.NODE_TEST_CONTEXT) {
+    return null;
+  }
+  return path.join(process.cwd(), 'data', 'number-servi-bot.db');
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export class SqliteDatabasePersistence {
+  private sqlite: DatabaseSync | null = null;
+  private resolvedPath: string | null = null;
+  private lastSavedAt: string | null = null;
+
+  constructor(requestedPath?: string | null) {
+    const target = resolveDefaultDbPath(requestedPath);
+    if (!target) return;
+    this.openWithFallback(target);
+  }
+
+  private openWithFallback(primaryPath: string): void {
+    const candidates = [primaryPath];
+    const tmpFallback = path.join('/tmp', path.basename(primaryPath));
+    if (primaryPath !== tmpFallback) {
+      candidates.push(tmpFallback);
+    }
+
+    for (const candidate of candidates) {
+      try {
+        const dir = path.dirname(candidate);
+        fs.mkdirSync(dir, { recursive: true });
+        const dbConn = new DatabaseSync(candidate);
+        dbConn.exec('PRAGMA journal_mode = WAL;');
+        dbConn.exec('PRAGMA synchronous = NORMAL;');
+        this.initSchema(dbConn);
+        this.sqlite = dbConn;
+        this.resolvedPath = candidate;
+        return;
+      } catch (err) {
+        console.warn(`[SQLite] Could not open ${candidate}:`, err instanceof Error ? err.message : err);
+      }
+    }
+    this.sqlite = null;
+    this.resolvedPath = null;
+  }
+
+  private initSchema(conn: DatabaseSync): void {
+    conn.exec(`
+      CREATE TABLE IF NOT EXISTS meta_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS users (
+        telegram_id INTEGER PRIMARY KEY,
+        account_id INTEGER NOT NULL,
+        username TEXT NOT NULL,
+        first_name TEXT NOT NULL,
+        balance REAL NOT NULL,
+        referred_by INTEGER,
+        is_banned INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS categories (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        icon TEXT NOT NULL,
+        description TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1
+      );
+
+      CREATE TABLE IF NOT EXISTS services (
+        id INTEGER PRIMARY KEY,
+        category_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        reply_message TEXT,
+        price REAL NOT NULL,
+        min_amount INTEGER NOT NULL,
+        max_amount INTEGER NOT NULL,
+        api_type TEXT NOT NULL,
+        api_service_id TEXT,
+        provider_name TEXT,
+        is_active INTEGER NOT NULL DEFAULT 1
+      );
+
+      CREATE TABLE IF NOT EXISTS deposits (
+        id INTEGER PRIMARY KEY,
+        payload_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS orders (
+        id INTEGER PRIMARY KEY,
+        payload_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS payment_methods (
+        key TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        details TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS required_channels (
+        id INTEGER PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        invite_link TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1
+      );
+
+      CREATE TABLE IF NOT EXISTS broadcast_logs (
+        id INTEGER PRIMARY KEY,
+        message TEXT NOT NULL,
+        recipients_count INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS provider_overrides (
+        override_key TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        custom_name TEXT,
+        custom_price REAL,
+        is_disabled INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS bot_buttons (
+        id INTEGER PRIMARY KEY,
+        label TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_value TEXT NOT NULL,
+        reply_message TEXT,
+        parent_button_id INTEGER,
+        row_width TEXT NOT NULL,
+        sort_order INTEGER NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        is_system INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS bot_commands (
+        id INTEGER PRIMARY KEY,
+        command TEXT NOT NULL,
+        description TEXT NOT NULL,
+        action_type TEXT NOT NULL,
+        action_value TEXT NOT NULL,
+        reply_message TEXT,
+        scope TEXT NOT NULL,
+        sort_order INTEGER NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        is_system INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS deferred_cancels (
+        id INTEGER PRIMARY KEY,
+        payload_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS rejected_phones (
+        phone TEXT PRIMARY KEY
+      );
+    `);
+  }
+
+  isPersistent(): boolean {
+    return this.sqlite !== null;
+  }
+
+  getDbPath(): string | null {
+    return this.resolvedPath;
+  }
+
+  getLastSavedAt(): string | null {
+    return this.lastSavedAt;
+  }
+
+  hasInitializedData(): boolean {
+    if (!this.sqlite) return false;
+    const row = this.sqlite
+      .prepare(`SELECT value FROM meta_state WHERE key = 'schema_initialized'`)
+      .get() as { value?: string } | undefined;
+    return row?.value === '1';
+  }
+
+  loadSnapshot(): PersistedDatabaseSnapshot | null {
+    if (!this.sqlite || !this.hasInitializedData()) return null;
+
+    const metaRows = this.sqlite
+      .prepare(`SELECT key, value FROM meta_state`)
+      .all() as Array<{ key: string; value: string }>;
+    const meta = new Map(metaRows.map((r) => [r.key, r.value]));
+
+    const users = (
+      this.sqlite
+        .prepare(
+          `SELECT telegram_id, account_id, username, first_name, balance, referred_by, is_banned, created_at FROM users`
+        )
+        .all() as Array<{
+        telegram_id: number;
+        account_id: number;
+        username: string;
+        first_name: string;
+        balance: number;
+        referred_by: number | null;
+        is_banned: number;
+        created_at: string;
+      }>
+    ).map((u) => ({
+      telegram_id: u.telegram_id,
+      account_id: u.account_id,
+      username: u.username,
+      first_name: u.first_name,
+      balance: u.balance,
+      referred_by: u.referred_by ?? null,
+      is_banned: Boolean(u.is_banned),
+      created_at: u.created_at,
+    }));
+
+    const categories = (
+      this.sqlite
+        .prepare(`SELECT id, name, icon, description, is_active FROM categories`)
+        .all() as Array<{
+        id: number;
+        name: string;
+        icon: string;
+        description: string;
+        is_active: number;
+      }>
+    ).map((c) => ({
+      id: c.id,
+      name: c.name,
+      icon: c.icon,
+      description: c.description,
+      is_active: Boolean(c.is_active),
+    }));
+
+    const services = (
+      this.sqlite
+        .prepare(
+          `SELECT id, category_id, name, description, reply_message, price, min_amount, max_amount, api_type, api_service_id, provider_name, is_active FROM services`
+        )
+        .all() as Array<{
+        id: number;
+        category_id: number;
+        name: string;
+        description: string;
+        reply_message: string | null;
+        price: number;
+        min_amount: number;
+        max_amount: number;
+        api_type: ServiceRecord['api_type'];
+        api_service_id: string | null;
+        provider_name: string | null;
+        is_active: number;
+      }>
+    ).map((s) => ({
+      id: s.id,
+      category_id: s.category_id,
+      name: s.name,
+      description: s.description,
+      reply_message: s.reply_message ?? null,
+      price: s.price,
+      min_amount: s.min_amount,
+      max_amount: s.max_amount,
+      api_type: s.api_type,
+      api_service_id: s.api_service_id ?? null,
+      provider_name: s.provider_name ?? null,
+      is_active: Boolean(s.is_active),
+    }));
+
+    const deposits = (
+      this.sqlite.prepare(`SELECT payload_json FROM deposits ORDER BY id DESC`).all() as Array<{
+        payload_json: string;
+      }>
+    )
+      .map((r) => safeJsonParse<DepositRecord | null>(r.payload_json, null))
+      .filter((x): x is DepositRecord => x !== null);
+
+    const orders = (
+      this.sqlite.prepare(`SELECT payload_json FROM orders ORDER BY id ASC`).all() as Array<{
+        payload_json: string;
+      }>
+    )
+      .map((r) => safeJsonParse<OrderRecord | null>(r.payload_json, null))
+      .filter((x): x is OrderRecord => x !== null);
+
+    const settings = (
+      this.sqlite.prepare(`SELECT key, value FROM settings`).all() as Array<{
+        key: string;
+        value: string;
+      }>
+    ).map((r): [string, string] => [r.key, r.value]);
+
+    const paymentMethodRows = this.sqlite
+      .prepare(`SELECT key, title, details FROM payment_methods`)
+      .all() as Array<{ key: string; title: string; details: string }>;
+    const paymentMethods: Record<string, PaymentMethod> = {};
+    for (const pm of paymentMethodRows) {
+      paymentMethods[pm.key] = { title: pm.title, details: pm.details };
+    }
+
+    const requiredChannels = (
+      this.sqlite
+        .prepare(`SELECT id, channel_id, title, invite_link, is_active FROM required_channels`)
+        .all() as Array<{
+        id: number;
+        channel_id: string;
+        title: string;
+        invite_link: string;
+        is_active: number;
+      }>
+    ).map((c) => ({
+      id: c.id,
+      channel_id: c.channel_id,
+      title: c.title,
+      invite_link: c.invite_link,
+      is_active: Boolean(c.is_active),
+    }));
+
+    const broadcastLogs = this.sqlite
+      .prepare(
+        `SELECT id, message, recipients_count, created_at FROM broadcast_logs ORDER BY id DESC`
+      )
+      .all() as unknown as BroadcastLogRecord[];
+
+    const providerOverrides: ProviderItemOverride[] = (
+      this.sqlite
+        .prepare(
+          `SELECT provider, item_id, custom_name, custom_price, is_disabled FROM provider_overrides`
+        )
+        .all() as Array<{
+        provider: 'herosms' | 'jap';
+        item_id: string;
+        custom_name: string | null;
+        custom_price: number | null;
+        is_disabled: number;
+      }>
+    ).map((o) => {
+      const item: ProviderItemOverride = {
+        provider: o.provider,
+        itemId: o.item_id,
+      };
+      if (o.custom_name) item.customName = o.custom_name;
+      if (o.custom_price !== null && Number.isFinite(o.custom_price)) item.customPrice = o.custom_price;
+      if (o.is_disabled) item.isDisabled = true;
+      return item;
+    });
+
+    const botButtons = (
+      this.sqlite
+        .prepare(
+          `SELECT id, label, target_type, target_value, reply_message, parent_button_id, row_width, sort_order, is_active, is_system, created_at FROM bot_buttons ORDER BY sort_order ASC, id ASC`
+        )
+        .all() as Array<{
+        id: number;
+        label: string;
+        target_type: BotMenuButtonRecord['target_type'];
+        target_value: string;
+        reply_message: string | null;
+        parent_button_id: number | null;
+        row_width: BotMenuButtonRecord['row_width'];
+        sort_order: number;
+        is_active: number;
+        is_system: number;
+        created_at: string;
+      }>
+    ).map((b) => ({
+      id: b.id,
+      label: b.label,
+      target_type: b.target_type,
+      target_value: b.target_value,
+      reply_message: b.reply_message ?? null,
+      parent_button_id: b.parent_button_id ?? null,
+      row_width: b.row_width === 'half' ? ('half' as const) : ('full' as const),
+      sort_order: b.sort_order,
+      is_active: Boolean(b.is_active),
+      is_system: Boolean(b.is_system),
+      created_at: b.created_at,
+    }));
+
+    const botCommands = (
+      this.sqlite
+        .prepare(
+          `SELECT id, command, description, action_type, action_value, reply_message, scope, sort_order, is_active, is_system, created_at FROM bot_commands ORDER BY sort_order ASC, id ASC`
+        )
+        .all() as Array<{
+        id: number;
+        command: string;
+        description: string;
+        action_type: BotCommandRecord['action_type'];
+        action_value: string;
+        reply_message: string | null;
+        scope: BotCommandRecord['scope'];
+        sort_order: number;
+        is_active: number;
+        is_system: number;
+        created_at: string;
+      }>
+    ).map((c) => ({
+      id: c.id,
+      command: c.command,
+      description: c.description,
+      action_type: c.action_type,
+      action_value: c.action_value,
+      reply_message: c.reply_message ?? null,
+      scope: c.scope === 'admin' ? ('admin' as const) : ('public' as const),
+      sort_order: c.sort_order,
+      is_active: Boolean(c.is_active),
+      is_system: Boolean(c.is_system),
+      created_at: c.created_at,
+    }));
+
+    const deferredCancels = (
+      this.sqlite.prepare(`SELECT payload_json FROM deferred_cancels ORDER BY id ASC`).all() as Array<{
+        payload_json: string;
+      }>
+    )
+      .map((r) => safeJsonParse<DeferredCancelRecord | null>(r.payload_json, null))
+      .filter((x): x is DeferredCancelRecord => x !== null);
+
+    const rejectedPhones = (
+      this.sqlite.prepare(`SELECT phone FROM rejected_phones`).all() as Array<{ phone: string }>
+    ).map((r) => r.phone);
+
+    const counters = safeJsonParse<PersistedDatabaseSnapshot['counters']>(
+      meta.get('counters_json'),
+      {
+        nextAccountId: 1001,
+        nextCategoryId: 1,
+        nextServiceId: 1,
+        nextDepositId: 1,
+        nextOrderId: 1,
+        nextChannelId: 1,
+        nextBroadcastId: 1,
+        nextBotButtonId: 1,
+        nextBotCommandId: 1,
+        nextDeferredCancelId: 1,
+      }
+    );
+
+    const defaultSystemButtons = safeJsonParse<DefaultSystemButtonsConfig | null>(
+      meta.get('default_system_buttons_json'),
+      null
+    );
+
+    const lastSavedAt = meta.get('last_saved_at') || new Date().toISOString();
+    this.lastSavedAt = lastSavedAt;
+
+    if (!defaultSystemButtons) return null;
+
+    return {
+      users,
+      categories,
+      services,
+      deposits,
+      orders,
+      settings,
+      paymentMethods,
+      requiredChannels,
+      broadcastLogs,
+      providerOverrides,
+      botButtons,
+      botCommands,
+      defaultSystemButtons,
+      deferredCancels,
+      rejectedPhones,
+      counters,
+      lastSavedAt,
+    };
+  }
+
+  saveSnapshot(snapshot: Omit<PersistedDatabaseSnapshot, 'lastSavedAt'>): string {
+    const savedAt = new Date().toISOString();
+    this.lastSavedAt = savedAt;
+    if (!this.sqlite) return savedAt;
+
+    const conn = this.sqlite;
+    conn.exec('BEGIN IMMEDIATE;');
+    try {
+      conn.exec(`
+        DELETE FROM users;
+        DELETE FROM categories;
+        DELETE FROM services;
+        DELETE FROM deposits;
+        DELETE FROM orders;
+        DELETE FROM settings;
+        DELETE FROM payment_methods;
+        DELETE FROM required_channels;
+        DELETE FROM broadcast_logs;
+        DELETE FROM provider_overrides;
+        DELETE FROM bot_buttons;
+        DELETE FROM bot_commands;
+        DELETE FROM deferred_cancels;
+        DELETE FROM rejected_phones;
+      `);
+
+      const insertUser = conn.prepare(
+        `INSERT INTO users (telegram_id, account_id, username, first_name, balance, referred_by, is_banned, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const u of snapshot.users) {
+        insertUser.run(
+          u.telegram_id,
+          u.account_id,
+          u.username,
+          u.first_name,
+          u.balance,
+          u.referred_by ?? null,
+          u.is_banned ? 1 : 0,
+          u.created_at
+        );
+      }
+
+      const insertCat = conn.prepare(
+        `INSERT INTO categories (id, name, icon, description, is_active) VALUES (?, ?, ?, ?, ?)`
+      );
+      for (const c of snapshot.categories) {
+        insertCat.run(c.id, c.name, c.icon, c.description, c.is_active ? 1 : 0);
+      }
+
+      const insertSvc = conn.prepare(
+        `INSERT INTO services (id, category_id, name, description, reply_message, price, min_amount, max_amount, api_type, api_service_id, provider_name, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const s of snapshot.services) {
+        insertSvc.run(
+          s.id,
+          s.category_id,
+          s.name,
+          s.description,
+          s.reply_message ?? null,
+          s.price,
+          s.min_amount,
+          s.max_amount,
+          s.api_type,
+          s.api_service_id ?? null,
+          s.provider_name ?? null,
+          s.is_active ? 1 : 0
+        );
+      }
+
+      const insertDeposit = conn.prepare(`INSERT INTO deposits (id, payload_json) VALUES (?, ?)`);
+      for (const d of snapshot.deposits) {
+        insertDeposit.run(d.id, JSON.stringify(d));
+      }
+
+      const insertOrder = conn.prepare(`INSERT INTO orders (id, payload_json) VALUES (?, ?)`);
+      for (const o of snapshot.orders) {
+        insertOrder.run(o.id, JSON.stringify(o));
+      }
+
+      const insertSetting = conn.prepare(`INSERT INTO settings (key, value) VALUES (?, ?)`);
+      for (const [k, v] of snapshot.settings) {
+        insertSetting.run(k, v);
+      }
+
+      const insertPm = conn.prepare(
+        `INSERT INTO payment_methods (key, title, details) VALUES (?, ?, ?)`
+      );
+      for (const [key, pm] of Object.entries(snapshot.paymentMethods)) {
+        insertPm.run(key, pm.title, pm.details);
+      }
+
+      const insertChan = conn.prepare(
+        `INSERT INTO required_channels (id, channel_id, title, invite_link, is_active) VALUES (?, ?, ?, ?, ?)`
+      );
+      for (const ch of snapshot.requiredChannels) {
+        insertChan.run(ch.id, ch.channel_id, ch.title, ch.invite_link, ch.is_active ? 1 : 0);
+      }
+
+      const insertBroadcast = conn.prepare(
+        `INSERT INTO broadcast_logs (id, message, recipients_count, created_at) VALUES (?, ?, ?, ?)`
+      );
+      for (const b of snapshot.broadcastLogs) {
+        insertBroadcast.run(b.id, b.message, b.recipients_count, b.created_at);
+      }
+
+      const insertOverride = conn.prepare(
+        `INSERT INTO provider_overrides (override_key, provider, item_id, custom_name, custom_price, is_disabled) VALUES (?, ?, ?, ?, ?, ?)`
+      );
+      for (const ov of snapshot.providerOverrides) {
+        const key = `${ov.provider}:${ov.itemId.trim().toLowerCase()}`;
+        insertOverride.run(
+          key,
+          ov.provider,
+          ov.itemId,
+          ov.customName ?? null,
+          ov.customPrice ?? null,
+          ov.isDisabled ? 1 : 0
+        );
+      }
+
+      const insertBtn = conn.prepare(
+        `INSERT INTO bot_buttons (id, label, target_type, target_value, reply_message, parent_button_id, row_width, sort_order, is_active, is_system, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const btn of snapshot.botButtons) {
+        insertBtn.run(
+          btn.id,
+          btn.label,
+          btn.target_type,
+          btn.target_value,
+          btn.reply_message ?? null,
+          btn.parent_button_id ?? null,
+          btn.row_width,
+          btn.sort_order,
+          btn.is_active ? 1 : 0,
+          btn.is_system ? 1 : 0,
+          btn.created_at
+        );
+      }
+
+      const insertCmd = conn.prepare(
+        `INSERT INTO bot_commands (id, command, description, action_type, action_value, reply_message, scope, sort_order, is_active, is_system, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const cmd of snapshot.botCommands) {
+        insertCmd.run(
+          cmd.id,
+          cmd.command,
+          cmd.description,
+          cmd.action_type,
+          cmd.action_value,
+          cmd.reply_message ?? null,
+          cmd.scope,
+          cmd.sort_order,
+          cmd.is_active ? 1 : 0,
+          cmd.is_system ? 1 : 0,
+          cmd.created_at
+        );
+      }
+
+      const insertDefCancel = conn.prepare(
+        `INSERT INTO deferred_cancels (id, payload_json) VALUES (?, ?)`
+      );
+      for (const dc of snapshot.deferredCancels) {
+        insertDefCancel.run(dc.id, JSON.stringify(dc));
+      }
+
+      const insertPhone = conn.prepare(`INSERT INTO rejected_phones (phone) VALUES (?)`);
+      for (const p of snapshot.rejectedPhones) {
+        insertPhone.run(p);
+      }
+
+      const upsertMeta = conn.prepare(
+        `INSERT INTO meta_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+      );
+      upsertMeta.run('schema_initialized', '1');
+      upsertMeta.run('counters_json', JSON.stringify(snapshot.counters));
+      upsertMeta.run('default_system_buttons_json', JSON.stringify(snapshot.defaultSystemButtons));
+      upsertMeta.run('last_saved_at', savedAt);
+
+      conn.exec('COMMIT;');
+    } catch (err) {
+      try {
+        conn.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
+
+    return savedAt;
+  }
+
+  close(): void {
+    if (this.sqlite) {
+      try {
+        this.sqlite.close();
+      } catch {
+        // Ignore close errors
+      }
+      this.sqlite = null;
+    }
+  }
+}

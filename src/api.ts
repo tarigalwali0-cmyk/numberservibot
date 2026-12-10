@@ -335,6 +335,49 @@ export const api = {
       botButtons: BotMenuButtonRecord[];
     }>('/api/admin/bot-buttons/cleanup', { method: 'POST' }),
 
+  linkServicesToSubmenu: (
+    parentButtonId: number,
+    payload: {
+      serviceIds: number[];
+      rowWidth?: BotButtonRowWidth;
+      activateHiddenTargets?: boolean;
+      replyMessage?: string | null;
+    }
+  ) =>
+    request<{
+      ok: boolean;
+      addedButtons: BotMenuButtonRecord[];
+      addedCount: number;
+      skippedServiceIds: number[];
+      activatedServiceIds: number[];
+      botButtons: BotMenuButtonRecord[];
+      services: ServiceRecord[];
+      categories: CategoryRecord[];
+    }>(`/api/admin/bot-buttons/${parentButtonId}/link-services`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  saveDatabaseState: () =>
+    request<{
+      ok: boolean;
+      savedAt: string;
+      persistent: boolean;
+      counts: {
+        categories: number;
+        services: number;
+        activeServices: number;
+        botButtons: number;
+        rootButtons: number;
+        submenus: number;
+        childButtons: number;
+        linkedServiceButtons: number;
+        botCommands: number;
+        users: number;
+        orders: number;
+      };
+    }>('/api/admin/database/save', { method: 'POST' }),
+
   // Core & Custom Telegram Bot Slash Commands
   getBotCommands: () =>
     request<{ botCommands: BotCommandRecord[] }>('/api/admin/bot-commands'),

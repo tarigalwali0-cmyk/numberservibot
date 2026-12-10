@@ -866,14 +866,16 @@ export function simulateTelegramBotStep(
     const warnings: string[] = [];
     if (!svc.is_active) warnings.push('هذه الخدمة مخفية حالياً عن العملاء.');
 
-    const matchedSvcBtn = state.buttons.find(
-      (b) =>
-        b.is_active &&
-        b.target_type === 'service' &&
-        b.target_value.trim() === String(svc.id) &&
-        Boolean(b.reply_message?.trim())
+    const activeSvcButtons = state.buttons.filter(
+      (b) => b.is_active && b.target_type === 'service' && b.target_value.trim() === String(svc.id)
     );
-    const customTemplate = matchedSvcBtn?.reply_message?.trim() || svc.reply_message?.trim() || null;
+    const matchedReplyBtn = activeSvcButtons.find((b) => Boolean(b.reply_message?.trim()));
+    const matchedSubmenuChildBtn = activeSvcButtons.find((b) => b.parent_button_id != null);
+    const parentSubmenuBtn =
+      matchedSubmenuChildBtn?.parent_button_id != null
+        ? state.buttons.find((b) => b.id === matchedSubmenuChildBtn.parent_button_id && b.is_active)
+        : undefined;
+    const customTemplate = matchedReplyBtn?.reply_message?.trim() || svc.reply_message?.trim() || null;
     const customRendered = customTemplate
       ? renderClientServiceReply(customTemplate, {
           serviceName: svc.name,
@@ -909,6 +911,16 @@ export function simulateTelegramBotStep(
           ],
       keyboard: [
         [{ text: `✅ تجربة طلب الخدمة ($${svc.price.toFixed(2)})`, callback_data: `order_sim_${svc.id}` }],
+        ...(parentSubmenuBtn
+          ? [
+              [
+                {
+                  text: `⬅️ رجوع إلى ${parentSubmenuBtn.label.slice(0, 28)}`,
+                  callback_data: `submenu_btn_${parentSubmenuBtn.id}`,
+                },
+              ],
+            ]
+          : []),
         [
           { text: '🔙 العودة للقسم', callback_data: `cat_${svc.category_id}` },
           { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu' },

@@ -28,6 +28,7 @@ import {
   fetchAllProvidersCatalogSummary,
   fetchProviderFullCatalog,
   fetchProviderServiceCountries,
+  fetchUnifiedAllProvidersCatalog,
   importProviderServicesToBot,
   importSmsCountryServiceToBot,
   removeSmsCountryServiceFromBot,
@@ -45,11 +46,12 @@ import {
   checkProviderSmsCode,
   executeProviderSmmOrder,
   executeProviderSmsOrder,
+  generateCleanUniqueSimPhone,
   parseSmsApiServiceId,
   resolveProviderForOrder,
   resolveProviderForService,
 } from './services/providerOrderRouter.ts';
-import { validateBotButtonInput } from './services/botMenuBuilder.ts';
+import { DEFAULT_SUBMENU_PROMPT, validateBotButtonInput } from './services/botMenuBuilder.ts';
 import { validateBotCommandInput } from './services/botCommandsRegistry.ts';
 import { validateDefaultSystemButtonPatch } from './services/defaultBotButtonsConfig.ts';
 import {
@@ -783,6 +785,39 @@ app.delete('/api/admin/services/:id', (req, res) => {
   res.json({ ok: true });
 });
 
+// Helper: validates a target parent button and auto-promotes non-submenu custom parents cleanly
+const resolveValidParentButton = (
+  parentId: number | null,
+  selfId?: number
+): { ok: true } | { ok: false; error: string } => {
+  if (parentId == null) return { ok: true };
+  if (selfId !== undefined && db.hasParentButtonCycle(selfId, parentId)) {
+    return { ok: false, error: 'لا يمكن وضع الزر بداخل نفسه أو داخل أحد أزراره الفرعية.' };
+  }
+  const parentBtn = db.getBotButtonById(parentId);
+  if (!parentBtn) {
+    return { ok: false, error: 'الزر الأب المحدد غير موجود.' };
+  }
+  if (parentBtn.is_system || parentBtn.target_type === 'url' || parentBtn.target_type === 'builtin') {
+    return {
+      ok: false,
+      error: 'لا يمكن إضافة خيارات فرعية داخل رابط خارجي أو زر إجراء افتراضي.',
+    };
+  }
+  if (parentBtn.target_type !== 'submenu') {
+    const promotedPrompt =
+      parentBtn.reply_message?.trim() ||
+      (parentBtn.target_type === 'text' ? parentBtn.target_value.trim() : '') ||
+      DEFAULT_SUBMENU_PROMPT;
+    db.updateBotButton(parentBtn.id, {
+      target_type: 'submenu',
+      target_value: promotedPrompt,
+      reply_message: promotedPrompt,
+    });
+  }
+  return { ok: true };
+};
+
 // ---- Admin Manual Bot Menu Buttons Management ----
 app.get('/api/admin/bot-buttons', (_req, res) => {
   res.json({ botButtons: db.getBotButtons(true) });
@@ -794,6 +829,7 @@ app.post('/api/admin/bot-buttons', (req, res) => {
     target_type?: string;
     target_value?: string;
     reply_message?: string | null;
+    parent_button_id?: number | null;
     row_width?: string;
     is_active?: boolean;
   };
@@ -803,6 +839,11 @@ app.post('/api/admin/bot-buttons', (req, res) => {
     return;
   }
   const norm = checked.normalized;
+  const parentCheck = resolveValidParentButton(norm.parent_button_id);
+  if (!parentCheck.ok) {
+    res.status(400).json({ error: parentCheck.error });
+    return;
+  }
   if (norm.target_type === 'service' && !db.getServiceById(Number(norm.target_value))) {
     res.status(400).json({ error: 'الخدمة المحددة غير موجودة في قاعدة البيانات.' });
     return;
@@ -821,12 +862,14 @@ app.post('/api/admin/bot-buttons', (req, res) => {
 });
 
 app.post('/api/admin/bot-buttons/batch', (req, res) => {
-  const { buttons } = req.body as {
+  const { buttons, parent_button_id: defaultParentButtonId } = req.body as {
+    parent_button_id?: number | null;
     buttons?: Array<{
       label?: string;
       target_type?: string;
       target_value?: string;
       reply_message?: string | null;
+      parent_button_id?: number | null;
       row_width?: string;
       is_active?: boolean;
     }>;
@@ -840,19 +883,41 @@ app.post('/api/admin/bot-buttons/batch', (req, res) => {
     return;
   }
 
+  const makeScopedKey = (b: {
+    parent_button_id?: number | null;
+    target_type: string;
+    target_value: string;
+    label: string;
+  }) => {
+    const scope = b.parent_button_id ?? 0;
+    if (b.target_type === 'submenu') {
+      return `parent:${scope}:submenu:${b.label.trim().toLowerCase()}`;
+    }
+    return `parent:${scope}:${b.target_type}:${b.target_value.trim().toLowerCase()}`;
+  };
+
   const existing = db.getBotButtons(true);
-  const existingKeys = new Set(existing.map((b) => `${b.target_type}:${b.target_value.trim()}`));
+  const existingKeys = new Set(existing.map(makeScopedKey));
   let addedCount = 0;
   let skippedCount = 0;
 
   for (const item of buttons) {
-    const checked = validateBotButtonInput(item);
+    const checked = validateBotButtonInput({
+      ...item,
+      parent_button_id:
+        item.parent_button_id !== undefined ? item.parent_button_id : defaultParentButtonId,
+    });
     if (!checked.ok || !checked.normalized) {
       skippedCount += 1;
       continue;
     }
     const norm = checked.normalized;
-    const key = `${norm.target_type}:${norm.target_value.trim()}`;
+    const parentCheck = resolveValidParentButton(norm.parent_button_id);
+    if (!parentCheck.ok) {
+      skippedCount += 1;
+      continue;
+    }
+    const key = makeScopedKey(norm);
     if (existingKeys.has(key)) {
       skippedCount += 1;
       continue;
@@ -902,6 +967,7 @@ app.patch('/api/admin/bot-buttons/:id', (req, res) => {
     target_type?: string;
     target_value?: string;
     reply_message?: string | null;
+    parent_button_id?: number | null;
     row_width?: string;
     is_active?: boolean;
   };
@@ -910,6 +976,8 @@ app.patch('/api/admin/bot-buttons/:id', (req, res) => {
     target_type: body.target_type ?? existing.target_type,
     target_value: body.target_value ?? existing.target_value,
     reply_message: body.reply_message !== undefined ? body.reply_message : existing.reply_message ?? null,
+    parent_button_id:
+      body.parent_button_id !== undefined ? body.parent_button_id : existing.parent_button_id ?? null,
     row_width: body.row_width ?? existing.row_width,
     is_active: body.is_active ?? existing.is_active,
   };
@@ -919,6 +987,11 @@ app.patch('/api/admin/bot-buttons/:id', (req, res) => {
     return;
   }
   const norm = checked.normalized;
+  const parentCheck = resolveValidParentButton(norm.parent_button_id, id);
+  if (!parentCheck.ok) {
+    res.status(400).json({ error: parentCheck.error });
+    return;
+  }
   if (norm.target_type === 'service' && !db.getServiceById(Number(norm.target_value))) {
     res.status(400).json({ error: 'الخدمة المحددة غير موجودة.' });
     return;
@@ -1757,6 +1830,37 @@ app.get('/api/providers/catalog-summary', async (req, res) => {
   res.json({ ok: true, totalLiveServices, providers: summary });
 });
 
+app.get('/api/providers/catalog-all', async (req, res) => {
+  const providerId = String(req.query.provider ?? 'all').trim().toLowerCase();
+  const rawType = String(req.query.type ?? 'all').trim().toLowerCase();
+  const serviceType: 'all' | 'sms' | 'smm' =
+    rawType === 'sms' || rawType === 'smm' ? rawType : 'all';
+  const rawImported = String(req.query.imported ?? 'all').trim().toLowerCase();
+  const importedFilter: 'all' | 'imported' | 'not_imported' =
+    rawImported === 'imported' || rawImported === 'not_imported' ? rawImported : 'all';
+  const category = String(req.query.category ?? 'all');
+  const q = String(req.query.q ?? '');
+  const forceRefresh = req.query.refresh === '1';
+  const page = Math.max(1, Number.parseInt(String(req.query.page ?? '1'), 10) || 1);
+  const rawLimit = String(req.query.limit ?? '30').trim().toLowerCase();
+  const limit =
+    rawLimit === 'all'
+      ? 200
+      : Math.min(200, Math.max(10, Number.parseInt(rawLimit, 10) || 30));
+
+  const result = await fetchUnifiedAllProvidersCatalog({
+    providerId,
+    serviceType,
+    importedFilter,
+    category,
+    q,
+    page,
+    limit,
+    forceRefresh,
+  });
+  res.json(result);
+});
+
 app.get('/api/providers/catalog/:providerId', async (req, res) => {
   const providerId = String(req.params.providerId ?? '').trim().toLowerCase();
   const category = String(req.query.category ?? 'all');
@@ -1779,6 +1883,8 @@ app.get('/api/providers/catalog/:providerId', async (req, res) => {
     categoryType: catalog.categoryType,
     configured: catalog.configured,
     publicCatalogAvailable: catalog.publicCatalogAvailable,
+    liveApi: catalog.liveApi,
+    isFallbackPreview: catalog.isFallbackPreview,
     envVar: catalog.envVar,
     marginPercent: catalog.marginPercent,
     error: catalog.error,
@@ -1971,10 +2077,32 @@ app.post('/api/providers/catalog/:providerId/order', async (req, res) => {
 
 app.post('/api/admin/providers/catalog/:providerId/import', async (req, res) => {
   const providerId = String(req.params.providerId ?? '').trim().toLowerCase();
-  const { items, importTopCount, categoryId } = (req.body ?? {}) as {
-    items?: Array<{ id: string; name: string; category?: string; price: number; min?: number; max?: number }>;
+  const {
+    items,
+    importTopCount,
+    categoryId,
+    customName,
+    replyMessage,
+    addToMainMenu,
+    buttonLabel,
+    buttonRowWidth,
+  } = (req.body ?? {}) as {
+    items?: Array<{
+      id: string;
+      name: string;
+      category?: string;
+      price: number;
+      min?: number;
+      max?: number;
+      replyMessage?: string | null;
+    }>;
     importTopCount?: number;
     categoryId?: number;
+    customName?: string;
+    replyMessage?: string | null;
+    addToMainMenu?: boolean;
+    buttonLabel?: string;
+    buttonRowWidth?: 'full' | 'half';
   };
 
   let targetItems = items;
@@ -2002,12 +2130,20 @@ app.post('/api/admin/providers/catalog/:providerId/import', async (req, res) => 
 
   const result = importProviderServicesToBot(providerId, targetItems ?? [], {
     categoryId: parsedCategoryId,
+    customName,
+    replyMessage,
+    addToMainMenu: Boolean(addToMainMenu),
+    buttonLabel,
+    buttonRowWidth: buttonRowWidth === 'full' ? 'full' : 'half',
   });
   if (!result.ok) {
     res.status(400).json({ error: result.error || 'تعذر استيراد الخدمات.' });
     return;
   }
-  res.status(201).json(result);
+  res.status(201).json({
+    ...result,
+    botButtons: db.getBotButtons(true),
+  });
 });
 
 app.put('/api/admin/providers/catalog/:providerId/country-rules', (req, res) => {
@@ -2053,8 +2189,19 @@ app.put('/api/admin/providers/catalog/:providerId/country-rules', (req, res) => 
 
 app.post('/api/admin/providers/catalog/:providerId/import-country', (req, res) => {
   const providerId = String(req.params.providerId ?? '').trim().toLowerCase();
-  const { serviceId, serviceName, countryId, countryName, price, customName, categoryId } = (req.body ??
-    {}) as {
+  const {
+    serviceId,
+    serviceName,
+    countryId,
+    countryName,
+    price,
+    customName,
+    categoryId,
+    replyMessage,
+    addToMainMenu,
+    buttonLabel,
+    buttonRowWidth,
+  } = (req.body ?? {}) as {
     serviceId?: string;
     serviceName?: string;
     countryId?: string;
@@ -2062,6 +2209,10 @@ app.post('/api/admin/providers/catalog/:providerId/import-country', (req, res) =
     price?: number;
     customName?: string;
     categoryId?: number;
+    replyMessage?: string | null;
+    addToMainMenu?: boolean;
+    buttonLabel?: string;
+    buttonRowWidth?: 'full' | 'half';
   };
 
   const result = importSmsCountryServiceToBot(providerId, {
@@ -2072,12 +2223,19 @@ app.post('/api/admin/providers/catalog/:providerId/import-country', (req, res) =
     price: Number(price),
     customName,
     categoryId: categoryId !== undefined ? Number(categoryId) : undefined,
+    replyMessage,
+    addToMainMenu: Boolean(addToMainMenu),
+    buttonLabel,
+    buttonRowWidth: buttonRowWidth === 'full' ? 'full' : 'half',
   });
   if (!result.ok) {
     res.status(400).json({ error: result.error || 'تعذر إضافة الخدمة.' });
     return;
   }
-  res.status(201).json(result);
+  res.status(201).json({
+    ...result,
+    botButtons: db.getBotButtons(true),
+  });
 });
 
 app.delete('/api/admin/providers/catalog/:providerId/import-country', (req, res) => {
@@ -2091,6 +2249,334 @@ app.delete('/api/admin/providers/catalog/:providerId/import-country', (req, res)
     return;
   }
   res.json(result);
+});
+
+// ---- Interactive Dashboard "Try / Test Any Catalog Service" Endpoints ----
+app.post('/api/admin/catalog/test-service', async (req, res) => {
+  const body = (req.body ?? {}) as {
+    providerId?: string;
+    serviceId?: string;
+    serviceName?: string;
+    categoryType?: 'sms' | 'smm';
+    countryId?: string;
+    countryName?: string;
+    targetLink?: string;
+    quantity?: number;
+    unitPrice?: number;
+    sandboxMode?: boolean;
+  };
+
+  const providerId = String(body.providerId ?? '').trim().toLowerCase();
+  const def = getProviderDefinition(providerId);
+  if (!def) {
+    res.status(404).json({ error: 'المزود المحدد غير موجود.' });
+    return;
+  }
+
+  const cleanServiceId = String(body.serviceId ?? '').trim();
+  const cleanServiceName = String(body.serviceName ?? cleanServiceId).trim();
+  if (!cleanServiceId || !cleanServiceName) {
+    res.status(400).json({ error: 'يرجى تحديد الخدمة المطلوبة للتجربة.' });
+    return;
+  }
+
+  const adminUser = db.getUser(ADMIN_ID);
+  if (!adminUser) {
+    res.status(404).json({ error: 'حساب الإدارة غير موجود.' });
+    return;
+  }
+
+  const sandboxMode = body.sandboxMode !== false;
+
+  if (def.category === 'sms') {
+    const inferred = inferSmsCoordsFromName(`${cleanServiceName} ${body.countryName ?? ''}`);
+    const resolvedCountryId = String(body.countryId ?? '').trim() || inferred.countryId;
+    const countryLabel = body.countryName?.trim() || `دولة #${resolvedCountryId}`;
+    const safePrice = Math.max(0.05, Number(body.unitPrice) || 0.5);
+
+    if (sandboxMode) {
+      const simPhone = generateCleanUniqueSimPhone(resolvedCountryId, db.getAllAvoidPhones());
+      const simActivationId = `SIM${Math.floor(100000 + Math.random() * 900000)}`;
+      const order = db.createOrder({
+        userId: ADMIN_ID,
+        serviceId: 0,
+        serviceNameOverride: `[تجربة ${def.name}] ${cleanServiceName} — ${countryLabel}`,
+        apiTypeOverride: 'sms',
+        targetLink: `+${simPhone} (Act: ${simActivationId})`,
+        quantity: 1,
+        cost: 0,
+        activationId: simActivationId,
+        phoneNumber: `+${simPhone}`,
+        smsServiceCode: cleanServiceId.toLowerCase(),
+        smsCountryId: resolvedCountryId,
+        providerId: def.id,
+        providerName: def.name,
+      });
+      res.status(201).json({
+        ok: true,
+        sandboxMode: true,
+        providerLive: false,
+        order,
+        activationId: simActivationId,
+        phoneNumber: `+${simPhone}`,
+        message: `تم حجز رقم تجريبي (${def.name}) بدون خصم رصيد. يمكنك اختبار استلام الكود أو تغيير الرقم أو الإلغاء الآن.`,
+        adminBalance: db.getUser(ADMIN_ID)?.balance ?? 0,
+      });
+      return;
+    }
+
+    if (!getProviderApiKey(def)) {
+      res.status(400).json({
+        error: `للتنفيذ الحي الفعلي على موقع ${def.name} يجب ضبط ${def.envVar} في إعدادات السيرفر، أو استخدام وضع التجربة الآمنة (Sandbox).`,
+      });
+      return;
+    }
+    if (adminUser.balance < safePrice) {
+      res.status(400).json({
+        error: `رصيد الإدارة غير كافٍ للتجربة الحية ($${safePrice.toFixed(2)} مطلوب).`,
+      });
+      return;
+    }
+
+    const execRes = await executeProviderSmsOrder(def.id, {
+      serviceCode: cleanServiceId.toLowerCase(),
+      countryId: resolvedCountryId,
+      allowSimulationWhenUnconfigured: false,
+      avoidPhones: db.getAllAvoidPhones(),
+      maxDuplicateRetries: 5,
+    });
+    if (!execRes.ok || !execRes.activationId || !execRes.phoneNumber) {
+      res.status(502).json({
+        error: execRes.error || `تعذر حجز رقم حي من ${def.name} لهذه الدولة حالياً.`,
+      });
+      return;
+    }
+
+    const order = db.createOrder({
+      userId: ADMIN_ID,
+      serviceId: 0,
+      serviceNameOverride: `[اختبار حي ${def.name}] ${cleanServiceName} — ${countryLabel}`,
+      apiTypeOverride: 'sms',
+      targetLink: `+${execRes.phoneNumber} (Act: ${execRes.activationId})`,
+      quantity: 1,
+      cost: safePrice,
+      activationId: execRes.activationId,
+      phoneNumber: `+${execRes.phoneNumber}`,
+      smsServiceCode: execRes.smsServiceCode ?? cleanServiceId.toLowerCase(),
+      smsCountryId: execRes.smsCountryId ?? resolvedCountryId,
+      providerId: def.id,
+      providerName: def.name,
+    });
+
+    res.status(201).json({
+      ok: true,
+      sandboxMode: false,
+      providerLive: execRes.providerLive,
+      order,
+      activationId: execRes.activationId,
+      phoneNumber: `+${execRes.phoneNumber}`,
+      message: `تم حجز رقم حي فعلي من ${def.name} بنجاح! سيتم استرداد $${safePrice.toFixed(2)} فوراً إذا قمت بإلغاء الطلب.`,
+      adminBalance: db.getUser(ADMIN_ID)?.balance ?? 0,
+    });
+    return;
+  }
+
+  // SMM Test Execution (Sandbox vs Live)
+  const cleanTarget = String(body.targetLink ?? 'https://instagram.com/test_preview').trim();
+  const parsedQty = Math.max(10, Number.parseInt(String(body.quantity ?? 100), 10) || 100);
+  const unitRate = Math.max(0.01, Number(body.unitPrice) || 0.8);
+  const estimatedCost = Math.max(0.01, Number(((unitRate / 1000) * parsedQty).toFixed(2)));
+
+  if (sandboxMode) {
+    const simExtId = `SIM-SMM-${Math.floor(10000 + Math.random() * 90000)}`;
+    const order = db.createOrder({
+      userId: ADMIN_ID,
+      serviceId: 0,
+      serviceNameOverride: `[تجربة ${def.name} #${cleanServiceId}] ${cleanServiceName}`,
+      apiTypeOverride: 'smm',
+      targetLink: cleanTarget,
+      quantity: parsedQty,
+      cost: 0,
+      externalOrderId: simExtId,
+      providerId: def.id,
+      providerName: def.name,
+    });
+    res.status(201).json({
+      ok: true,
+      sandboxMode: true,
+      providerLive: false,
+      order,
+      externalOrderId: simExtId,
+      estimatedCustomerCost: estimatedCost,
+      message: `تم تنفيذ محاكاة طلب سوشيال (${def.name}) بكمية ${parsedQty} بدون خصم رصيد. التكلفة التقديرية للعميل: $${estimatedCost.toFixed(2)}.`,
+      adminBalance: db.getUser(ADMIN_ID)?.balance ?? 0,
+    });
+    return;
+  }
+
+  if (!getProviderApiKey(def)) {
+    res.status(400).json({
+      error: `للتنفيذ الحي الفعلي على ${def.name} يجب ضبط ${def.envVar} في السيرفر، أو استخدام التجربة الآمنة (Sandbox).`,
+    });
+    return;
+  }
+  if (adminUser.balance < estimatedCost) {
+    res.status(400).json({
+      error: `رصيد الإدارة غير كافٍ للتجربة الحية ($${estimatedCost.toFixed(2)} مطلوب).`,
+    });
+    return;
+  }
+
+  const smmRes = await executeProviderSmmOrder(def.id, {
+    apiServiceId: cleanServiceId,
+    serviceName: cleanServiceName,
+    targetLink: cleanTarget,
+    quantity: parsedQty,
+    allowSimulationWhenUnconfigured: false,
+  });
+  if (!smmRes.ok) {
+    res.status(502).json({
+      error: smmRes.error || `تعذر إرسال الطلب التجريبي إلى ${def.name}.`,
+    });
+    return;
+  }
+
+  const order = db.createOrder({
+    userId: ADMIN_ID,
+    serviceId: 0,
+    serviceNameOverride: `[اختبار حي ${def.name} #${cleanServiceId}] ${cleanServiceName}`,
+    apiTypeOverride: 'smm',
+    targetLink: cleanTarget,
+    quantity: parsedQty,
+    cost: estimatedCost,
+    externalOrderId: smmRes.externalOrderId ?? null,
+    providerId: def.id,
+    providerName: def.name,
+  });
+
+  res.status(201).json({
+    ok: true,
+    sandboxMode: false,
+    providerLive: smmRes.providerLive,
+    order,
+    externalOrderId: smmRes.externalOrderId ?? null,
+    estimatedCustomerCost: estimatedCost,
+    message: `تم إرسال الطلب التجريبي الحي إلى ${def.name} بنجاح! رقم الطلب الخارجي: ${smmRes.externalOrderId ?? '—'}.`,
+    adminBalance: db.getUser(ADMIN_ID)?.balance ?? 0,
+  });
+});
+
+app.post('/api/admin/catalog/test-service/:orderId/action', async (req, res) => {
+  const orderId = Number.parseInt(req.params.orderId, 10);
+  const { action } = (req.body ?? {}) as { action?: 'check' | 'swap' | 'cancel' | 'check_smm' };
+  const order = db.getOrderById(orderId);
+  if (!order) {
+    res.status(404).json({ error: 'الطلب التجريبي غير موجود.' });
+    return;
+  }
+
+  if (action === 'check_smm') {
+    if (!order.external_order_id) {
+      res.status(400).json({ error: 'لا يوجد رقم طلب خارجي للفحص.' });
+      return;
+    }
+    if (order.external_order_id.startsWith('SIM')) {
+      db.updateOrderStatus(order.id, 'completed');
+      res.json({
+        ok: true,
+        status: 'Completed (Sandbox)',
+        remains: '0',
+        startCount: '1240',
+        order: db.getOrderById(order.id),
+      });
+      return;
+    }
+    const provider = resolveProviderForOrder(order);
+    const providerId = provider?.id ?? 'jap';
+    const statusRes =
+      providerId === 'jap'
+        ? await smmClient.getOrderStatus(order.external_order_id)
+        : await checkProviderSmmOrderStatus(providerId, order.external_order_id);
+    if (statusRes.ok && (statusRes.status || '').toLowerCase().includes('complete')) {
+      db.updateOrderStatus(order.id, 'completed');
+    }
+    res.json({
+      ...statusRes,
+      order: db.getOrderById(order.id),
+    });
+    return;
+  }
+
+  if (action === 'check') {
+    if (order.sms_code) {
+      res.json({ ok: true, status: 'ok', code: order.sms_code, order });
+      return;
+    }
+    if (!order.activation_id) {
+      res.status(400).json({ error: 'لا يوجد معرف تفعيل للطلب.' });
+      return;
+    }
+    const isSimulated = order.activation_id.startsWith('SIM');
+    const provider = resolveProviderForOrder(order);
+    if (!isSimulated) {
+      if ((provider?.id ?? 'herosms') === 'herosms' && smsClient.isConfigured()) {
+        const statusRes = await smsClient.getStatusAndCode(order.activation_id);
+        if (statusRes.status === 'ok' && statusRes.code) {
+          await smsClient.setStatus(order.activation_id, 6).catch(() => {});
+          db.completeSmsOrder(order.id, statusRes.code);
+        }
+        res.json({ ok: true, ...statusRes, order: db.getOrderById(order.id) });
+        return;
+      }
+      if (provider && getProviderApiKey(provider)) {
+        const statusRes = await checkProviderSmsCode(provider.id, order.activation_id);
+        if (statusRes.status === 'ok' && statusRes.code) {
+          db.completeSmsOrder(order.id, statusRes.code);
+        }
+        res.json({ ok: true, ...statusRes, order: db.getOrderById(order.id) });
+        return;
+      }
+    }
+    const simulatedCode = String(Math.floor(100000 + Math.random() * 900000));
+    db.completeSmsOrder(order.id, simulatedCode);
+    res.json({
+      ok: true,
+      status: 'ok',
+      simulated: true,
+      code: simulatedCode,
+      order: db.getOrderById(order.id),
+    });
+    return;
+  }
+
+  if (action === 'swap') {
+    const swapRes = await replaceHeroSmsOrderNumber(orderId, {
+      reason: 'manual',
+      isAdmin: true,
+      requestingUserId: ADMIN_ID,
+    });
+    if (swapRes.status === 'error' || swapRes.status === 'limit_reached') {
+      res.status(400).json({ error: swapRes.error || 'تعذر تغيير الرقم.' });
+      return;
+    }
+    res.json({ ok: true, ...swapRes });
+    return;
+  }
+
+  if (action === 'cancel') {
+    const cancelRes = await cancelHeroSmsOrder(orderId, {
+      isAdmin: true,
+      requestingUserId: ADMIN_ID,
+    });
+    if (cancelRes.status === 'error') {
+      res.status(400).json({ error: cancelRes.error || 'تعذر إلغاء الطلب التجريبي.' });
+      return;
+    }
+    res.json({ ok: true, ...cancelRes });
+    return;
+  }
+
+  res.status(400).json({ error: 'إجراء الاختبار غير معروف.' });
 });
 
 // ---- Telegraf Controller & Parameterized SMS Endpoint Mapping Config APIs ----

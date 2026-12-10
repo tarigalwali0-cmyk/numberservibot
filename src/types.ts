@@ -135,6 +135,7 @@ export interface BroadcastLogRecord {
 }
 
 export type BotButtonTargetType =
+  | 'submenu'
   | 'builtin'
   | 'service'
   | 'category'
@@ -185,6 +186,7 @@ export interface BotMenuButtonRecord {
   target_type: BotButtonTargetType;
   target_value: string;
   reply_message?: string | null;
+  parent_button_id?: number | null;
   row_width: BotButtonRowWidth;
   sort_order: number;
   is_active: boolean;
@@ -358,5 +360,32 @@ export interface SmsPurchaseTestResult {
   activationId?: string;
   phoneNumber?: string;
   error?: string;
+}
+
+export interface ProviderCatalogSummaryItem {
+  providerId: string;
+  providerName: string;
+  category: 'sms' | 'smm';
+  configured: boolean;
+  publicCatalogAvailable: boolean;
+  liveApi?: boolean;
+  isFallbackPreview?: boolean;
+  totalServices: number;
+  ok: boolean;
+  envVar: string;
+  error?: string;
+}
+
+export interface AdminCatalogTestResult {
+  ok: boolean;
+  sandboxMode: boolean;
+  providerLive: boolean;
+  order?: OrderRecord;
+  activationId?: string;
+  phoneNumber?: string;
+  externalOrderId?: string | null;
+  estimatedCustomerCost?: number;
+  message?: string;
+  adminBalance: number;
 }
 

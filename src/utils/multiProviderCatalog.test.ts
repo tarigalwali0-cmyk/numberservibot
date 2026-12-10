@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildFallbackSmmCatalog,
+  buildFallbackSmsAppsCatalog,
+  buildFallbackSmsCountries,
   filterAndPaginateCatalog,
+  mergeAndFilterAllProviderCatalogs,
   parseFiveSimProductPrices,
   parseFiveSimProducts,
   parseSmmV2Catalog,
   parseSmsPoolServices,
   parseSmsPoolSuggestedCountries,
+  type ProviderCatalogServiceItem,
 } from './multiProviderCatalog.ts';
 
 test('parseFiveSimProducts parses live 5sim dictionary and prioritizes popular apps', () => {
@@ -87,4 +92,106 @@ test('parseSmmV2Catalog and filterAndPaginateCatalog handle SMM providers and se
   const pageRes = filterAndPaginateCatalog(items, { q: 'youtube', page: 1, limit: 10 });
   assert.equal(pageRes.filteredTotal, 1);
   assert.equal(pageRes.items[0].id, '101');
+
+  const byProvider = filterAndPaginateCatalog(items, { q: 'peakerr', page: 1, limit: 10 });
+  assert.equal(byProvider.filteredTotal, 2);
+});
+
+test('buildFallbackSmsAppsCatalog, buildFallbackSmsCountries, and buildFallbackSmmCatalog generate marked preview items', () => {
+  const smsApps = buildFallbackSmsAppsCatalog('grizzlysms', 'GrizzlySMS', [
+    { code: 'wa', name: 'WhatsApp', arabicName: 'واتساب' },
+  ]);
+  assert.equal(smsApps.length, 1);
+  assert.equal(smsApps[0].liveApi, false);
+  assert.equal(smsApps[0].isFallbackPreview, true);
+  assert.equal(smsApps[0].categoryType, 'sms');
+
+  const countries = buildFallbackSmsCountries('vaksms', 25);
+  assert.ok(countries.length >= 10);
+  assert.equal(countries[0].countryId, 'us');
+  assert.ok(countries[0].sellPrice > countries[0].cost);
+
+  const smm = buildFallbackSmmCatalog('bulkfollows', 'BulkFollows', 20);
+  assert.ok(smm.length >= 10);
+  assert.equal(smm[0].liveApi, false);
+  assert.equal(smm[0].isFallbackPreview, true);
+  assert.equal(smm[0].categoryType, 'smm');
+  assert.ok(smm[0].sellPrice > smm[0].basePrice);
+});
+
+test('mergeAndFilterAllProviderCatalogs deduplicates and filters across all providers, types, and import status', () => {
+  const items: ProviderCatalogServiceItem[] = [
+    {
+      id: 'wa',
+      providerId: 'herosms',
+      providerName: 'Hero-SMS',
+      categoryType: 'sms',
+      name: 'واتساب',
+      englishName: 'WhatsApp',
+      category: 'تفعيل SMS فوري',
+      basePrice: 0,
+      sellPrice: 0,
+      currency: 'USD',
+      imported: true,
+    },
+    // Duplicate same providerId + id (different case)
+    {
+      id: 'WA',
+      providerId: 'herosms',
+      providerName: 'Hero-SMS',
+      categoryType: 'sms',
+      name: 'واتساب مكرر',
+      category: 'تفعيل SMS فوري',
+      basePrice: 0,
+      sellPrice: 0,
+      currency: 'USD',
+      imported: false,
+    },
+    {
+      id: 'wa',
+      providerId: 'grizzlysms',
+      providerName: 'GrizzlySMS',
+      categoryType: 'sms',
+      name: 'واتساب',
+      englishName: 'WhatsApp',
+      category: 'تفعيل SMS فوري',
+      basePrice: 0,
+      sellPrice: 0,
+      currency: 'USD',
+      imported: false,
+    },
+    {
+      id: '501',
+      providerId: 'peakerr',
+      providerName: 'Peakerr',
+      categoryType: 'smm',
+      name: 'Instagram Likes HQ',
+      category: 'Instagram',
+      basePrice: 0.4,
+      sellPrice: 0.5,
+      currency: 'USD',
+      imported: false,
+    },
+  ];
+
+  const all = mergeAndFilterAllProviderCatalogs(items, {});
+  assert.equal(all.total, 3);
+  assert.equal(all.importedTotal, 1);
+  assert.equal(all.smsTotal, 2);
+  assert.equal(all.smmTotal, 1);
+
+  const onlySmm = mergeAndFilterAllProviderCatalogs(items, { serviceType: 'smm' });
+  assert.equal(onlySmm.filteredTotal, 1);
+  assert.equal(onlySmm.items[0].providerId, 'peakerr');
+
+  const onlyNotImported = mergeAndFilterAllProviderCatalogs(items, {
+    serviceType: 'sms',
+    importedFilter: 'not_imported',
+  });
+  assert.equal(onlyNotImported.filteredTotal, 1);
+  assert.equal(onlyNotImported.items[0].providerId, 'grizzlysms');
+
+  const searchProvider = mergeAndFilterAllProviderCatalogs(items, { q: 'grizzly' });
+  assert.equal(searchProvider.filteredTotal, 1);
+  assert.equal(searchProvider.items[0].providerId, 'grizzlysms');
 });

@@ -379,7 +379,9 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
 
       {/* Custom Admin Bot Buttons Quick-Access Bar */}
       {(() => {
-        const customButtons = (data.botButtons ?? []).filter((b) => !b.is_system && b.is_active);
+        const customButtons = (data.botButtons ?? []).filter(
+          (b) => !b.is_system && b.is_active && (b.parent_button_id ?? null) === null
+        );
         if (customButtons.length === 0) return null;
         return (
           <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-sky-500/25 bg-sky-500/5 px-4 py-3">
@@ -403,7 +405,24 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                   key={btn.id}
                   type="button"
                   onClick={() => {
-                    if (btn.target_type === 'service') {
+                    if (btn.target_type === 'submenu') {
+                      const children = (data.botButtons ?? []).filter(
+                        (c) => c.is_active && (c.parent_button_id ?? null) === btn.id
+                      );
+                      setSection('catalog');
+                      if (children.length > 0) {
+                        onNotify(
+                          `القائمة الفرعية تتضمن: ${children.map((c) => c.label).join(' • ')}`,
+                          'info',
+                          { title: btn.label, duration: 7000 }
+                        );
+                      } else if (btn.reply_message || btn.target_value) {
+                        onNotify(btn.reply_message || btn.target_value, 'info', {
+                          title: btn.label,
+                          duration: 7000,
+                        });
+                      }
+                    } else if (btn.target_type === 'service') {
                       const svc = data.services.find((s) => String(s.id) === btn.target_value);
                       if (svc) {
                         setSection('catalog');

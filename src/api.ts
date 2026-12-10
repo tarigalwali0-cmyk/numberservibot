@@ -1,4 +1,5 @@
 import type {
+  AdminCatalogTestResult,
   AdminOverviewData,
   BootstrapData,
   BotButtonRowWidth,
@@ -12,6 +13,7 @@ import type {
   DefaultSystemButtonsConfig,
   DeferredCancelRecord,
   OrderRecord,
+  ProviderCatalogSummaryItem,
   ProviderDirectoryItem,
   ServiceApiType,
   SmsConfigDashboardResponse,
@@ -203,6 +205,7 @@ export const api = {
     target_type: BotButtonTargetType;
     target_value: string;
     reply_message?: string | null;
+    parent_button_id?: number | null;
     row_width: BotButtonRowWidth;
     is_active?: boolean;
   }) =>
@@ -220,9 +223,11 @@ export const api = {
       target_type: BotButtonTargetType;
       target_value: string;
       reply_message?: string | null;
+      parent_button_id?: number | null;
       row_width: BotButtonRowWidth;
       is_active?: boolean;
-    }>
+    }>,
+    parentButtonId?: number | null
   ) =>
     request<{
       ok: boolean;
@@ -231,7 +236,10 @@ export const api = {
       botButtons: BotMenuButtonRecord[];
     }>('/api/admin/bot-buttons/batch', {
       method: 'POST',
-      body: JSON.stringify({ buttons }),
+      body: JSON.stringify({
+        buttons,
+        ...(parentButtonId !== undefined ? { parent_button_id: parentButtonId } : {}),
+      }),
     }),
 
   updateBotButton: (
@@ -241,6 +249,7 @@ export const api = {
       target_type?: BotButtonTargetType;
       target_value?: string;
       reply_message?: string | null;
+      parent_button_id?: number | null;
       row_width?: BotButtonRowWidth;
       is_active?: boolean;
     }
@@ -624,18 +633,65 @@ export const api = {
     request<{
       ok: boolean;
       totalLiveServices: number;
-      providers: Array<{
+      providers: ProviderCatalogSummaryItem[];
+    }>(`/api/providers/catalog-summary${refresh ? '?refresh=1' : ''}`),
+
+  getAllProvidersCatalog: (
+    opts: {
+      providerId?: string;
+      type?: 'all' | 'sms' | 'smm';
+      imported?: 'all' | 'imported' | 'not_imported';
+      category?: string;
+      q?: string;
+      page?: number;
+      limit?: number;
+      refresh?: boolean;
+    } = {}
+  ) => {
+    const params = new URLSearchParams();
+    if (opts.providerId && opts.providerId !== 'all') params.set('provider', opts.providerId);
+    if (opts.type && opts.type !== 'all') params.set('type', opts.type);
+    if (opts.imported && opts.imported !== 'all') params.set('imported', opts.imported);
+    if (opts.category && opts.category !== 'all') params.set('category', opts.category);
+    if (opts.q?.trim()) params.set('q', opts.q.trim());
+    if (opts.page) params.set('page', String(opts.page));
+    if (opts.limit) params.set('limit', String(opts.limit));
+    if (opts.refresh) params.set('refresh', '1');
+    const qs = params.toString();
+    return request<{
+      ok: boolean;
+      items: Array<{
+        id: string;
         providerId: string;
         providerName: string;
-        category: 'sms' | 'smm';
-        configured: boolean;
-        publicCatalogAvailable: boolean;
-        totalServices: number;
-        ok: boolean;
-        envVar: string;
-        error?: string;
+        categoryType: 'sms' | 'smm';
+        name: string;
+        englishName?: string;
+        category: string;
+        basePrice: number;
+        sellPrice: number;
+        currency: string;
+        quantityAvailable?: number;
+        min?: number;
+        max?: number;
+        refill?: boolean;
+        cancel?: boolean;
+        imported?: boolean;
+        liveApi?: boolean;
+        isFallbackPreview?: boolean;
       }>;
-    }>(`/api/providers/catalog-summary${refresh ? '?refresh=1' : ''}`),
+      categories: string[];
+      total: number;
+      filteredTotal: number;
+      importedTotal: number;
+      smsTotal: number;
+      smmTotal: number;
+      page: number;
+      limit: number;
+      totalPages: number;
+      providers: ProviderCatalogSummaryItem[];
+    }>(`/api/providers/catalog-all${qs ? `?${qs}` : ''}`);
+  },
 
   getProviderCatalog: (
     providerId: string,
@@ -655,6 +711,8 @@ export const api = {
       categoryType: 'sms' | 'smm';
       configured: boolean;
       publicCatalogAvailable: boolean;
+      liveApi?: boolean;
+      isFallbackPreview?: boolean;
       envVar: string;
       marginPercent: number;
       error?: string;
@@ -675,6 +733,8 @@ export const api = {
         refill?: boolean;
         cancel?: boolean;
         imported?: boolean;
+        liveApi?: boolean;
+        isFallbackPreview?: boolean;
       }>;
       categories: string[];
       total: number;
@@ -698,6 +758,7 @@ export const api = {
       ok: boolean;
       providerId: string;
       serviceId: string;
+      isFallbackPreview?: boolean;
       totalUnfilteredCount?: number;
       countryRule?: {
         mode: 'exclude' | 'only_allowed';
@@ -754,13 +815,19 @@ export const api = {
       price: number;
       customName?: string;
       categoryId?: number;
+      replyMessage?: string | null;
+      addToMainMenu?: boolean;
+      buttonLabel?: string;
+      buttonRowWidth?: BotButtonRowWidth;
     }
   ) =>
     request<{
       ok: boolean;
       serviceId?: number;
       categoryId?: number;
+      botButtonId?: number;
       alreadyExists?: boolean;
+      botButtons?: BotMenuButtonRecord[];
     }>(`/api/admin/providers/catalog/${encodeURIComponent(providerId)}/import-country`, {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -798,18 +865,76 @@ export const api = {
   importProviderCatalogServices: (
     providerId: string,
     payload: {
-      items?: Array<{ id: string; name: string; category?: string; price: number; min?: number; max?: number }>;
+      items?: Array<{
+        id: string;
+        name: string;
+        category?: string;
+        price: number;
+        min?: number;
+        max?: number;
+        replyMessage?: string | null;
+      }>;
       importTopCount?: number;
       categoryId?: number;
+      customName?: string;
+      replyMessage?: string | null;
+      addToMainMenu?: boolean;
+      buttonLabel?: string;
+      buttonRowWidth?: BotButtonRowWidth;
     }
   ) =>
-    request<{ ok: boolean; addedCount: number; skippedCount: number; categoryId?: number; addedServiceIds?: number[] }>(
-      `/api/admin/providers/catalog/${encodeURIComponent(providerId)}/import`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
+    request<{
+      ok: boolean;
+      addedCount: number;
+      skippedCount: number;
+      categoryId?: number;
+      addedServiceIds?: number[];
+      addedButtons?: number;
+      botButtons?: BotMenuButtonRecord[];
+    }>(`/api/admin/providers/catalog/${encodeURIComponent(providerId)}/import`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  runAdminCatalogTestService: (payload: {
+    providerId: string;
+    serviceId: string;
+    serviceName: string;
+    categoryType: 'sms' | 'smm';
+    countryId?: string;
+    countryName?: string;
+    targetLink?: string;
+    quantity?: number;
+    unitPrice?: number;
+    sandboxMode?: boolean;
+  }) =>
+    request<AdminCatalogTestResult>('/api/admin/catalog/test-service', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  runAdminCatalogTestAction: (
+    orderId: number,
+    action: 'check' | 'swap' | 'cancel' | 'check_smm'
+  ) =>
+    request<{
+      ok: boolean;
+      status?: string;
+      code?: string;
+      simulated?: boolean;
+      oldPhone?: string | null;
+      newPhone?: string;
+      newActivationId?: string;
+      refundedAmount?: number;
+      newBalance?: number;
+      remains?: string;
+      startCount?: string;
+      order?: OrderRecord;
+      error?: string;
+    }>(`/api/admin/catalog/test-service/${orderId}/action`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }),
 
   // Telegraf & SMS Endpoint Mapping Configuration APIs
   getSmsConfigDashboard: () => request<SmsConfigDashboardResponse>('/api/sms-config/mappings'),

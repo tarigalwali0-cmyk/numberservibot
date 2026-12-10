@@ -44,6 +44,7 @@ import {
 } from './services/smsCountryRules.ts';
 import {
   buildTelegramMainMenuKeyboard,
+  buildTelegramSubmenuKeyboard,
   isValidExternalButtonUrl,
   renderServiceReplyMessage,
   type BotMenuButtonRecord,
@@ -1796,6 +1797,50 @@ class TelegramBotBridge {
       return;
     }
 
+    if (data.startsWith('submenu_btn_')) {
+      const btnId = Number.parseInt(data.replace('submenu_btn_', ''), 10);
+      const btn = db.getBotButtonById(btnId);
+      if (!btn || !btn.is_active) {
+        await this.answerCallback(cq.id, '⚠️ هذه القائمة غير متاحة حالياً.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      const showHero = db.getSetting('show_herosms_section', '1') === '1';
+      const showJap = db.getSetting('show_jap_section', '1') === '1';
+      const heroLabel = db.getSetting('herosms_section_label', '📱 جميع برمجيات Hero-SMS');
+      const japLabel = db.getSetting('jap_section_label', '🚀 جميع خدمات JAP');
+      const navBack = db.getDefaultNavButton('back_main');
+
+      const promptTemplate =
+        btn.reply_message?.trim() ||
+        btn.target_value?.trim() ||
+        'إختر مايناسبك من الأسفل:';
+      const renderedText =
+        renderServiceReplyMessage(promptTemplate, {
+          serviceName: btn.label,
+          price: 0,
+          balance: user.balance,
+          userName: user.first_name || user.username || 'العميل',
+        }) || promptTemplate;
+
+      const keyboard = buildTelegramSubmenuKeyboard(db.getBotButtons(false), btn, {
+        showHero,
+        showJap,
+        heroLabel,
+        japLabel,
+        backLabel: '⬅️ رجوع',
+        mainMenuLabel: navBack.label,
+      });
+
+      await this.editMessage(
+        chatId,
+        msgId,
+        `${btn.label}\n━━━━━━━━━━━━━━━━━━\n${renderedText}`,
+        keyboard
+      );
+      return;
+    }
+
     if (data.startsWith('custom_btn_')) {
       const btnId = Number.parseInt(data.replace('custom_btn_', ''), 10);
       const btn = db.getBotButtonById(btnId);
@@ -1811,11 +1856,23 @@ class TelegramBotBridge {
           balance: user.balance,
           userName: user.first_name || user.username || 'العميل',
         }) || btn.target_value;
+      const children = db.getBotButtonsByParent(btn.id, false);
+      const keyboard =
+        children.length > 0
+          ? buildTelegramSubmenuKeyboard(db.getBotButtons(false), btn, {
+              showHero: db.getSetting('show_herosms_section', '1') === '1',
+              showJap: db.getSetting('show_jap_section', '1') === '1',
+              heroLabel: db.getSetting('herosms_section_label', '📱 جميع برمجيات Hero-SMS'),
+              japLabel: db.getSetting('jap_section_label', '🚀 جميع خدمات JAP'),
+              backLabel: '⬅️ رجوع',
+              mainMenuLabel: db.getDefaultNavButton('back_main').label,
+            })
+          : [[{ text: '🔙 العودة للقائمة الرئيسية', callback_data: 'main_menu' }]];
       await this.editMessage(
         chatId,
         msgId,
         `${btn.label}\n━━━━━━━━━━━━━━━━━━\n${renderedText}`,
-        [[{ text: '🔙 العودة للقائمة الرئيسية', callback_data: 'main_menu' }]]
+        keyboard
       );
       return;
     }

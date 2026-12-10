@@ -168,9 +168,14 @@ export default function DefaultBotButtonsManager({
     );
   }, [defaultMainButtons, mainSearch]);
 
+  const rootButtons = useMemo(
+    () => botButtons.filter((b) => (b.parent_button_id ?? null) === null),
+    [botButtons]
+  );
+
   // Live main menu keyboard rows preview
   const liveMainMenuPreviewRows = useMemo(() => {
-    const active = botButtons.filter((b) => b.is_active);
+    const active = rootButtons.filter((b) => b.is_active);
     const rows: BotMenuButtonRecord[][] = [];
     let halfBuffer: BotMenuButtonRecord[] = [];
     for (const btn of active) {
@@ -190,7 +195,7 @@ export default function DefaultBotButtonsManager({
     }
     if (halfBuffer.length > 0) rows.push(halfBuffer);
     return rows;
-  }, [botButtons]);
+  }, [rootButtons]);
 
   const activeMainDefaultCount = defaultMainButtons.filter((b) => b.is_active).length;
   const activeSmsOrderCount = systemConfig.smsOrderButtons.filter((b) => b.is_active).length;
@@ -385,7 +390,7 @@ export default function DefaultBotButtonsManager({
             ) : (
               <div className="space-y-2.5">
                 {filteredMainButtons.map((btn) => {
-                  const realIdx = botButtons.findIndex((b) => b.id === btn.id);
+                  const realIdx = rootButtons.findIndex((b) => b.id === btn.id);
                   const draftLabel = mainLabelDrafts[btn.id] ?? btn.label;
                   const draftReply = mainReplyDrafts[btn.id] ?? '';
                   const isDirty =
@@ -450,7 +455,7 @@ export default function DefaultBotButtonsManager({
                           </button>
                           <button
                             type="button"
-                            disabled={realIdx === botButtons.length - 1 || isBusy}
+                            disabled={realIdx === rootButtons.length - 1 || isBusy}
                             title="تحريك لأسفل"
                             onClick={async () => {
                               setBusyKey(`move_down_${btn.id}`);

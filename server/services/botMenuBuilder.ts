@@ -1,4 +1,5 @@
 export type BotButtonTargetType =
+  | 'submenu'
   | 'builtin'
   | 'service'
   | 'category'
@@ -14,6 +15,7 @@ export interface BotMenuButtonRecord {
   target_type: BotButtonTargetType;
   target_value: string;
   reply_message?: string | null;
+  parent_button_id?: number | null;
   row_width: BotButtonRowWidth;
   sort_order: number;
   is_active: boolean;
@@ -56,6 +58,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     label: '🛍️ تصفح الأقسام والخدمات',
     target_type: 'builtin',
     target_value: 'categories_menu',
+    parent_button_id: null,
     row_width: 'full',
     sort_order: 10,
     is_active: true,
@@ -65,6 +68,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     label: '📱 جميع برمجيات Hero-SMS',
     target_type: 'builtin',
     target_value: 'herosms_apps_p_0',
+    parent_button_id: null,
     row_width: 'half',
     sort_order: 20,
     is_active: true,
@@ -74,6 +78,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     label: '🚀 جميع خدمات JAP',
     target_type: 'builtin',
     target_value: 'jap_cats_p_0',
+    parent_button_id: null,
     row_width: 'half',
     sort_order: 30,
     is_active: true,
@@ -83,6 +88,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     label: '🐻 جميع برمجيات Grizzly SMS',
     target_type: 'builtin',
     target_value: 'mp_sms_grizzlysms_p_0',
+    parent_button_id: null,
     row_width: 'half',
     sort_order: 32,
     is_active: true,
@@ -92,6 +98,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     label: '🛡️ جميع برمجيات SMSPool',
     target_type: 'builtin',
     target_value: 'mp_sms_smspool_p_0',
+    parent_button_id: null,
     row_width: 'half',
     sort_order: 34,
     is_active: true,
@@ -101,6 +108,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     label: '👑 جميع خدمات SMMKings',
     target_type: 'builtin',
     target_value: 'mp_smm_smmkings_cats_p_0',
+    parent_button_id: null,
     row_width: 'full',
     sort_order: 36,
     is_active: true,
@@ -110,6 +118,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     label: '🌐 جميع المواقع المرتبطة (API)',
     target_type: 'builtin',
     target_value: 'all_api_providers',
+    parent_button_id: null,
     row_width: 'full',
     sort_order: 40,
     is_active: true,
@@ -119,6 +128,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     label: '💳 شحن الرصيد',
     target_type: 'builtin',
     target_value: 'deposit_menu',
+    parent_button_id: null,
     row_width: 'half',
     sort_order: 50,
     is_active: true,
@@ -128,6 +138,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     label: '👤 حسابي ومحفظتي',
     target_type: 'builtin',
     target_value: 'my_profile',
+    parent_button_id: null,
     row_width: 'half',
     sort_order: 60,
     is_active: true,
@@ -137,6 +148,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     label: '📦 طلباتي الأخيرة',
     target_type: 'builtin',
     target_value: 'my_orders',
+    parent_button_id: null,
     row_width: 'half',
     sort_order: 70,
     is_active: true,
@@ -146,6 +158,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     label: '👥 رابط الإحالة والأرباح',
     target_type: 'builtin',
     target_value: 'my_referral',
+    parent_button_id: null,
     row_width: 'half',
     sort_order: 80,
     is_active: true,
@@ -155,6 +168,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     label: '💬 الدعم الفني والاستفسارات',
     target_type: 'builtin',
     target_value: 'contact_support',
+    parent_button_id: null,
     row_width: 'full',
     sort_order: 90,
     is_active: true,
@@ -163,6 +177,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
 ];
 
 const VALID_TARGET_TYPES = new Set<BotButtonTargetType>([
+  'submenu',
   'builtin',
   'service',
   'category',
@@ -172,6 +187,9 @@ const VALID_TARGET_TYPES = new Set<BotButtonTargetType>([
 ]);
 
 const VALID_BUILTIN_VALUES = new Set(BUILTIN_BUTTON_ACTIONS.map((a) => a.value));
+
+export const DEFAULT_SUBMENU_PROMPT =
+  'إختر مايناسبك من الأسفل، أو تصفح الأقسام والخدمات المتوفرة:';
 
 /**
  * Strictly validates that an external button URL uses http:// or https:// only.
@@ -195,6 +213,7 @@ export interface ValidateBotButtonResult {
     target_type: BotButtonTargetType;
     target_value: string;
     reply_message: string | null;
+    parent_button_id: number | null;
     row_width: BotButtonRowWidth;
     is_active: boolean;
   };
@@ -205,6 +224,7 @@ export function validateBotButtonInput(input: {
   target_type?: unknown;
   target_value?: unknown;
   reply_message?: unknown;
+  parent_button_id?: unknown;
   row_width?: unknown;
   is_active?: unknown;
 }): ValidateBotButtonResult {
@@ -224,8 +244,38 @@ export function validateBotButtonInput(input: {
     };
   }
 
-  const targetValue = String(input.target_value ?? '').trim();
-  if (!targetValue) {
+  let parentButtonId: number | null = null;
+  if (
+    input.parent_button_id !== undefined &&
+    input.parent_button_id !== null &&
+    String(input.parent_button_id).trim() !== ''
+  ) {
+    const parsedParent = Number(input.parent_button_id);
+    if (!Number.isInteger(parsedParent) || parsedParent <= 0) {
+      return {
+        ok: false,
+        error: 'معرّف الزر الأب غير صالح.',
+      };
+    }
+    parentButtonId = parsedParent;
+  }
+
+  let targetValue = String(input.target_value ?? '').trim();
+  if (rawType === 'submenu') {
+    if (!targetValue) {
+      const replyFallback =
+        input.reply_message !== null && input.reply_message !== undefined
+          ? String(input.reply_message).trim()
+          : '';
+      targetValue = replyFallback || DEFAULT_SUBMENU_PROMPT;
+    }
+    if (targetValue.length > 1500) {
+      return {
+        ok: false,
+        error: 'نص رسالة القائمة الفرعية طويل جداً (الحد الأقصى 1500 حرف).',
+      };
+    }
+  } else if (!targetValue) {
     return {
       ok: false,
       error: 'يرجى تحديد الخدمة أو الوجهة المرتبطة بالزر.',
@@ -286,7 +336,8 @@ export function validateBotButtonInput(input: {
         rawType === 'service' || rawType === 'category'
           ? String(Number.parseInt(targetValue, 10))
           : targetValue,
-      reply_message: rawReply || null,
+      reply_message: rawReply || (rawType === 'submenu' ? targetValue : null),
+      parent_button_id: parentButtonId,
       row_width: rowWidth,
       is_active: isActive,
     },
@@ -343,12 +394,21 @@ export function findDuplicateAndOrphanBotButtons(
   validCategoryIds: ReadonlySet<number>
 ): BotButtonCleanupPlan {
   const ordered = [...buttons].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
+  const validButtonIds = new Set(ordered.map((b) => b.id));
   const seenTargets = new Set<string>();
   const duplicateIds: number[] = [];
   const orphanIds: number[] = [];
   const keptButtons: BotMenuButtonRecord[] = [];
 
   for (const btn of ordered) {
+    if (
+      btn.parent_button_id != null &&
+      (!validButtonIds.has(btn.parent_button_id) || btn.parent_button_id === btn.id)
+    ) {
+      orphanIds.push(btn.id);
+      continue;
+    }
+
     if (btn.target_type === 'service') {
       const sid = Number.parseInt(btn.target_value, 10);
       if (!Number.isFinite(sid) || !validServiceIds.has(sid)) {
@@ -364,10 +424,13 @@ export function findDuplicateAndOrphanBotButtons(
       }
     }
 
+    const parentScope = btn.parent_button_id ?? 0;
     const key =
-      btn.target_type === 'text'
-        ? `text:${btn.label.trim().toLowerCase()}:${btn.target_value.trim().toLowerCase()}`
-        : `${btn.target_type}:${btn.target_value.trim().toLowerCase()}`;
+      btn.target_type === 'submenu'
+        ? `parent:${parentScope}:submenu:${btn.label.trim().toLowerCase()}`
+        : btn.target_type === 'text'
+          ? `parent:${parentScope}:text:${btn.label.trim().toLowerCase()}:${btn.target_value.trim().toLowerCase()}`
+          : `parent:${parentScope}:${btn.target_type}:${btn.target_value.trim().toLowerCase()}`;
 
     if (seenTargets.has(key)) {
       duplicateIds.push(btn.id);
@@ -396,6 +459,9 @@ export function resolveTelegramInlineButton(
     }
   }
 
+  if (btn.target_type === 'submenu') {
+    return { text, callback_data: `submenu_btn_${btn.id}` };
+  }
   if (btn.target_type === 'url') {
     if (!isValidExternalButtonUrl(btn.target_value)) return null;
     return { text, url: btn.target_value };
@@ -437,18 +503,20 @@ export function resolveTelegramInlineButton(
 }
 
 /**
- * Packs active buttons into Telegram keyboard rows respecting sort_order and full/half width.
+ * Packs active buttons into Telegram keyboard rows respecting sort_order, parent_button_id scope, and full/half width.
  */
 export function packBotButtonRows(
   buttons: BotMenuButtonRecord[],
-  opts?: { showHero?: boolean; showJap?: boolean }
+  opts?: { showHero?: boolean; showJap?: boolean; parentButtonId?: number | null }
 ): BotMenuButtonRecord[][] {
   const showHero = opts?.showHero ?? true;
   const showJap = opts?.showJap ?? true;
+  const targetParent = opts?.parentButtonId ?? null;
 
   const visible = [...buttons]
     .filter((b) => {
       if (!b.is_active) return false;
+      if ((b.parent_button_id ?? null) !== targetParent) return false;
       if (b.is_system && b.target_type === 'builtin') {
         if (b.target_value === 'herosms_apps_p_0' && !showHero) return false;
         if (b.target_value === 'jap_cats_p_0' && !showJap) return false;
@@ -483,7 +551,7 @@ export function packBotButtonRows(
 }
 
 /**
- * Builds the final Telegram inline_keyboard array for /start and main_menu.
+ * Builds the final Telegram inline_keyboard array for /start and main_menu (top-level buttons only).
  */
 export function buildTelegramMainMenuKeyboard(
   buttons: BotMenuButtonRecord[],
@@ -500,6 +568,7 @@ export function buildTelegramMainMenuKeyboard(
   const packed = packBotButtonRows(buttons, {
     showHero: opts.showHero,
     showJap: opts.showJap,
+    parentButtonId: null,
   });
 
   const kb: TelegramInlineButton[][] = [];
@@ -528,3 +597,63 @@ export function buildTelegramMainMenuKeyboard(
 
   return kb;
 }
+
+/**
+ * Builds the Telegram inline_keyboard array for any nested submenu button screen.
+ */
+export function buildTelegramSubmenuKeyboard(
+  buttons: BotMenuButtonRecord[],
+  parentButton: Pick<BotMenuButtonRecord, 'id' | 'parent_button_id'>,
+  opts?: {
+    showHero?: boolean;
+    showJap?: boolean;
+    heroLabel?: string;
+    japLabel?: string;
+    backLabel?: string;
+    mainMenuLabel?: string;
+  }
+): TelegramInlineButton[][] {
+  const packed = packBotButtonRows(buttons, {
+    showHero: opts?.showHero,
+    showJap: opts?.showJap,
+    parentButtonId: parentButton.id,
+  });
+
+  const kb: TelegramInlineButton[][] = [];
+  for (const row of packed) {
+    const resolvedRow = row
+      .map((btn) =>
+        resolveTelegramInlineButton(btn, {
+          heroLabel: opts?.heroLabel,
+          japLabel: opts?.japLabel,
+        })
+      )
+      .filter((b): b is TelegramInlineButton => b !== null);
+    if (resolvedRow.length > 0) {
+      kb.push(resolvedRow);
+    }
+  }
+
+  if (parentButton.parent_button_id != null) {
+    kb.push([
+      {
+        text: opts?.backLabel?.trim() || '⬅️ رجوع',
+        callback_data: `submenu_btn_${parentButton.parent_button_id}`,
+      },
+      {
+        text: opts?.mainMenuLabel?.trim() || '🏠 القائمة الرئيسية',
+        callback_data: 'main_menu',
+      },
+    ]);
+  } else {
+    kb.push([
+      {
+        text: opts?.backLabel?.trim() || '⬅️ رجوع',
+        callback_data: 'main_menu',
+      },
+    ]);
+  }
+
+  return kb;
+}
+

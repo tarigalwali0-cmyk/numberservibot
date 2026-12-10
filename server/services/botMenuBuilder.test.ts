@@ -407,3 +407,170 @@ test('deleting a service cleans up referencing bot buttons and Telegram svc_ cal
   }
 });
 
+test('validateBotButtonInput accepts submenu with default prompt and parent_button_id validation', () => {
+  const validSubmenu = validateBotButtonInput({
+    label: 'بدء طلبية رشق جديدة',
+    target_type: 'submenu',
+    target_value: '',
+  });
+  assert.equal(validSubmenu.ok, true);
+  assert.equal(validSubmenu.normalized?.target_type, 'submenu');
+  assert.ok((validSubmenu.normalized?.target_value.length ?? 0) > 0);
+  assert.equal(validSubmenu.normalized?.parent_button_id, null);
+
+  const validChild = validateBotButtonInput({
+    label: '📸 إنستقرام Instagram',
+    target_type: 'submenu',
+    target_value: 'اختر خدمة إنستقرام:',
+    parent_button_id: 42,
+  });
+  assert.equal(validChild.ok, true);
+  assert.equal(validChild.normalized?.parent_button_id, 42);
+
+  const invalidParent = validateBotButtonInput({
+    label: 'زر غير صالح',
+    target_type: 'text',
+    target_value: 'مرحباً',
+    parent_button_id: -5,
+  });
+  assert.equal(invalidParent.ok, false);
+});
+
+test('Telegram /start isolates root buttons from nested submenu options, and submenu_btn_ navigates 2 levels cleanly', async () => {
+  const calls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+  telegramBot.clearConversations();
+  telegramBot.setApiTransport(async (method, payload): Promise<TelegramApiResponse> => {
+    calls.push({ method, payload });
+    if (method === 'getChatMember') return { ok: true, result: { status: 'member' } };
+    return { ok: true, result: { message_id: calls.length } };
+  });
+
+  const rootSub = db.addBotButton({
+    label: 'بدء طلبية رشق جديدة',
+    target_type: 'submenu',
+    target_value: 'إختر مايناسبك من الأسفل ، كل قسم يحتوي على عدة خدمات 🔥',
+    reply_message: 'إختر مايناسبك من الأسفل ، كل قسم يحتوي على عدة خدمات 🔥',
+    row_width: 'full',
+  });
+  const igChild = db.addBotButton({
+    label: '📸 إنستقرام Instagram',
+    target_type: 'submenu',
+    target_value: 'اختر خدمة إنستقرام المطلوبة:',
+    reply_message: 'اختر خدمة إنستقرام المطلوبة:',
+    parent_button_id: rootSub.id,
+    row_width: 'full',
+  });
+  const tgChild = db.addBotButton({
+    label: '✈️ تيليجرام Telegram',
+    target_type: 'text',
+    target_value: 'أقسام تيليجرام المتوفرة حالياً.',
+    parent_button_id: rootSub.id,
+    row_width: 'full',
+  });
+  const igFollowersLeaf = db.addBotButton({
+    label: '👤 متابعين إنستقرام',
+    target_type: 'service',
+    target_value: '1',
+    parent_button_id: igChild.id,
+    row_width: 'full',
+  });
+
+  try {
+    // Sibling move up/down stays strictly scoped to children of rootSub
+    db.moveBotButton(tgChild.id, 'up');
+    const orderedChildren = db.getBotButtonsByParent(rootSub.id, true);
+    assert.equal(orderedChildren[0].id, tgChild.id);
+    assert.equal(orderedChildren[1].id, igChild.id);
+    // Restore original order
+    db.moveBotButton(igChild.id, 'up');
+
+    // Cycle check prevents parent pointing to descendant
+    assert.equal(db.hasParentButtonCycle(rootSub.id, igChild.id), true);
+    assert.equal(db.hasParentButtonCycle(igFollowersLeaf.id, rootSub.id), false);
+
+    // 1. /start must display rootSub but MUST NOT leak igChild or igFollowersLeaf onto root keyboard
+    const custId = 777666555;
+    await telegramBot.handleUpdate({
+      update_id: 980,
+      message: {
+        message_id: 1,
+        chat: { id: custId },
+        from: { id: custId, first_name: 'طلال' },
+        text: '/start',
+      },
+    });
+    const startMsg = [...calls]
+      .reverse()
+      .find((c) => c.method === 'sendMessage' && c.payload.chat_id === custId);
+    assert.ok(startMsg);
+    const rootFlat = (
+      startMsg.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(rootFlat.some((b) => b.callback_data === `submenu_btn_${rootSub.id}`));
+    assert.equal(
+      rootFlat.some((b) => b.callback_data === `submenu_btn_${igChild.id}`),
+      false,
+      'Child submenu buttons must not leak onto /start'
+    );
+    assert.equal(
+      rootFlat.some((b) => b.text === '👤 متابعين إنستقرام'),
+      false,
+      'Grandchild buttons must not leak onto /start'
+    );
+
+    // 2. Clicking submenu_btn_<rootSub.id> shows intro text + level-1 children + Back -> main_menu
+    await telegramBot.handleUpdate({
+      update_id: 981,
+      callback_query: {
+        id: 'cq_sub_lvl1',
+        from: { id: custId, first_name: 'طلال' },
+        data: `submenu_btn_${rootSub.id}`,
+        message: { message_id: 2, chat: { id: custId } },
+      },
+    });
+    const lvl1Edit = [...calls].reverse().find((c) => c.method === 'editMessageText');
+    assert.ok(lvl1Edit);
+    assert.ok(String(lvl1Edit.payload.text ?? '').includes('إختر مايناسبك من الأسفل'));
+    const lvl1Flat = (
+      lvl1Edit.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(lvl1Flat.some((b) => b.callback_data === `submenu_btn_${igChild.id}`));
+    assert.ok(lvl1Flat.some((b) => b.callback_data === `custom_btn_${tgChild.id}`));
+    assert.ok(lvl1Flat.some((b) => b.callback_data === 'main_menu'));
+
+    // 3. Clicking submenu_btn_<igChild.id> shows level-2 button + Back -> submenu_btn_<rootSub.id>
+    await telegramBot.handleUpdate({
+      update_id: 982,
+      callback_query: {
+        id: 'cq_sub_lvl2',
+        from: { id: custId, first_name: 'طلال' },
+        data: `submenu_btn_${igChild.id}`,
+        message: { message_id: 2, chat: { id: custId } },
+      },
+    });
+    const lvl2Edit = [...calls].reverse().find((c) => c.method === 'editMessageText');
+    assert.ok(lvl2Edit);
+    const lvl2Flat = (
+      lvl2Edit.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(lvl2Flat.some((b) => b.callback_data === 'svc_1'));
+    assert.ok(lvl2Flat.some((b) => b.callback_data === `submenu_btn_${rootSub.id}`));
+
+    // 4. Deleting rootSub recursively removes igChild, tgChild, and igFollowersLeaf
+    assert.equal(db.deleteBotButton(rootSub.id), true);
+    assert.equal(db.getBotButtonById(igChild.id), null);
+    assert.equal(db.getBotButtonById(tgChild.id), null);
+    assert.equal(db.getBotButtonById(igFollowersLeaf.id), null);
+  } finally {
+    if (db.getBotButtonById(rootSub.id)) db.deleteBotButton(rootSub.id);
+    telegramBot.setApiTransport(null);
+  }
+});
+
+

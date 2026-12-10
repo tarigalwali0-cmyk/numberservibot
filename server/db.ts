@@ -1260,6 +1260,25 @@ class InMemoryDatabase {
     return list.sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
   }
 
+  getBotButtonsByParent(parentId: number | null, includeInactive = false): BotMenuButtonRecord[] {
+    const targetParent = parentId ?? null;
+    return this.getBotButtons(includeInactive).filter(
+      (b) => (b.parent_button_id ?? null) === targetParent
+    );
+  }
+
+  hasParentButtonCycle(buttonId: number, candidateParentId: number | null): boolean {
+    let curr = candidateParentId ?? null;
+    const visited = new Set<number>([buttonId]);
+    while (curr !== null) {
+      if (visited.has(curr)) return true;
+      visited.add(curr);
+      const parent = this.botButtons.get(curr);
+      curr = parent?.parent_button_id ?? null;
+    }
+    return false;
+  }
+
   getBotButtonById(id: number): BotMenuButtonRecord | null {
     return this.botButtons.get(id) ?? null;
   }
@@ -1269,6 +1288,7 @@ class InMemoryDatabase {
     target_type: BotButtonTargetType;
     target_value: string;
     reply_message?: string | null;
+    parent_button_id?: number | null;
     row_width?: BotButtonRowWidth;
     is_active?: boolean;
   }): BotMenuButtonRecord {
@@ -1281,6 +1301,7 @@ class InMemoryDatabase {
       target_type: params.target_type,
       target_value: params.target_value.trim(),
       reply_message: params.reply_message?.trim() || null,
+      parent_button_id: params.parent_button_id ?? null,
       row_width: params.row_width === 'half' ? 'half' : 'full',
       sort_order: maxSort + 10,
       is_active: params.is_active ?? true,
@@ -1322,7 +1343,14 @@ class InMemoryDatabase {
     updates: Partial<
       Pick<
         BotMenuButtonRecord,
-        'label' | 'target_type' | 'target_value' | 'reply_message' | 'row_width' | 'is_active' | 'sort_order'
+        | 'label'
+        | 'target_type'
+        | 'target_value'
+        | 'reply_message'
+        | 'parent_button_id'
+        | 'row_width'
+        | 'is_active'
+        | 'sort_order'
       >
     >
   ): BotMenuButtonRecord | null {
@@ -1339,6 +1367,9 @@ class InMemoryDatabase {
     }
     if (updates.reply_message !== undefined) {
       btn.reply_message = updates.reply_message?.trim() || null;
+    }
+    if (updates.parent_button_id !== undefined) {
+      btn.parent_button_id = updates.parent_button_id ?? null;
     }
     if (updates.row_width === 'full' || updates.row_width === 'half') {
       btn.row_width = updates.row_width;
@@ -1372,28 +1403,49 @@ class InMemoryDatabase {
   }
 
   moveBotButton(id: number, direction: 'up' | 'down'): BotMenuButtonRecord[] {
-    const ordered = this.getBotButtons(true);
-    const idx = ordered.findIndex((b) => b.id === id);
-    if (idx === -1) return ordered;
+    const target = this.botButtons.get(id);
+    if (!target) return this.getBotButtons(true);
+    const parentScope = target.parent_button_id ?? null;
+    const siblings = this.getBotButtonsByParent(parentScope, true);
+    const idx = siblings.findIndex((b) => b.id === id);
+    if (idx === -1) return this.getBotButtons(true);
     const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
-    if (swapIdx < 0 || swapIdx >= ordered.length) return ordered;
+    if (swapIdx < 0 || swapIdx >= siblings.length) return this.getBotButtons(true);
 
-    const current = ordered[idx];
-    const neighbor = ordered[swapIdx];
+    const current = siblings[idx];
+    const neighbor = siblings[swapIdx];
     const tempSort = current.sort_order;
     current.sort_order = neighbor.sort_order;
     neighbor.sort_order = tempSort;
 
-    // Normalize unique sort_order increments so consecutive swaps always work cleanly
-    const reordered = this.getBotButtons(true);
-    reordered.forEach((b, i) => {
-      b.sort_order = (i + 1) * 10;
+    // Normalize unique sort_order increments per sibling level so swaps never stall or collide
+    const reorderedSiblings = this.getBotButtonsByParent(parentScope, true);
+    const sortSlots = reorderedSiblings.map((b) => b.sort_order).sort((a, b) => a - b);
+    reorderedSiblings.forEach((b, i) => {
+      const slot = sortSlots[i] ?? (i + 1) * 10;
+      const prevSlot = i > 0 ? reorderedSiblings[i - 1].sort_order : -Infinity;
+      b.sort_order = slot <= prevSlot ? prevSlot + 10 : slot;
     });
-    return reordered;
+    return this.getBotButtons(true);
   }
 
   deleteBotButton(id: number): boolean {
-    return this.botButtons.delete(id);
+    if (!this.botButtons.has(id)) return false;
+    const toDelete = new Set<number>([id]);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const btn of this.botButtons.values()) {
+        if (btn.parent_button_id != null && toDelete.has(btn.parent_button_id) && !toDelete.has(btn.id)) {
+          toDelete.add(btn.id);
+          added = true;
+        }
+      }
+    }
+    for (const delId of toDelete) {
+      this.botButtons.delete(delId);
+    }
+    return true;
   }
 
   cleanupDuplicateAndOrphanBotButtons(): {

@@ -21,6 +21,8 @@ export interface ProviderCatalogServiceItem {
   refill?: boolean;
   cancel?: boolean;
   imported?: boolean;
+  liveApi?: boolean;
+  isFallbackPreview?: boolean;
 }
 
 export interface ProviderCountryPriceItem {
@@ -92,6 +94,7 @@ export function parseFiveSimProducts(
       sellPrice: price > 0 ? applyProfitMargin(price, marginPercent) : 0,
       currency: 'USD',
       quantityAvailable: qty,
+      liveApi: true,
     });
   }
 
@@ -184,6 +187,7 @@ export function parseSmsPoolServices(raw: unknown): ProviderCatalogServiceItem[]
       basePrice: 0,
       sellPrice: 0,
       currency: 'USD',
+      liveApi: true,
     });
   }
 
@@ -256,6 +260,7 @@ export function parseSmsActivateCatalog(
     basePrice: 0,
     sellPrice: 0,
     currency: 'USD',
+    liveApi: true,
   }));
 }
 
@@ -283,7 +288,228 @@ export function parseSmmV2Catalog(
     max: svc.max,
     refill: svc.refill,
     cancel: svc.cancel,
+    liveApi: true,
   }));
+}
+
+export function buildFallbackSmsAppsCatalog(
+  providerId: string,
+  providerName: string,
+  apps: Array<{ code: string; name: string; arabicName: string }>,
+  categoryLabel = 'تفعيل SMS فوري (معاينة مرجعية)'
+): ProviderCatalogServiceItem[] {
+  return apps.map((app) => ({
+    id: app.code,
+    providerId,
+    providerName,
+    categoryType: 'sms',
+    name: app.arabicName,
+    englishName: app.name,
+    category: categoryLabel,
+    basePrice: 0,
+    sellPrice: 0,
+    currency: 'USD',
+    liveApi: false,
+    isFallbackPreview: true,
+  }));
+}
+
+const REFERENCE_SMS_COUNTRIES: Array<{
+  countryId: string;
+  countryName: string;
+  baseCost: number;
+  count: number;
+}> = [
+  { countryId: '187', countryName: 'الولايات المتحدة (USA)', baseCost: 0.95, count: 420 },
+  { countryId: '53', countryName: 'السعودية (Saudi Arabia)', baseCost: 1.15, count: 165 },
+  { countryId: '95', countryName: 'الإمارات (UAE)', baseCost: 1.25, count: 140 },
+  { countryId: '16', countryName: 'المملكة المتحدة (UK)', baseCost: 0.65, count: 680 },
+  { countryId: '36', countryName: 'كندا (Canada)', baseCost: 0.72, count: 310 },
+  { countryId: '43', countryName: 'ألمانيا (Germany)', baseCost: 0.85, count: 290 },
+  { countryId: '48', countryName: 'هولندا (Netherlands)', baseCost: 0.58, count: 245 },
+  { countryId: '78', countryName: 'فرنسا (France)', baseCost: 0.62, count: 210 },
+  { countryId: '6', countryName: 'إندونيسيا (Indonesia)', baseCost: 0.25, count: 1200 },
+  { countryId: '21', countryName: 'مصر (Egypt)', baseCost: 0.45, count: 390 },
+  { countryId: '62', countryName: 'تركيا (Turkey)', baseCost: 0.55, count: 260 },
+  { countryId: '0', countryName: 'روسيا (Russia)', baseCost: 0.32, count: 950 },
+];
+
+export function buildFallbackSmsCountries(
+  providerId: string,
+  marginPercent: number
+): ProviderCountryPriceItem[] {
+  const isVak = providerId === 'vaksms';
+  const countryMap: Record<string, string> = {
+    '187': 'us',
+    '16': 'gb',
+    '43': 'de',
+    '48': 'nl',
+    '78': 'fr',
+    '6': 'id',
+    '0': 'ru',
+  };
+  return REFERENCE_SMS_COUNTRIES.map((c) => {
+    const id = isVak ? countryMap[c.countryId] ?? c.countryId : c.countryId;
+    return {
+      countryId: id,
+      countryName: c.countryName,
+      operator: 'معاينة مرجعية (Sandbox)',
+      cost: c.baseCost,
+      sellPrice: applyProfitMargin(c.baseCost, marginPercent),
+      count: c.count,
+      currency: 'USD',
+    };
+  });
+}
+
+const REFERENCE_SMM_PRESETS: Array<{
+  idSuffix: string;
+  name: string;
+  category: string;
+  baseRate: number;
+  min: number;
+  max: number;
+  refill: boolean;
+}> = [
+  {
+    idSuffix: 'ig_followers',
+    name: 'متابعين إنستغرام مكس حقيقي [ضمان 30 يوم]',
+    category: 'Instagram Followers',
+    baseRate: 0.65,
+    min: 100,
+    max: 100000,
+    refill: true,
+  },
+  {
+    idSuffix: 'ig_likes',
+    name: 'لايكات إنستغرام سريعة جداً [توصيل فوري]',
+    category: 'Instagram Likes',
+    baseRate: 0.18,
+    min: 50,
+    max: 50000,
+    refill: false,
+  },
+  {
+    idSuffix: 'ig_reels',
+    name: 'مشاهدات ريلز إنستغرام + وصول إكسبلور',
+    category: 'Instagram Views',
+    baseRate: 0.12,
+    min: 500,
+    max: 500000,
+    refill: false,
+  },
+  {
+    idSuffix: 'tt_views',
+    name: 'مشاهدات تيك توك فائقة السرعة [جملة]',
+    category: 'TikTok Views',
+    baseRate: 0.04,
+    min: 1000,
+    max: 1000000,
+    refill: false,
+  },
+  {
+    idSuffix: 'tt_followers',
+    name: 'متابعين تيك توك ثابتين بجودة عالية',
+    category: 'TikTok Followers',
+    baseRate: 1.25,
+    min: 100,
+    max: 50000,
+    refill: true,
+  },
+  {
+    idSuffix: 'yt_views',
+    name: 'مشاهدات يوتيوب عالية الاحتفاظ [ضمان تعويض]',
+    category: 'YouTube Views',
+    baseRate: 1.1,
+    min: 100,
+    max: 250000,
+    refill: true,
+  },
+  {
+    idSuffix: 'yt_subs',
+    name: 'مشتركين قناة يوتيوب مستقرين لتفعيل الربح',
+    category: 'YouTube Subscribers',
+    baseRate: 5.2,
+    min: 50,
+    max: 10000,
+    refill: true,
+  },
+  {
+    idSuffix: 'tg_members',
+    name: 'أعضاء قنوات ومجموعات تيليجرام ثابتين',
+    category: 'Telegram Members',
+    baseRate: 0.75,
+    min: 100,
+    max: 100000,
+    refill: true,
+  },
+  {
+    idSuffix: 'tg_views',
+    name: 'مشاهدات منشورات تيليجرام فورية',
+    category: 'Telegram Views',
+    baseRate: 0.08,
+    min: 100,
+    max: 500000,
+    refill: false,
+  },
+  {
+    idSuffix: 'x_followers',
+    name: 'متابعين منصة X (تويتر) تسليم تدريجي آمن',
+    category: 'X (Twitter) Followers',
+    baseRate: 1.95,
+    min: 100,
+    max: 50000,
+    refill: true,
+  },
+  {
+    idSuffix: 'fb_followers',
+    name: 'متابعين ولايكات صفحات فيسبوك الاحترافية',
+    category: 'Facebook Services',
+    baseRate: 0.9,
+    min: 100,
+    max: 100000,
+    refill: true,
+  },
+  {
+    idSuffix: 'sc_views',
+    name: 'مشاهدات قصص وأضواء سناب شات السريعة',
+    category: 'Snapchat Spotlight',
+    baseRate: 0.95,
+    min: 500,
+    max: 100000,
+    refill: false,
+  },
+];
+
+export function buildFallbackSmmCatalog(
+  providerId: string,
+  providerName: string,
+  marginPercent: number
+): ProviderCatalogServiceItem[] {
+  const multiplier =
+    providerId === 'bulkfollows' ? 0.9 : providerId === 'smmkings' ? 1.05 : providerId === 'peakerr' ? 0.95 : 1.0;
+
+  return REFERENCE_SMM_PRESETS.map((preset, idx) => {
+    const baseRate = Number((preset.baseRate * multiplier).toFixed(4));
+    return {
+      id: `${providerId}_${idx + 101}`,
+      providerId,
+      providerName,
+      categoryType: 'smm',
+      name: `${preset.name} — ${providerName}`,
+      englishName: preset.category,
+      category: `${preset.category} (معاينة مرجعية)`,
+      basePrice: baseRate,
+      sellPrice: applyProfitMargin(baseRate, marginPercent),
+      currency: 'USD',
+      min: preset.min,
+      max: preset.max,
+      refill: preset.refill,
+      cancel: true,
+      liveApi: false,
+      isFallbackPreview: true,
+    };
+  });
 }
 
 export function filterAndPaginateCatalog(
@@ -309,7 +535,8 @@ export function filterAndPaginateCatalog(
       !item.name.toLowerCase().includes(cleanQ) &&
       !(item.englishName ?? '').toLowerCase().includes(cleanQ) &&
       !item.id.toLowerCase().includes(cleanQ) &&
-      !item.category.toLowerCase().includes(cleanQ)
+      !item.category.toLowerCase().includes(cleanQ) &&
+      !item.providerName.toLowerCase().includes(cleanQ)
     ) {
       return false;
     }
@@ -326,6 +553,96 @@ export function filterAndPaginateCatalog(
     categories,
     total: items.length,
     filteredTotal: filtered.length,
+    page,
+    limit,
+    totalPages,
+  };
+}
+
+export function mergeAndFilterAllProviderCatalogs(
+  allItems: ProviderCatalogServiceItem[],
+  opts: {
+    providerId?: string;
+    serviceType?: 'all' | 'sms' | 'smm';
+    importedFilter?: 'all' | 'imported' | 'not_imported';
+    category?: string;
+    q?: string;
+    page?: number;
+    limit?: number;
+  }
+): {
+  items: ProviderCatalogServiceItem[];
+  categories: string[];
+  total: number;
+  filteredTotal: number;
+  importedTotal: number;
+  smsTotal: number;
+  smmTotal: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+} {
+  const cleanProvider = (opts.providerId ?? 'all').trim().toLowerCase();
+  const cleanType = opts.serviceType ?? 'all';
+  const cleanImported = opts.importedFilter ?? 'all';
+  const cleanCat = (opts.category ?? 'all').trim();
+  const cleanQ = (opts.q ?? '').trim().toLowerCase();
+
+  // Deduplicate safely by providerId + id
+  const deduped: ProviderCatalogServiceItem[] = [];
+  const seen = new Set<string>();
+  for (const item of allItems) {
+    const key = `${item.providerId.toLowerCase()}:${item.id.trim().toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(item);
+  }
+
+  const importedTotal = deduped.filter((i) => Boolean(i.imported)).length;
+  const smsTotal = deduped.filter((i) => i.categoryType === 'sms').length;
+  const smmTotal = deduped.filter((i) => i.categoryType === 'smm').length;
+
+  const scopeForCategories = deduped.filter((item) => {
+    if (cleanProvider && cleanProvider !== 'all' && item.providerId.toLowerCase() !== cleanProvider) {
+      return false;
+    }
+    if (cleanType !== 'all' && item.categoryType !== cleanType) {
+      return false;
+    }
+    return true;
+  });
+  const categories = Array.from(new Set(scopeForCategories.map((i) => i.category).filter(Boolean)));
+
+  const filtered = scopeForCategories.filter((item) => {
+    if (cleanImported === 'imported' && !item.imported) return false;
+    if (cleanImported === 'not_imported' && item.imported) return false;
+    if (cleanCat && cleanCat !== 'all' && item.category !== cleanCat) return false;
+    if (
+      cleanQ &&
+      !item.name.toLowerCase().includes(cleanQ) &&
+      !(item.englishName ?? '').toLowerCase().includes(cleanQ) &&
+      !item.id.toLowerCase().includes(cleanQ) &&
+      !item.category.toLowerCase().includes(cleanQ) &&
+      !item.providerName.toLowerCase().includes(cleanQ)
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const limit = Math.min(200, Math.max(10, opts.limit ?? 30));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / limit));
+  const page = Math.min(totalPages, Math.max(1, opts.page ?? 1));
+  const start = (page - 1) * limit;
+
+  return {
+    items: filtered.slice(start, start + limit),
+    categories,
+    total: deduped.length,
+    filteredTotal: filtered.length,
+    importedTotal,
+    smsTotal,
+    smmTotal,
     page,
     limit,
     totalPages,

@@ -1,12 +1,17 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowDown,
+  ArrowRight,
   ArrowUp,
   CheckCircle2,
+  ChevronLeft,
   Columns2,
   Eye,
   EyeOff,
+  FolderOpen,
+  FolderPlus,
   Home,
+  Layers,
   Link2,
   MessageSquareText,
   Pencil,
@@ -45,6 +50,7 @@ interface Props {
 }
 
 const TARGET_TYPE_LABELS: Record<BotButtonTargetType, string> = {
+  submenu: 'قائمة فرعية (تحتوي أزرار بالداخل)',
   service: 'ربط بخدمة محددة',
   category: 'ربط بقسم خدمات',
   provider: 'ربط بمزود API مباشر',
@@ -52,6 +58,23 @@ const TARGET_TYPE_LABELS: Record<BotButtonTargetType, string> = {
   url: 'رابط خارجي (URL)',
   builtin: 'إجراء افتراضي بالبوت',
 };
+
+const DEFAULT_SUBMENU_PROMPT_TEXT =
+  'إختر مايناسبك من الأسفل ، كل قسم يحتوي على عدة خدمات ( متابعين 👤 - مشاهدات 👁️ - لايكات 👍 ) وخدمات أخرى 🔥.';
+
+const SMM_SOCIAL_SUBMENU_PRESETS: ReadonlyArray<{ label: string; prompt: string }> = [
+  { label: 'الخدمات الأكثر طلباً 🔥', prompt: 'اختر الخدمة الأكثر طلباً من الأسفل:' },
+  { label: '✈️ تيليجرام Telegram', prompt: 'اختر خدمة تيليجرام المطلوبة (متابعين - مشاهدات - تفاعلات):' },
+  { label: '💬 واتس أب Whatsapp', prompt: 'اختر خدمة واتساب المطلوبة من الأسفل:' },
+  { label: '📸 إنستقرام Instagram', prompt: 'اختر خدمة إنستقرام المطلوبة (متابعين - لايكات - مشاهدات):' },
+  { label: '📘 فيسبوك Facebook', prompt: 'اختر خدمة فيسبوك المطلوبة من الأسفل:' },
+  { label: '▶️ يوتيوب YouTube', prompt: 'اختر خدمة يوتيوب المطلوبة (مشتركين - مشاهدات - لايكات):' },
+  { label: '🎵 تيك توك TikTok', prompt: 'اختر خدمة تيك توك المطلوبة (متابعين - مشاهدات - لايكات):' },
+  { label: '🧵 ثريدز Threads', prompt: 'اختر خدمة ثريدز المطلوبة من الأسفل:' },
+  { label: '👻 سناب شات Snapchat', prompt: 'اختر خدمة سناب شات المطلوبة من الأسفل:' },
+  { label: '🐦 تويتر Twitter (اكس X)', prompt: 'اختر خدمة تويتر / إكس المطلوبة من الأسفل:' },
+  { label: '🟩 كيك Kick', prompt: 'اختر خدمة منصة كيك المطلوبة من الأسفل:' },
+];
 
 const BUILTIN_LABELS: Record<string, string> = {
   categories_menu: 'تصفح الأقسام والخدمات',
@@ -76,11 +99,17 @@ export const BotButtonsManager: React.FC<Props> = ({
   onRefresh,
   onNotify,
 }) => {
+  // Nested submenu drill-down state
+  const [activeParentId, setActiveParentId] = useState<number | null>(null);
+  const [parentPromptDraft, setParentPromptDraft] = useState<string>('');
+  const [savingParentPrompt, setSavingParentPrompt] = useState(false);
+  const [populatingPresets, setPopulatingPresets] = useState(false);
+
   // Creation state
   const [label, setLabel] = useState('');
-  const [targetType, setTargetType] = useState<BotButtonTargetType>('service');
+  const [targetType, setTargetType] = useState<BotButtonTargetType>('submenu');
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('all');
-  const [targetValue, setTargetValue] = useState<string>(String(services[0]?.id ?? ''));
+  const [targetValue, setTargetValue] = useState<string>('');
   const [replyMessage, setReplyMessage] = useState('');
   const [syncReplyToService, setSyncReplyToService] = useState(true);
   const [rowWidth, setRowWidth] = useState<BotButtonRowWidth>('full');
@@ -93,6 +122,7 @@ export const BotButtonsManager: React.FC<Props> = ({
   // List filters & maintenance state
   const [listSearch, setListSearch] = useState('');
   const [listTypeFilter, setListTypeFilter] = useState<'all' | BotButtonTargetType>('all');
+  const [showAllLevelsInList, setShowAllLevelsInList] = useState(false);
   const [cleaningUp, setCleaningUp] = useState(false);
 
   // Inline editing state
@@ -103,15 +133,60 @@ export const BotButtonsManager: React.FC<Props> = ({
     target_type: BotButtonTargetType;
     target_value: string;
     reply_message: string;
+    parent_button_id: number | null;
     row_width: BotButtonRowWidth;
   }>({
     label: '',
     target_type: 'service',
     target_value: '',
     reply_message: '',
+    parent_button_id: null,
     row_width: 'full',
   });
   const [busyId, setBusyId] = useState<number | null>(null);
+
+  const buttonMap = useMemo(() => new Map(buttons.map((b) => [b.id, b])), [buttons]);
+
+  const activeParentButton = useMemo(
+    () => (activeParentId != null ? buttonMap.get(activeParentId) ?? null : null),
+    [activeParentId, buttonMap]
+  );
+
+  const breadcrumbPath = useMemo(() => {
+    const chain: BotMenuButtonRecord[] = [];
+    const seen = new Set<number>();
+    let curr = activeParentButton;
+    while (curr && !seen.has(curr.id)) {
+      seen.add(curr.id);
+      chain.unshift(curr);
+      curr = curr.parent_button_id != null ? buttonMap.get(curr.parent_button_id) ?? null : null;
+    }
+    return chain;
+  }, [activeParentButton, buttonMap]);
+
+  const childrenCountMap = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const b of buttons) {
+      if (b.parent_button_id != null) {
+        counts.set(b.parent_button_id, (counts.get(b.parent_button_id) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [buttons]);
+
+  const openSubmenuLevel = (nextParentId: number | null) => {
+    setActiveParentId(nextParentId);
+    setEditingId(null);
+    setShowAllLevelsInList(false);
+    if (nextParentId != null) {
+      const target = buttonMap.get(nextParentId);
+      setParentPromptDraft(target?.reply_message || target?.target_value || DEFAULT_SUBMENU_PROMPT_TEXT);
+      setPreviewCallback(`submenu_btn_${nextParentId}`);
+    } else {
+      setParentPromptDraft('');
+      setPreviewCallback('main_menu');
+    }
+  };
 
   const filteredServices = useMemo(() => {
     const q = serviceSearch.trim().toLowerCase();
@@ -139,7 +214,13 @@ export const BotButtonsManager: React.FC<Props> = ({
     [buttons, services, categories, providers]
   );
 
-  const issueCount = validationReport.errorCount + validationReport.warningCount;
+  const issueCount = useMemo(
+    () =>
+      validationReport.checks.filter((check) =>
+        check.issues.some((issue) => issue.level === 'error' || issue.code === 'DUPLICATE_CALLBACK')
+      ).length,
+    [validationReport]
+  );
 
   const simulatedScreen = useMemo(
     () =>
@@ -153,9 +234,15 @@ export const BotButtonsManager: React.FC<Props> = ({
     [previewCallback, buttons, services, categories, providers]
   );
 
+  const currentLevelButtons = useMemo(() => {
+    const targetParent = activeParentButton ? activeParentButton.id : null;
+    return buttons.filter((b) => (b.parent_button_id ?? null) === targetParent);
+  }, [buttons, activeParentButton]);
+
   const filteredButtonsList = useMemo(() => {
     const q = listSearch.trim().toLowerCase();
-    return buttons.filter((btn) => {
+    const source = showAllLevelsInList || q ? buttons : currentLevelButtons;
+    return source.filter((btn) => {
       if (listTypeFilter !== 'all' && btn.target_type !== listTypeFilter) return false;
       if (!q) return true;
       return (
@@ -164,7 +251,7 @@ export const BotButtonsManager: React.FC<Props> = ({
         (btn.reply_message || '').toLowerCase().includes(q)
       );
     });
-  }, [buttons, listSearch, listTypeFilter]);
+  }, [buttons, currentLevelButtons, showAllLevelsInList, listSearch, listTypeFilter]);
 
   const selectedServicePreview =
     targetType === 'service'
@@ -255,6 +342,11 @@ export const BotButtonsManager: React.FC<Props> = ({
   };
 
   const describeTarget = (btn: BotMenuButtonRecord): string => {
+    if (btn.target_type === 'submenu') {
+      const childCount = childrenCountMap.get(btn.id) ?? 0;
+      const snippet = btn.target_value.length > 48 ? `${btn.target_value.slice(0, 48)}...` : btn.target_value;
+      return `قائمة فرعية (${childCount} زر بالداخل) — ${snippet}`;
+    }
     if (btn.target_type === 'service') {
       const svc = services.find((s) => String(s.id) === btn.target_value);
       if (!svc) return `خدمة محذوفة (#${btn.target_value})`;
@@ -282,29 +374,91 @@ export const BotButtonsManager: React.FC<Props> = ({
     return `إجراء افتراضي: ${BUILTIN_LABELS[btn.target_value] || btn.target_value}`;
   };
 
+  const handleSaveParentPrompt = async () => {
+    if (!activeParentButton) return;
+    const clean = parentPromptDraft.trim() || DEFAULT_SUBMENU_PROMPT_TEXT;
+    setSavingParentPrompt(true);
+    try {
+      await api.updateBotButton(activeParentButton.id, {
+        target_type: 'submenu',
+        target_value: clean,
+        reply_message: clean,
+      });
+      await onRefresh();
+      onNotify(`تم حفظ رسالة القائمة الفرعية «${activeParentButton.label}».`, 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر حفظ رسالة القائمة.', 'error');
+    } finally {
+      setSavingParentPrompt(false);
+    }
+  };
+
+  const handlePopulateSmmPresets = async () => {
+    if (!activeParentButton) return;
+    setPopulatingPresets(true);
+    try {
+      const batchItems = SMM_SOCIAL_SUBMENU_PRESETS.map((preset) => ({
+        label: preset.label,
+        target_type: 'submenu' as const,
+        target_value: preset.prompt,
+        reply_message: preset.prompt,
+        parent_button_id: activeParentButton.id,
+        row_width: 'full' as const,
+        is_active: true,
+      }));
+      const res = await api.createBotButtonsBatch(batchItems, activeParentButton.id);
+      await onRefresh();
+      setPreviewCallback(`submenu_btn_${activeParentButton.id}`);
+      if (res.addedCount === 0) {
+        onNotify('جميع أقسام السوشيال الشهيرة مضافة بالفعل داخل هذا الزر.', 'info');
+      } else {
+        onNotify(
+          `تمت إضافة ${res.addedCount} خيار فرعي بنجاح داخل «${activeParentButton.label}»! يمكنك الدخول لكل قسم لربطه بخدماته.`,
+          'success'
+        );
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر إضافة الأقسام الجاهزة.', 'error');
+    } finally {
+      setPopulatingPresets(false);
+    }
+  };
+
   const handleCreateButton = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!label.trim()) {
       onNotify('يرجى إدخال اسم الزر الجديد.', 'warning');
       return;
     }
-    if (!targetValue.trim()) {
+    if (targetType !== 'submenu' && !targetValue.trim()) {
       onNotify('يرجى تحديد الخدمة أو الوجهة المرتبطة بالزر.', 'warning');
       return;
     }
     setSubmitting(true);
     try {
-      const cleanReply = targetType === 'text' ? null : replyMessage.trim() || null;
-      await api.createBotButton({
+      const resolvedValue =
+        targetType === 'submenu'
+          ? targetValue.trim() || DEFAULT_SUBMENU_PROMPT_TEXT
+          : targetValue.trim();
+      const cleanReply =
+        targetType === 'submenu'
+          ? resolvedValue
+          : targetType === 'text'
+            ? null
+            : replyMessage.trim() || null;
+
+      const parentIdForNew = activeParentButton ? activeParentButton.id : null;
+      const createdRes = await api.createBotButton({
         label: label.trim(),
         target_type: targetType,
-        target_value: targetValue.trim(),
+        target_value: resolvedValue,
         reply_message: cleanReply,
+        parent_button_id: parentIdForNew,
         row_width: rowWidth,
       });
 
       if (targetType === 'service' && syncReplyToService && cleanReply) {
-        const svcId = Number.parseInt(targetValue.trim(), 10);
+        const svcId = Number.parseInt(resolvedValue, 10);
         if (Number.isFinite(svcId) && svcId > 0) {
           await api.updateService(svcId, { reply_message: cleanReply });
         }
@@ -312,12 +466,22 @@ export const BotButtonsManager: React.FC<Props> = ({
 
       setLabel('');
       setReplyMessage('');
-      if (targetType === 'text' || targetType === 'url') setTargetValue('');
+      if (targetType === 'text' || targetType === 'url' || targetType === 'submenu') {
+        setTargetValue('');
+      }
       await onRefresh();
-      setPreviewCallback('main_menu');
-      onNotify('تمت إضافة الزر وربطه بالخدمة ورسالة الرد المخصصة بنجاح.', 'success', {
-        title: 'تم تحديث هيكلة البوت',
-      });
+      setPreviewCallback(parentIdForNew != null ? `submenu_btn_${parentIdForNew}` : 'main_menu');
+      onNotify(
+        targetType === 'submenu'
+          ? `تم إنشاء القائمة الفرعية «${createdRes.button.label}» بنجاح! اضغط على «فتح الأزرار الداخلية» لإضافة الخيارات بداخلها.`
+          : parentIdForNew != null
+            ? `تمت إضافة الخيار «${createdRes.button.label}» داخل «${activeParentButton?.label}» بنجاح.`
+            : 'تمت إضافة الزر وربطه بالخدمة ورسالة الرد المخصصة بنجاح.',
+        'success',
+        {
+          title: 'تم تحديث هيكلة البوت',
+        }
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'تعذر إضافة الزر.', 'error');
     } finally {
@@ -351,6 +515,111 @@ export const BotButtonsManager: React.FC<Props> = ({
 
   return (
     <div className="space-y-6">
+      {/* Nested Sub-Menu Level & Breadcrumb Bar */}
+      <div
+        className={`rounded-2xl border p-4 space-y-3 ${
+          activeParentButton
+            ? 'border-sky-500/40 bg-sky-950/25'
+            : 'border-slate-800 bg-slate-900/90'
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <button
+              type="button"
+              onClick={() => openSubmenuLevel(null)}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-bold transition ${
+                !activeParentButton
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
+                  : 'bg-slate-950 text-slate-300 border border-slate-700 hover:text-white'
+              }`}
+            >
+              <Home className="h-3.5 w-3.5" />
+              القائمة الرئيسية (/start)
+            </button>
+
+            {breadcrumbPath.map((crumb, index) => {
+              const isCurrent = index === breadcrumbPath.length - 1;
+              return (
+                <React.Fragment key={crumb.id}>
+                  <ChevronLeft className="h-3.5 w-3.5 text-slate-500" />
+                  <button
+                    type="button"
+                    onClick={() => openSubmenuLevel(crumb.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-bold transition ${
+                      isCurrent
+                        ? 'bg-sky-500 text-slate-950'
+                        : 'bg-slate-950 text-slate-200 border border-slate-700 hover:border-sky-500/50'
+                    }`}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    {crumb.label}
+                  </button>
+                </React.Fragment>
+              );
+            })}
+          </div>
+
+          {activeParentButton ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={populatingPresets}
+                onClick={() => void handlePopulateSmmPresets()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-bold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {populatingPresets
+                  ? 'جاري إضافة الأقسام...'
+                  : 'تعبئة أقسام السوشيال الشهيرة بالداخل'}
+              </button>
+              <button
+                type="button"
+                onClick={() => openSubmenuLevel(activeParentButton.parent_button_id ?? null)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-bold text-slate-200 hover:bg-slate-800"
+              >
+                <ArrowRight className="h-3.5 w-3.5" />
+                رجوع للمستوى السابق
+              </button>
+            </div>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-xs text-slate-400">
+              <Layers className="h-3.5 w-3.5 text-sky-400" />
+              لإضافة خيارات داخل أي زر، اضغط «فتح الأزرار الداخلية» بجانب الزر في القائمة بالأسفل
+            </span>
+          )}
+        </div>
+
+        {activeParentButton && (
+          <div className="grid gap-2.5 border-t border-sky-500/20 pt-3 sm:grid-cols-12 sm:items-end">
+            <div className="sm:col-span-9 space-y-1">
+              <label className="block text-[11px] font-bold text-sky-300">
+                الرسالة الترحيبية التي تظهر للعميل عند فتح «{activeParentButton.label}»:
+              </label>
+              <textarea
+                rows={2}
+                maxLength={1500}
+                value={parentPromptDraft}
+                onChange={(e) => setParentPromptDraft(e.target.value)}
+                placeholder={DEFAULT_SUBMENU_PROMPT_TEXT}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 p-2.5 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <button
+                type="button"
+                disabled={savingParentPrompt}
+                onClick={() => void handleSaveParentPrompt()}
+                className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-sky-500 px-3 py-2.5 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {savingParentPrompt ? 'جاري الحفظ...' : 'حفظ نص الترحيب'}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Top 2-column Precision Builder + Interactive Telegram Preview */}
       <div className="grid gap-6 xl:grid-cols-12">
         {/* Precision Button & Reply Composer */}
@@ -362,10 +631,14 @@ export const BotButtonsManager: React.FC<Props> = ({
             <div>
               <h3 className="flex items-center gap-2 text-base font-bold text-white">
                 <Plus className="h-4 w-4 text-emerald-400" />
-                هيكلة زر جديد وتخصيص رسالة الرد
+                {activeParentButton
+                  ? `إضافة زر فرعي داخل «${activeParentButton.label}»`
+                  : 'هيكلة زر جديد وتخصيص رسالة الرد'}
               </h3>
               <p className="mt-0.5 text-xs text-slate-400">
-                حدّد القسم ثم الخدمة الدقيقة، وخصّص رسالة الرد التلقائي التي تظهر للعميل فور الضغط في تليجرام.
+                {activeParentButton
+                  ? 'سيظهر هذا الزر للعميل فور الضغط على الزر الأب، ويمكن أن يكون قائمة فرعية أو خدمة أو قسم أو رابط.'
+                  : 'أنشئ زراً رئيسياً (أو قائمة فرعية تحتوي على خيارات بالداخل)، وخصّص رسالة الرد التلقائي فوراً.'}
               </p>
             </div>
             {targetType === 'service' && selectedServicePreview && (
@@ -396,7 +669,11 @@ export const BotButtonsManager: React.FC<Props> = ({
                 type="text"
                 required
                 maxLength={64}
-                placeholder="مثال: 🇸🇦 واتساب السعودية فوري — Grizzly"
+                placeholder={
+                  activeParentButton
+                    ? 'مثال: 📸 إنستقرام Instagram أو متابعين تيك توك'
+                    : 'مثال: بدء طلبية رشق جديدة أو 🇸🇦 واتساب السعودية'
+                }
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
@@ -413,6 +690,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                   onChange={(e) => handleTargetTypeChange(e.target.value as BotButtonTargetType)}
                   className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
                 >
+                  <option value="submenu">📂 قائمة فرعية (يفتح خيارات وأزرار بداخله)</option>
                   <option value="service">🏷️ ربط بخدمة محددة (بدقة القسم ← الخدمة)</option>
                   <option value="category">📂 ربط بقسم خدمات كامل</option>
                   <option value="provider">🌐 ربط بمزود API مباشر</option>
@@ -436,6 +714,26 @@ export const BotButtonsManager: React.FC<Props> = ({
                 </select>
               </div>
             </div>
+
+            {targetType === 'submenu' && (
+              <div className="space-y-2 rounded-xl border border-sky-500/25 bg-sky-500/5 p-3.5">
+                <label className="flex items-center gap-1.5 text-xs font-bold text-sky-300">
+                  <FolderPlus className="h-3.5 w-3.5" />
+                  الرسالة الترحيبية عند فتح هذه القائمة الفرعية (اختياري)
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={1500}
+                  value={targetValue}
+                  onChange={(e) => setTargetValue(e.target.value)}
+                  placeholder={DEFAULT_SUBMENU_PROMPT_TEXT}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                />
+                <p className="text-[11px] text-slate-400">
+                  بعد إضافة الزر ستتمكن من فتحه وإضافة كل الأقسام أو الخدمات المطلوبة بداخله بسهولة.
+                </p>
+              </div>
+            )}
 
             {/* 2-Step Precision Category -> Service Picker */}
             {targetType === 'service' && (
@@ -778,13 +1076,27 @@ export const BotButtonsManager: React.FC<Props> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-base font-bold text-white">
-              إدارة وهيكلة أزرار البوت ({filteredButtonsList.length} / {buttons.length})
+              {activeParentButton
+                ? `الأزرار الداخلية لقائمة «${activeParentButton.label}» (${filteredButtonsList.length})`
+                : `أزرار القائمة الرئيسية للبوت (${filteredButtonsList.length} / ${currentLevelButtons.length})`}
             </h3>
             <p className="text-xs text-slate-400">
-              عدّل التسمية، القسم أو الخدمة المرتبطة، رسالة الرد المخصصة، الترتيب، أو نظّف الأزرار المكررة بضغطة واحدة.
+              عدّل التسمية، افتح الأزرار الداخلية لإضافة خيارات متفرعة، خصّص رسالة الرد، أو نظّف الأزرار المكررة.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowAllLevelsInList((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold whitespace-nowrap ${
+                showAllLevelsInList
+                  ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
+                  : 'border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              {showAllLevelsInList ? 'عرض المستوى الحالي فقط' : `عرض كل المستويات (${buttons.length})`}
+            </button>
             <button
               type="button"
               disabled={cleaningUp}
@@ -807,7 +1119,7 @@ export const BotButtonsManager: React.FC<Props> = ({
               onClick={async () => {
                 await api.resetDefaultBotButtons();
                 await onRefresh();
-                setPreviewCallback('main_menu');
+                openSubmenuLevel(null);
                 onNotify('تمت استعادة الأزرار الافتراضية للبوت بنجاح.', 'info');
               }}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 whitespace-nowrap"
@@ -835,7 +1147,8 @@ export const BotButtonsManager: React.FC<Props> = ({
             onChange={(e) => setListTypeFilter(e.target.value as 'all' | BotButtonTargetType)}
             className="sm:col-span-5 rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-white"
           >
-            <option value="all">جميع أنواع الأزرار ({buttons.length})</option>
+            <option value="all">جميع أنواع الأزرار</option>
+            <option value="submenu">القوائم الفرعية ({buttons.filter((b) => b.target_type === 'submenu').length})</option>
             <option value="service">أزرار الخدمات ({buttons.filter((b) => b.target_type === 'service').length})</option>
             <option value="category">أزرار الأقسام ({buttons.filter((b) => b.target_type === 'category').length})</option>
             <option value="provider">أزرار مزودي API ({buttons.filter((b) => b.target_type === 'provider').length})</option>
@@ -848,14 +1161,22 @@ export const BotButtonsManager: React.FC<Props> = ({
         <div className="space-y-2.5">
           {filteredButtonsList.length === 0 && (
             <div className="rounded-xl border border-dashed border-slate-800 py-8 text-center text-xs text-slate-500">
-              لا توجد أزرار مطابقة لخيارات البحث الحالية.
+              {activeParentButton
+                ? `لا توجد أزرار داخل «${activeParentButton.label}» بعد — أضف زراً من النموذج بالأعلى أو اضغط «تعبئة أقسام السوشيال الشهيرة بالداخل».`
+                : 'لا توجد أزرار مطابقة لخيارات البحث الحالية.'}
             </div>
           )}
 
           {filteredButtonsList.map((btn) => {
-            const realIndex = buttons.findIndex((b) => b.id === btn.id);
+            const siblings = buttons.filter(
+              (s) => (s.parent_button_id ?? null) === (btn.parent_button_id ?? null)
+            );
+            const siblingIndex = siblings.findIndex((s) => s.id === btn.id);
             const isEditing = editingId === btn.id;
             const isBusy = busyId === btn.id;
+            const childCount = childrenCountMap.get(btn.id) ?? 0;
+            const parentObj = btn.parent_button_id != null ? buttonMap.get(btn.parent_button_id) : undefined;
+            const canNestChildren = !btn.is_system && btn.target_type !== 'url' && btn.target_type !== 'builtin';
             const linkedSvc =
               btn.target_type === 'service'
                 ? services.find((s) => String(s.id) === btn.target_value)
@@ -867,7 +1188,9 @@ export const BotButtonsManager: React.FC<Props> = ({
                 key={btn.id}
                 className={`rounded-xl border px-4 py-3 space-y-3 ${
                   btn.is_active
-                    ? 'border-slate-800 bg-slate-950'
+                    ? btn.target_type === 'submenu'
+                      ? 'border-sky-500/30 bg-slate-950'
+                      : 'border-slate-800 bg-slate-950'
                     : 'border-rose-500/30 bg-rose-950/10 opacity-85'
                 }`}
               >
@@ -885,12 +1208,23 @@ export const BotButtonsManager: React.FC<Props> = ({
                       <span className="text-[11px] font-medium text-slate-400">
                         ({btn.row_width === 'full' ? 'عرض كامل' : 'نصف صف'})
                       </span>
+                      {(btn.target_type === 'submenu' || childCount > 0) && (
+                        <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-bold text-sky-300">
+                          <FolderOpen className="h-3 w-3" />
+                          {childCount} خيار بالداخل
+                        </span>
+                      )}
+                      {parentObj && (
+                        <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300">
+                          داخل: {parentObj.label}
+                        </span>
+                      )}
                       {btn.is_system && (
                         <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-bold text-sky-300">
                           زر افتراضي
                         </span>
                       )}
-                      {effectiveReply && (
+                      {effectiveReply && btn.target_type !== 'submenu' && (
                         <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
                           <MessageSquareText className="h-3 w-3" />
                           رد مخصص
@@ -901,7 +1235,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                       <span className="text-slate-500">{TARGET_TYPE_LABELS[btn.target_type]}:</span>{' '}
                       <span className="text-slate-200">{describeTarget(btn)}</span>
                     </div>
-                    {effectiveReply && (
+                    {effectiveReply && btn.target_type !== 'submenu' && (
                       <div className="truncate text-[11px] text-amber-200/80">
                         الرد: {effectiveReply}
                       </div>
@@ -909,9 +1243,29 @@ export const BotButtonsManager: React.FC<Props> = ({
                   </div>
 
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    {canNestChildren && (
+                      <button
+                        type="button"
+                        onClick={() => openSubmenuLevel(btn.id)}
+                        className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold whitespace-nowrap ${
+                          btn.target_type === 'submenu' || childCount > 0
+                            ? 'border border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                            : 'border border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                        }`}
+                      >
+                        {btn.target_type === 'submenu' || childCount > 0 ? (
+                          <FolderOpen className="h-3.5 w-3.5" />
+                        ) : (
+                          <FolderPlus className="h-3.5 w-3.5" />
+                        )}
+                        {childCount > 0
+                          ? `فتح الأزرار الداخلية (${childCount})`
+                          : 'إضافة خيارات بالداخل'}
+                      </button>
+                    )}
                     <button
                       type="button"
-                      disabled={realIndex <= 0 || isBusy}
+                      disabled={siblingIndex <= 0 || isBusy}
                       title="تحريك لأعلى"
                       onClick={async () => {
                         setBusyId(btn.id);
@@ -928,7 +1282,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={realIndex === buttons.length - 1 || isBusy}
+                      disabled={siblingIndex === siblings.length - 1 || isBusy}
                       title="تحريك لأسفل"
                       onClick={async () => {
                         setBusyId(btn.id);
@@ -981,6 +1335,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                             target_type: btn.target_type,
                             target_value: btn.target_value,
                             reply_message: btn.reply_message || currentSvc?.reply_message || '',
+                            parent_button_id: btn.parent_button_id ?? null,
                             row_width: btn.row_width,
                           });
                         }
@@ -1019,6 +1374,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                         setBusyId(btn.id);
                         try {
                           await api.deleteBotButton(btn.id);
+                          if (activeParentId === btn.id) setActiveParentId(null);
                           await onRefresh();
                           onNotify('تم حذف الزر من قائمة البوت.');
                         } finally {
@@ -1035,7 +1391,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                 {/* Precision Inline Edit Panel */}
                 {isEditing && (
                   <div className="space-y-3 border-t border-slate-800 pt-3">
-                    <div className="grid gap-2.5 sm:grid-cols-3">
+                    <div className="grid gap-2.5 sm:grid-cols-4">
                       <input
                         type="text"
                         maxLength={64}
@@ -1049,7 +1405,8 @@ export const BotButtonsManager: React.FC<Props> = ({
                         onChange={(e) => {
                           const nt = e.target.value as BotButtonTargetType;
                           let nv = '';
-                          if (nt === 'service') nv = String(services[0]?.id ?? '');
+                          if (nt === 'submenu') nv = editDraft.reply_message || DEFAULT_SUBMENU_PROMPT_TEXT;
+                          else if (nt === 'service') nv = String(services[0]?.id ?? '');
                           else if (nt === 'category') nv = String(categories[0]?.id ?? '');
                           else if (nt === 'provider') nv = providers[0]?.id ?? 'herosms';
                           else if (nt === 'builtin') nv = 'categories_menu';
@@ -1057,12 +1414,38 @@ export const BotButtonsManager: React.FC<Props> = ({
                         }}
                         className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
                       >
+                        <option value="submenu">قائمة فرعية (أزرار بالداخل)</option>
                         <option value="service">ربط بخدمة محددة</option>
                         <option value="category">ربط بقسم خدمات</option>
                         <option value="provider">ربط بمزود API</option>
                         <option value="text">رسالة نصية مخصصة</option>
                         <option value="url">رابط خارجي (URL)</option>
                         <option value="builtin">إجراء افتراضي بالبوت</option>
+                      </select>
+                      <select
+                        value={editDraft.parent_button_id ?? ''}
+                        onChange={(e) =>
+                          setEditDraft((p) => ({
+                            ...p,
+                            parent_button_id: e.target.value ? Number.parseInt(e.target.value, 10) : null,
+                          }))
+                        }
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                      >
+                        <option value="">القائمة الرئيسية (/start)</option>
+                        {buttons
+                          .filter(
+                            (candidate) =>
+                              candidate.id !== btn.id &&
+                              !candidate.is_system &&
+                              candidate.target_type !== 'url' &&
+                              candidate.target_type !== 'builtin'
+                          )
+                          .map((candidate) => (
+                            <option key={candidate.id} value={String(candidate.id)}>
+                              داخل: {candidate.label}
+                            </option>
+                          ))}
                       </select>
                       <select
                         value={editDraft.row_width}
@@ -1172,6 +1555,27 @@ export const BotButtonsManager: React.FC<Props> = ({
                       </select>
                     )}
 
+                    {editDraft.target_type === 'submenu' && (
+                      <div className="space-y-1">
+                        <label className="block text-[11px] font-semibold text-sky-300">
+                          رسالة الترحيب عند فتح هذه القائمة الفرعية:
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={editDraft.target_value}
+                          onChange={(e) =>
+                            setEditDraft((p) => ({
+                              ...p,
+                              target_value: e.target.value,
+                              reply_message: e.target.value,
+                            }))
+                          }
+                          placeholder={DEFAULT_SUBMENU_PROMPT_TEXT}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-xs text-white"
+                        />
+                      </div>
+                    )}
+
                     {editDraft.target_type === 'text' && (
                       <textarea
                         rows={2}
@@ -1240,16 +1644,23 @@ export const BotButtonsManager: React.FC<Props> = ({
                         type="button"
                         onClick={async () => {
                           try {
+                            const valToSave =
+                              editDraft.target_type === 'submenu'
+                                ? editDraft.target_value.trim() || DEFAULT_SUBMENU_PROMPT_TEXT
+                                : editDraft.target_value;
                             await api.updateBotButton(btn.id, {
                               label: editDraft.label,
                               target_type: editDraft.target_type,
-                              target_value: editDraft.target_value,
+                              target_value: valToSave,
                               reply_message:
-                                editDraft.target_type === 'service' ||
-                                editDraft.target_type === 'category' ||
-                                editDraft.target_type === 'builtin'
-                                  ? editDraft.reply_message.trim() || null
-                                  : null,
+                                editDraft.target_type === 'submenu'
+                                  ? valToSave
+                                  : editDraft.target_type === 'service' ||
+                                      editDraft.target_type === 'category' ||
+                                      editDraft.target_type === 'builtin'
+                                    ? editDraft.reply_message.trim() || null
+                                    : null,
+                              parent_button_id: editDraft.parent_button_id,
                               row_width: editDraft.row_width,
                             });
                             setEditingId(null);

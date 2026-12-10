@@ -327,3 +327,76 @@ test('simulateTelegramBotStep renders custom service/button reply_message templa
   );
 });
 
+test('simulateTelegramBotStep and packButtonPreviewRows isolate root vs nested submenu levels cleanly', () => {
+  const nestedButtons: BotMenuButtonRecord[] = [
+    {
+      id: 50,
+      label: 'بدء طلبية رشق جديدة',
+      target_type: 'submenu',
+      target_value: 'إختر مايناسبك من الأسفل',
+      reply_message: 'إختر مايناسبك من الأسفل',
+      parent_button_id: null,
+      row_width: 'full',
+      sort_order: 1,
+      is_active: true,
+      is_system: false,
+      created_at: '2026-01-01T00:00:00Z',
+    },
+    {
+      id: 51,
+      label: '📸 إنستقرام Instagram',
+      target_type: 'submenu',
+      target_value: 'اختر باقة إنستقرام:',
+      reply_message: 'اختر باقة إنستقرام:',
+      parent_button_id: 50,
+      row_width: 'full',
+      sort_order: 2,
+      is_active: true,
+      is_system: false,
+      created_at: '2026-01-01T00:00:00Z',
+    },
+    {
+      id: 52,
+      label: '👤 متابعين إنستقرام',
+      target_type: 'service',
+      target_value: '10',
+      parent_button_id: 51,
+      row_width: 'full',
+      sort_order: 3,
+      is_active: true,
+      is_system: false,
+      created_at: '2026-01-01T00:00:00Z',
+    },
+  ];
+
+  const mainScreen = simulateTelegramBotStep('main_menu', {
+    buttons: nestedButtons,
+    services: sampleServices,
+    categories: sampleCategories,
+    providers: sampleProviders,
+  });
+  assert.equal(mainScreen.keyboard.length, 1);
+  assert.equal(mainScreen.keyboard[0][0].callback_data, 'submenu_btn_50');
+
+  const sub1 = simulateTelegramBotStep('submenu_btn_50', {
+    buttons: nestedButtons,
+    services: sampleServices,
+    categories: sampleCategories,
+    providers: sampleProviders,
+  });
+  assert.equal(sub1.routeType, 'submenu');
+  assert.equal(sub1.keyboard.flat()[0].callback_data, 'submenu_btn_51');
+  assert.equal(sub1.keyboard.flat().some((b) => b.callback_data === 'main_menu'), true);
+
+  const sub2 = simulateTelegramBotStep('submenu_btn_51', {
+    buttons: nestedButtons,
+    services: sampleServices,
+    categories: sampleCategories,
+    providers: sampleProviders,
+  });
+  assert.equal(sub2.routeType, 'submenu');
+  assert.equal(sub2.keyboard.flat()[0].callback_data, 'svc_10');
+  assert.equal(sub2.keyboard.flat().some((b) => b.callback_data === 'submenu_btn_50'), true);
+});
+
+

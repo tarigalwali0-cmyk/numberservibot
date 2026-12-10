@@ -7,10 +7,15 @@ import {
 import { smsClient } from './smsService.ts';
 import { smmClient } from './smmService.ts';
 import {
+  getFallbackHeroApps,
   parseHeroCountries,
   parseHeroServiceCountries,
 } from '../../src/utils/providerCatalog.ts';
 import {
+  buildFallbackSmmCatalog,
+  buildFallbackSmsAppsCatalog,
+  buildFallbackSmsCountries,
+  mergeAndFilterAllProviderCatalogs,
   parseFiveSimProductPrices,
   parseFiveSimProducts,
   parseSmmV2Catalog,
@@ -64,7 +69,12 @@ function getImportedServiceKeys(providerName: string): Set<string> {
   for (const svc of db.getAllServicesAdmin(true)) {
     const pName = normalizeProviderKey(svc.provider_name ?? '');
     if (pName === target && svc.api_service_id) {
-      keys.add(svc.api_service_id.trim().toLowerCase());
+      const fullId = svc.api_service_id.trim().toLowerCase();
+      keys.add(fullId);
+      if (fullId.includes(':')) {
+        const baseCode = fullId.split(':')[0]?.trim();
+        if (baseCode) keys.add(baseCode);
+      }
     }
   }
   return keys;
@@ -153,6 +163,8 @@ export interface FetchProviderCatalogResult {
   categoryType: 'sms' | 'smm';
   configured: boolean;
   publicCatalogAvailable: boolean;
+  liveApi: boolean;
+  isFallbackPreview: boolean;
   envVar: string;
   marginPercent: number;
   items: ProviderCatalogServiceItem[];
@@ -177,6 +189,8 @@ export async function fetchProviderFullCatalog(
       categoryType: 'sms',
       configured: false,
       publicCatalogAvailable: false,
+      liveApi: false,
+      isFallbackPreview: false,
       envVar: '',
       marginPercent: getProfitMargin(),
       items: [],
@@ -199,6 +213,8 @@ export async function fetchProviderFullCatalog(
         categoryType: def.category,
         configured,
         publicCatalogAvailable,
+        liveApi: cached.liveApi,
+        isFallbackPreview: !cached.liveApi,
         envVar: def.envVar,
         marginPercent: margin,
         items: attachImportedFlags(def.name, cached.items),
@@ -207,9 +223,10 @@ export async function fetchProviderFullCatalog(
   }
 
   try {
-    // 1. Hero-SMS (uses existing smsClient live catalog)
+    // 1. Hero-SMS (uses existing smsClient live catalog + fallback popular apps)
     if (def.id === 'herosms') {
       const appsRes = await smsClient.getServicesList(forceRefresh);
+      const isLive = configured && appsRes.ok && !appsRes.error;
       const items: ProviderCatalogServiceItem[] = appsRes.apps.map((app) => ({
         id: app.code,
         providerId: 'herosms',
@@ -221,266 +238,332 @@ export async function fetchProviderFullCatalog(
         basePrice: 0,
         sellPrice: 0,
         currency: 'USD',
+        liveApi: isLive,
+        isFallbackPreview: !isLive,
       }));
-      if (items.length > 0) {
+      if (items.length > 0 && isLive) {
         catalogCache.set(def.id, { items, fetchedAt: Date.now(), liveApi: true });
       }
       return {
-        ok: appsRes.ok,
+        ok: items.length > 0,
         providerId: def.id,
         providerName: def.name,
         categoryType: def.category,
         configured,
         publicCatalogAvailable: false,
+        liveApi: isLive,
+        isFallbackPreview: !isLive,
         envVar: def.envVar,
         marginPercent: margin,
         items: attachImportedFlags(def.name, items),
-        error: appsRes.error,
+        error: isLive ? undefined : appsRes.error,
       };
     }
 
-    // 2. JustAnotherPanel (uses existing smmClient live catalog)
+    // 2. JustAnotherPanel (uses existing smmClient live catalog + fallback reference preview if key unconfigured)
     if (def.id === 'jap') {
-      const japRes = await smmClient.getServices(forceRefresh);
-      const items: ProviderCatalogServiceItem[] = japRes.services.map((svc) => ({
-        id: svc.service,
-        providerId: 'jap',
-        providerName: 'JustAnotherPanel',
-        categoryType: 'smm',
-        name: svc.name,
-        category: svc.category,
-        basePrice: svc.rate,
-        sellPrice: svc.sellRate,
-        currency: 'USD',
-        min: svc.min,
-        max: svc.max,
-        refill: svc.refill,
-        cancel: svc.cancel,
-      }));
-      if (items.length > 0) {
+      const japRes = configured ? await smmClient.getServices(forceRefresh) : { ok: false, services: [], categories: [], error: undefined };
+      const isLive = configured && japRes.ok && japRes.services.length > 0;
+      const items: ProviderCatalogServiceItem[] = isLive
+        ? japRes.services.map((svc) => ({
+            id: svc.service,
+            providerId: 'jap',
+            providerName: 'JustAnotherPanel',
+            categoryType: 'smm',
+            name: svc.name,
+            category: svc.category,
+            basePrice: svc.rate,
+            sellPrice: svc.sellRate,
+            currency: 'USD',
+            min: svc.min,
+            max: svc.max,
+            refill: svc.refill,
+            cancel: svc.cancel,
+            liveApi: true,
+          }))
+        : buildFallbackSmmCatalog('jap', 'JustAnotherPanel', margin);
+      if (items.length > 0 && isLive) {
         catalogCache.set(def.id, { items, fetchedAt: Date.now(), liveApi: true });
       }
       return {
-        ok: japRes.ok,
+        ok: items.length > 0,
         providerId: def.id,
         providerName: def.name,
         categoryType: def.category,
         configured,
         publicCatalogAvailable: false,
+        liveApi: isLive,
+        isFallbackPreview: !isLive,
         envVar: def.envVar,
         marginPercent: margin,
         items: attachImportedFlags(def.name, items),
-        error: japRes.error,
+        error: isLive ? undefined : japRes.error,
       };
     }
 
     // 3. 5sim — Live public guest products API (1,350+ services, no key required to browse!)
     if (def.protocol === '5sim-rest') {
-      const res = await fetchImpl(`${def.endpointUrl}/guest/products/any/any`, {
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!res.ok) {
-        throw new Error(`تعذر جلب كتالوج 5sim (HTTP ${res.status})`);
+      try {
+        const res = await fetchImpl(`${def.endpointUrl}/guest/products/any/any`, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!res.ok) {
+          throw new Error(`تعذر جلب كتالوج 5sim (HTTP ${res.status})`);
+        }
+        const raw = (await res.json()) as unknown;
+        const items = parseFiveSimProducts(raw, margin);
+        if (items.length > 0) {
+          catalogCache.set(def.id, { items, fetchedAt: Date.now(), liveApi: true });
+          return {
+            ok: true,
+            providerId: def.id,
+            providerName: def.name,
+            categoryType: def.category,
+            configured,
+            publicCatalogAvailable: true,
+            liveApi: true,
+            isFallbackPreview: false,
+            envVar: def.envVar,
+            marginPercent: margin,
+            items: attachImportedFlags(def.name, items),
+          };
+        }
+      } catch {
+        // Fallback smoothly to curated apps list if offline / blocked
       }
-      const raw = (await res.json()) as unknown;
-      const items = parseFiveSimProducts(raw, margin);
-      if (items.length > 0) {
-        catalogCache.set(def.id, { items, fetchedAt: Date.now(), liveApi: true });
-      }
+      const fallbackItems = buildFallbackSmsAppsCatalog(
+        def.id,
+        def.name,
+        getFallbackHeroApps(),
+        'تفعيل سريع 5sim (معاينة مرجعية)'
+      );
       return {
-        ok: items.length > 0,
+        ok: true,
         providerId: def.id,
         providerName: def.name,
         categoryType: def.category,
         configured,
         publicCatalogAvailable: true,
+        liveApi: false,
+        isFallbackPreview: true,
         envVar: def.envVar,
         marginPercent: margin,
-        items: attachImportedFlags(def.name, items),
-        error: items.length === 0 ? 'لم يتم العثور على خدمات في 5sim حالياً.' : undefined,
+        items: attachImportedFlags(def.name, fallbackItems),
       };
     }
 
     // 4. SMSPool — Live public retrieve_all API (1,000+ Non-VoIP services, no key required to browse!)
     if (def.protocol === 'smspool-rest') {
-      const res = await fetchImpl(`${def.endpointUrl}/service/retrieve_all`, {
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!res.ok) {
-        throw new Error(`تعذر جلب كتالوج SMSPool (HTTP ${res.status})`);
+      try {
+        const res = await fetchImpl(`${def.endpointUrl}/service/retrieve_all`, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!res.ok) {
+          throw new Error(`تعذر جلب كتالوج SMSPool (HTTP ${res.status})`);
+        }
+        const raw = (await res.json()) as unknown;
+        const items = parseSmsPoolServices(raw);
+        if (items.length > 0) {
+          catalogCache.set(def.id, { items, fetchedAt: Date.now(), liveApi: true });
+          return {
+            ok: true,
+            providerId: def.id,
+            providerName: def.name,
+            categoryType: def.category,
+            configured,
+            publicCatalogAvailable: true,
+            liveApi: true,
+            isFallbackPreview: false,
+            envVar: def.envVar,
+            marginPercent: margin,
+            items: attachImportedFlags(def.name, items),
+          };
+        }
+      } catch {
+        // Fallback smoothly
       }
-      const raw = (await res.json()) as unknown;
-      const items = parseSmsPoolServices(raw);
-      if (items.length > 0) {
-        catalogCache.set(def.id, { items, fetchedAt: Date.now(), liveApi: true });
-      }
+      const fallbackItems = buildFallbackSmsAppsCatalog(
+        def.id,
+        def.name,
+        getFallbackHeroApps(),
+        'أرقام Non-VoIP حقيقية (معاينة مرجعية)'
+      );
       return {
-        ok: items.length > 0,
+        ok: true,
         providerId: def.id,
         providerName: def.name,
         categoryType: def.category,
         configured,
         publicCatalogAvailable: true,
+        liveApi: false,
+        isFallbackPreview: true,
         envVar: def.envVar,
         marginPercent: margin,
-        items: attachImportedFlags(def.name, items),
-        error: items.length === 0 ? 'لم يتم العثور على خدمات في SMSPool حالياً.' : undefined,
+        items: attachImportedFlags(def.name, fallbackItems),
       };
     }
 
     // 5. GrizzlySMS (SMS-Activate compatible API)
     if (def.protocol === 'sms-activate-compat') {
-      if (!apiKey) {
-        return {
-          ok: false,
-          providerId: def.id,
-          providerName: def.name,
-          categoryType: def.category,
-          configured: false,
-          publicCatalogAvailable: false,
-          envVar: def.envVar,
-          marginPercent: margin,
-          items: [],
-          error: `يتطلب جلب جميع خدمات ${def.name} المباشرة عبر API إضافة المتغير ${def.envVar} في إعدادات السيرفر (Secrets).`,
-        };
+      if (apiKey) {
+        const url = new URL(def.endpointUrl);
+        url.searchParams.set('api_key', apiKey);
+        url.searchParams.set('action', 'getServicesList');
+        url.searchParams.set('lang', 'en');
+        const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
+        const text = (await res.text()).trim();
+        const parsed = JSON.parse(text) as unknown;
+        const items = parseSmsActivateCatalog(parsed, def.id, def.name);
+        if (items.length > 0) {
+          catalogCache.set(def.id, { items, fetchedAt: Date.now(), liveApi: true });
+          return {
+            ok: true,
+            providerId: def.id,
+            providerName: def.name,
+            categoryType: def.category,
+            configured: true,
+            publicCatalogAvailable: false,
+            liveApi: true,
+            isFallbackPreview: false,
+            envVar: def.envVar,
+            marginPercent: margin,
+            items: attachImportedFlags(def.name, items),
+          };
+        }
       }
-      const url = new URL(def.endpointUrl);
-      url.searchParams.set('api_key', apiKey);
-      url.searchParams.set('action', 'getServicesList');
-      url.searchParams.set('lang', 'en');
-      const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
-      const text = (await res.text()).trim();
-      const parsed = JSON.parse(text) as unknown;
-      const items = parseSmsActivateCatalog(parsed, def.id, def.name);
-      if (items.length > 0) {
-        catalogCache.set(def.id, { items, fetchedAt: Date.now(), liveApi: true });
-      }
+      const fallbackItems = buildFallbackSmsAppsCatalog(
+        def.id,
+        def.name,
+        getFallbackHeroApps(),
+        `برمجيات ${def.name} الجاهزة للربط والتجربة`
+      );
       return {
-        ok: items.length > 0,
+        ok: true,
         providerId: def.id,
         providerName: def.name,
         categoryType: def.category,
-        configured: true,
+        configured,
         publicCatalogAvailable: false,
+        liveApi: false,
+        isFallbackPreview: true,
         envVar: def.envVar,
         marginPercent: margin,
-        items: attachImportedFlags(def.name, items),
-        error: items.length === 0 ? `لم يتم إرجاع خدمات من ${def.name}.` : undefined,
+        items: attachImportedFlags(def.name, fallbackItems),
       };
     }
 
-    // 6. Vak-SMS (requires VAKSMS_API_KEY)
+    // 6. Vak-SMS (live when key set, curated browseable preview otherwise)
     if (def.protocol === 'vaksms-rest') {
-      if (!apiKey) {
-        return {
-          ok: false,
-          providerId: def.id,
-          providerName: def.name,
-          categoryType: def.category,
-          configured: false,
-          publicCatalogAvailable: false,
-          envVar: def.envVar,
-          marginPercent: margin,
-          items: [],
-          error: `يتطلب جلب جميع خدمات ${def.name} المباشرة عبر API إضافة المتغير ${def.envVar} في إعدادات السيرفر (Secrets).`,
-        };
+      if (apiKey) {
+        const url = new URL(`${def.endpointUrl}/getCountNumberList/`);
+        url.searchParams.set('apiKey', apiKey);
+        url.searchParams.set('country', 'ru');
+        url.searchParams.set('price', 'true');
+        const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
+        const raw = (await res.json()) as Record<string, unknown>;
+        const items: ProviderCatalogServiceItem[] = [];
+        for (const [code, val] of Object.entries(raw)) {
+          if (code === 'error' || !val || typeof val !== 'object') continue;
+          const rec = val as Record<string, unknown>;
+          const price = Number.parseFloat(String(rec.price ?? 0)) || 0;
+          const count = Number.parseInt(String(rec.count ?? 0), 10) || 0;
+          items.push({
+            id: code,
+            providerId: def.id,
+            providerName: def.name,
+            categoryType: 'sms',
+            name: code.toUpperCase(),
+            category: 'أرقام اقتصادية Vak-SMS',
+            basePrice: price,
+            sellPrice: price > 0 ? Number((price * (1 + margin / 100)).toFixed(2)) : 0,
+            currency: 'RUB',
+            quantityAvailable: count,
+            liveApi: true,
+          });
+        }
+        if (items.length > 0) {
+          catalogCache.set(def.id, { items, fetchedAt: Date.now(), liveApi: true });
+          return {
+            ok: true,
+            providerId: def.id,
+            providerName: def.name,
+            categoryType: def.category,
+            configured: true,
+            publicCatalogAvailable: false,
+            liveApi: true,
+            isFallbackPreview: false,
+            envVar: def.envVar,
+            marginPercent: margin,
+            items: attachImportedFlags(def.name, items),
+          };
+        }
       }
-      const url = new URL(`${def.endpointUrl}/getCountNumberList/`);
-      url.searchParams.set('apiKey', apiKey);
-      url.searchParams.set('country', 'ru');
-      url.searchParams.set('price', 'true');
-      const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
-      const raw = (await res.json()) as Record<string, unknown>;
-      const items: ProviderCatalogServiceItem[] = [];
-      for (const [code, val] of Object.entries(raw)) {
-        if (code === 'error' || !val || typeof val !== 'object') continue;
-        const rec = val as Record<string, unknown>;
-        const price = Number.parseFloat(String(rec.price ?? 0)) || 0;
-        const count = Number.parseInt(String(rec.count ?? 0), 10) || 0;
-        items.push({
-          id: code,
-          providerId: def.id,
-          providerName: def.name,
-          categoryType: 'sms',
-          name: code.toUpperCase(),
-          category: 'أرقام اقتصادية Vak-SMS',
-          basePrice: price,
-          sellPrice: price > 0 ? Number((price * (1 + margin / 100)).toFixed(2)) : 0,
-          currency: 'RUB',
-          quantityAvailable: count,
-        });
-      }
-      if (items.length > 0) {
-        catalogCache.set(def.id, { items, fetchedAt: Date.now(), liveApi: true });
-      }
+      const fallbackItems = buildFallbackSmsAppsCatalog(
+        def.id,
+        def.name,
+        getFallbackHeroApps(),
+        'أرقام اقتصادية Vak-SMS (معاينة مرجعية)'
+      );
       return {
-        ok: items.length > 0,
+        ok: true,
         providerId: def.id,
         providerName: def.name,
         categoryType: def.category,
-        configured: true,
+        configured,
         publicCatalogAvailable: false,
+        liveApi: false,
+        isFallbackPreview: true,
         envVar: def.envVar,
         marginPercent: margin,
-        items: attachImportedFlags(def.name, items),
-        error: items.length === 0 ? 'تعذر جلب قائمة خدمات Vak-SMS.' : undefined,
+        items: attachImportedFlags(def.name, fallbackItems),
       };
     }
 
     // 7. SMM Panel API v2 (Peakerr, SMMKings, BulkFollows)
     if (def.protocol === 'smm-v2') {
-      if (!apiKey) {
-        return {
-          ok: false,
-          providerId: def.id,
-          providerName: def.name,
-          categoryType: def.category,
-          configured: false,
-          publicCatalogAvailable: false,
-          envVar: def.envVar,
-          marginPercent: margin,
-          items: [],
-          error: `يتطلب جلب جميع خدمات ${def.name} المباشرة عبر SMM API v2 إضافة المتغير ${def.envVar} في إعدادات السيرفر (Secrets).`,
-        };
+      if (apiKey) {
+        const body = new URLSearchParams({ key: apiKey, action: 'services' });
+        const res = await fetchImpl(def.endpointUrl, {
+          method: 'POST',
+          body,
+          signal: AbortSignal.timeout(25000),
+        });
+        const raw = (await res.json()) as unknown;
+        if (Array.isArray(raw)) {
+          const items = parseSmmV2Catalog(raw, def.id, def.name, margin);
+          if (items.length > 0) {
+            catalogCache.set(def.id, { items, fetchedAt: Date.now(), liveApi: true });
+            return {
+              ok: true,
+              providerId: def.id,
+              providerName: def.name,
+              categoryType: def.category,
+              configured: true,
+              publicCatalogAvailable: false,
+              liveApi: true,
+              isFallbackPreview: false,
+              envVar: def.envVar,
+              marginPercent: margin,
+              items: attachImportedFlags(def.name, items),
+            };
+          }
+        }
       }
-      const body = new URLSearchParams({ key: apiKey, action: 'services' });
-      const res = await fetchImpl(def.endpointUrl, {
-        method: 'POST',
-        body,
-        signal: AbortSignal.timeout(25000),
-      });
-      const raw = (await res.json()) as unknown;
-      if (!Array.isArray(raw)) {
-        const errMsg = (raw as { error?: string })?.error || `تعذر جلب خدمات ${def.name}.`;
-        return {
-          ok: false,
-          providerId: def.id,
-          providerName: def.name,
-          categoryType: def.category,
-          configured: true,
-          publicCatalogAvailable: false,
-          envVar: def.envVar,
-          marginPercent: margin,
-          items: [],
-          error: errMsg,
-        };
-      }
-      const items = parseSmmV2Catalog(raw, def.id, def.name, margin);
-      if (items.length > 0) {
-        catalogCache.set(def.id, { items, fetchedAt: Date.now(), liveApi: true });
-      }
+      const fallbackItems = buildFallbackSmmCatalog(def.id, def.name, margin);
       return {
-        ok: items.length > 0,
+        ok: true,
         providerId: def.id,
         providerName: def.name,
         categoryType: def.category,
-        configured: true,
+        configured,
         publicCatalogAvailable: false,
+        liveApi: false,
+        isFallbackPreview: true,
         envVar: def.envVar,
         marginPercent: margin,
-        items: attachImportedFlags(def.name, items),
+        items: attachImportedFlags(def.name, fallbackItems),
       };
     }
 
@@ -491,22 +574,31 @@ export async function fetchProviderFullCatalog(
       categoryType: def.category,
       configured,
       publicCatalogAvailable: false,
+      liveApi: false,
+      isFallbackPreview: false,
       envVar: def.envVar,
       marginPercent: margin,
       items: [],
       error: 'بروتوكول المزود غير مدعوم.',
     };
   } catch (err) {
+    // Even on transient network error, serve fallback reference catalog cleanly so Dashboard stays usable
+    const fallbackItems =
+      def.category === 'sms'
+        ? buildFallbackSmsAppsCatalog(def.id, def.name, getFallbackHeroApps())
+        : buildFallbackSmmCatalog(def.id, def.name, margin);
     return {
-      ok: false,
+      ok: fallbackItems.length > 0,
       providerId: def.id,
       providerName: def.name,
       categoryType: def.category,
       configured,
       publicCatalogAvailable,
+      liveApi: false,
+      isFallbackPreview: fallbackItems.length > 0,
       envVar: def.envVar,
       marginPercent: margin,
-      items: [],
+      items: attachImportedFlags(def.name, fallbackItems),
       error: err instanceof Error ? err.message : `فشل الاتصال بواجهة API الخاصة بموقع ${def.name}.`,
     };
   }
@@ -632,10 +724,16 @@ export async function fetchProviderServiceCountries(
       const apiKey = getProviderApiKey(def);
       if (!apiKey) {
         return {
-          ok: false,
-          countries: [],
-          error: `أضف ${def.envVar} في إعدادات السيرفر لجلب أسعار ${def.name}.`,
-        };
+          ...finalizeCountryList(
+            def.id,
+            def.name,
+            cleanService,
+            buildFallbackSmsCountries(def.id, margin),
+            includeHidden,
+            true
+          ),
+          isFallbackPreview: true,
+        } as ReturnType<typeof finalizeCountryList> & { isFallbackPreview?: boolean };
       }
 
       const safeParseJson = (text: string): unknown | null => {
@@ -717,13 +815,36 @@ export async function fetchProviderServiceCountries(
       );
     }
 
-    return { ok: false, countries: [], error: 'هذا المزود لا يدعم استعراض الدول المباشر.' };
+    if (def.protocol === 'vaksms-rest') {
+      return finalizeCountryList(
+        def.id,
+        def.name,
+        cleanService,
+        buildFallbackSmsCountries('vaksms', margin),
+        includeHidden,
+        true
+      );
+    }
+
+    return finalizeCountryList(
+      def.id,
+      def.name,
+      cleanService,
+      buildFallbackSmsCountries(def.id, margin),
+      includeHidden,
+      true
+    );
   } catch (err) {
-    return {
-      ok: false,
-      countries: [],
-      error: err instanceof Error ? err.message : 'تعذر جلب الدول والأسعار.',
-    };
+    // Graceful fallback countries so testing and browsing remain uninterrupted
+    return finalizeCountryList(
+      def.id,
+      def.name,
+      cleanService,
+      buildFallbackSmsCountries(def.id, margin),
+      includeHidden,
+      true,
+      err instanceof Error ? err.message : 'تعذر جلب الدول المباشرة، يتم عرض دول مرجعية للتجربة.'
+    );
   }
 }
 
@@ -740,14 +861,24 @@ export function importProviderServicesToBot(
     price: number;
     min?: number;
     max?: number;
+    replyMessage?: string | null;
   }>,
-  opts?: { categoryId?: number; allowDuplicateAcrossCategories?: boolean }
+  opts?: {
+    categoryId?: number;
+    allowDuplicateAcrossCategories?: boolean;
+    customName?: string;
+    replyMessage?: string | null;
+    addToMainMenu?: boolean;
+    buttonLabel?: string;
+    buttonRowWidth?: 'full' | 'half';
+  }
 ): {
   ok: boolean;
   addedCount: number;
   skippedCount: number;
   categoryId?: number;
   addedServiceIds?: number[];
+  addedButtons?: number;
   error?: string;
 } {
   const def = getProviderDefinition(providerId);
@@ -791,13 +922,22 @@ export function importProviderServicesToBot(
   for (const svc of db.getAllServicesAdmin(true)) {
     const pName = normalizeProviderKey(svc.provider_name ?? '');
     if (pName !== targetProviderKey || !svc.api_service_id) continue;
-    if (opts?.categoryId && svc.category_id !== category.id) continue;
+    if (opts?.categoryId && svc.category_id !== category.id && opts.allowDuplicateAcrossCategories !== false) {
+      continue;
+    }
     existingKeys.add(svc.api_service_id.trim().toLowerCase());
   }
 
   let addedCount = 0;
   let skippedCount = 0;
+  let addedButtons = 0;
   const addedServiceIds: number[] = [];
+  const existingButtons = db.getBotButtons(true);
+  const existingSvcBtnSet = new Set(
+    existingButtons
+      .filter((b) => b.target_type === 'service')
+      .map((b) => b.target_value.trim())
+  );
 
   for (const item of servicesToImport.slice(0, 500)) {
     const cleanId = String(item.id ?? '').trim();
@@ -824,15 +964,21 @@ export function importProviderServicesToBot(
         ? Math.max(0.01, Number(((rawRate / 1000) * minAmount).toFixed(2)))
         : Math.max(0.01, Number(rawRate.toFixed(2)));
 
+    const customNameSingle =
+      servicesToImport.length === 1 && opts?.customName?.trim()
+        ? opts.customName.trim()
+        : '';
+
     const displayName =
-      def.category === 'sms'
-        ? `تفعيل ${cleanName} (${def.name})`
-        : cleanName;
+      customNameSingle ||
+      (def.category === 'sms' ? `تفعيل ${cleanName} (${def.name})` : cleanName);
 
     const desc =
       def.category === 'sms'
         ? `خدمة تفعيل رسمية مستوردة عبر API من ${def.name} (كود: ${cleanId})`
         : `${item.category ? `${item.category} • ` : ''}مستوردة عبر API من ${def.name} (#${cleanId})`;
+
+    const replyMsg = (item.replyMessage ?? opts?.replyMessage ?? '').trim() || null;
 
     const createdId = db.addService(
       category.id,
@@ -843,14 +989,35 @@ export function importProviderServicesToBot(
       maxAmount,
       def.category,
       cleanId,
-      def.name
+      def.name,
+      replyMsg
     );
     existingKeys.add(cleanId.toLowerCase());
     addedCount += 1;
     addedServiceIds.push(createdId);
+
+    if (opts?.addToMainMenu && !existingSvcBtnSet.has(String(createdId))) {
+      db.addBotButton({
+        label: opts.buttonLabel?.trim() || `${def.category === 'sms' ? '📲' : '⚡'} ${displayName.slice(0, 48)}`,
+        target_type: 'service',
+        target_value: String(createdId),
+        reply_message: replyMsg,
+        row_width: opts.buttonRowWidth === 'full' ? 'full' : 'half',
+        is_active: true,
+      });
+      existingSvcBtnSet.add(String(createdId));
+      addedButtons += 1;
+    }
   }
 
-  return { ok: true, addedCount, skippedCount, categoryId: category.id, addedServiceIds };
+  return {
+    ok: true,
+    addedCount,
+    skippedCount,
+    categoryId: category.id,
+    addedServiceIds,
+    addedButtons,
+  };
 }
 
 /**
@@ -867,11 +1034,16 @@ export function importSmsCountryServiceToBot(
     price: number;
     customName?: string;
     categoryId?: number;
+    replyMessage?: string | null;
+    addToMainMenu?: boolean;
+    buttonLabel?: string;
+    buttonRowWidth?: 'full' | 'half';
   }
 ): {
   ok: boolean;
   serviceId?: number;
   categoryId?: number;
+  botButtonId?: number;
   alreadyExists?: boolean;
   error?: string;
 } {
@@ -926,6 +1098,7 @@ export function importSmsCountryServiceToBot(
   const displayName =
     opts.customName?.trim() || `رقم ${cleanSvcName} — ${cleanCountryName} (${def.name})`;
   const description = `رقم تفعيل فوري لـ ${cleanSvcName} لدولة ${cleanCountryName} عبر ${def.name} (كود API: ${structuredApiId}) مع استبدال أو إلغاء فوري.`;
+  const replyMsg = (opts.replyMessage ?? '').trim() || null;
 
   const createdId = db.addService(
     category.id,
@@ -936,10 +1109,30 @@ export function importSmsCountryServiceToBot(
     1,
     'sms',
     structuredApiId,
-    def.name
+    def.name,
+    replyMsg
   );
 
-  return { ok: true, serviceId: createdId, categoryId: category.id, alreadyExists: false };
+  let botButtonId: number | undefined;
+  if (opts.addToMainMenu) {
+    const btn = db.addBotButton({
+      label: opts.buttonLabel?.trim() || `📲 ${displayName.slice(0, 48)}`,
+      target_type: 'service',
+      target_value: String(createdId),
+      reply_message: replyMsg,
+      row_width: opts.buttonRowWidth === 'full' ? 'full' : 'half',
+      is_active: true,
+    });
+    botButtonId = btn.id;
+  }
+
+  return {
+    ok: true,
+    serviceId: createdId,
+    categoryId: category.id,
+    botButtonId,
+    alreadyExists: false,
+  };
 }
 
 /**
@@ -972,7 +1165,7 @@ export function removeSmsCountryServiceFromBot(
 }
 
 /**
- * Returns a quick summary of live API service counts across all 9 providers.
+ * Returns a quick summary of live API & preview service counts across all 9 providers.
  */
 export async function fetchAllProvidersCatalogSummary(forceRefresh = false): Promise<
   Array<{
@@ -981,6 +1174,8 @@ export async function fetchAllProvidersCatalogSummary(forceRefresh = false): Pro
     category: 'sms' | 'smm';
     configured: boolean;
     publicCatalogAvailable: boolean;
+    liveApi: boolean;
+    isFallbackPreview: boolean;
     totalServices: number;
     ok: boolean;
     envVar: string;
@@ -989,21 +1184,6 @@ export async function fetchAllProvidersCatalogSummary(forceRefresh = false): Pro
 > {
   const results = await Promise.all(
     PROVIDER_REGISTRY.map(async (def) => {
-      const apiKey = getProviderApiKey(def);
-      const isPublic = def.id === 'fivesim' || def.id === 'smspool';
-      if (!apiKey && !isPublic) {
-        return {
-          providerId: def.id,
-          providerName: def.name,
-          category: def.category,
-          configured: false,
-          publicCatalogAvailable: false,
-          totalServices: 0,
-          ok: false,
-          envVar: def.envVar,
-          error: `بانتظار مفتاح ${def.envVar}`,
-        };
-      }
       const cat = await fetchProviderFullCatalog(def.id, forceRefresh);
       return {
         providerId: def.id,
@@ -1011,6 +1191,8 @@ export async function fetchAllProvidersCatalogSummary(forceRefresh = false): Pro
         category: def.category,
         configured: cat.configured,
         publicCatalogAvailable: cat.publicCatalogAvailable,
+        liveApi: cat.liveApi,
+        isFallbackPreview: cat.isFallbackPreview,
         totalServices: cat.items.length,
         ok: cat.ok,
         envVar: def.envVar,
@@ -1019,4 +1201,69 @@ export async function fetchAllProvidersCatalogSummary(forceRefresh = false): Pro
     })
   );
   return results;
+}
+
+/**
+ * Fetches & merges catalogs across ALL 9 linked provider websites into a single unified filterable feed.
+ */
+export async function fetchUnifiedAllProvidersCatalog(opts?: {
+  providerId?: string;
+  serviceType?: 'all' | 'sms' | 'smm';
+  importedFilter?: 'all' | 'imported' | 'not_imported';
+  category?: string;
+  q?: string;
+  page?: number;
+  limit?: number;
+  forceRefresh?: boolean;
+}): Promise<{
+  ok: boolean;
+  items: ProviderCatalogServiceItem[];
+  categories: string[];
+  total: number;
+  filteredTotal: number;
+  importedTotal: number;
+  smsTotal: number;
+  smmTotal: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+  providers: Awaited<ReturnType<typeof fetchAllProvidersCatalogSummary>>;
+}> {
+  const forceRefresh = Boolean(opts?.forceRefresh);
+  const targetProvider = (opts?.providerId ?? 'all').trim().toLowerCase();
+
+  const catalogs = await Promise.all(
+    PROVIDER_REGISTRY.map((def) => fetchProviderFullCatalog(def.id, forceRefresh))
+  );
+
+  const providers = catalogs.map((cat) => ({
+    providerId: cat.providerId,
+    providerName: cat.providerName,
+    category: cat.categoryType,
+    configured: cat.configured,
+    publicCatalogAvailable: cat.publicCatalogAvailable,
+    liveApi: cat.liveApi,
+    isFallbackPreview: cat.isFallbackPreview,
+    totalServices: cat.items.length,
+    ok: cat.ok,
+    envVar: cat.envVar,
+    error: cat.error,
+  }));
+
+  const combinedItems = catalogs.flatMap((cat) => cat.items);
+  const filtered = mergeAndFilterAllProviderCatalogs(combinedItems, {
+    providerId: targetProvider,
+    serviceType: opts?.serviceType ?? 'all',
+    importedFilter: opts?.importedFilter ?? 'all',
+    category: opts?.category ?? 'all',
+    q: opts?.q ?? '',
+    page: opts?.page ?? 1,
+    limit: opts?.limit ?? 30,
+  });
+
+  return {
+    ok: true,
+    ...filtered,
+    providers,
+  };
 }

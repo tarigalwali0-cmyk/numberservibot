@@ -104,6 +104,7 @@ export interface SimulatedTelegramScreen {
   keyboard: TelegramInlineButton[][];
   routeType:
     | 'menu'
+    | 'submenu'
     | 'category'
     | 'service'
     | 'provider'
@@ -219,6 +220,8 @@ export function resolveButtonToTelegramInline(
   const val = button.target_value.trim();
 
   switch (button.target_type) {
+    case 'submenu':
+      return { text: label, callback_data: `submenu_btn_${button.id}` };
     case 'url':
       return { text: label, url: val };
     case 'service':
@@ -287,10 +290,11 @@ export function renderClientServiceReply(
 }
 
 export function packButtonPreviewRows(
-  buttons: ReadonlyArray<BotMenuButtonRecord>
+  buttons: ReadonlyArray<BotMenuButtonRecord>,
+  parentButtonId: number | null = null
 ): BotMenuButtonRecord[][] {
   const active = [...buttons]
-    .filter((b) => b.is_active)
+    .filter((b) => b.is_active && (b.parent_button_id ?? null) === parentButtonId)
     .sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
   const rows: BotMenuButtonRecord[][] = [];
   let pendingHalf: BotMenuButtonRecord | null = null;
@@ -315,10 +319,11 @@ export function packButtonPreviewRows(
 export function packInlineKeyboardRows(
   buttons: ReadonlyArray<BotMenuButtonRecord>,
   providers: ReadonlyArray<ProviderDirectoryItem> = [],
-  includeHidden = false
+  includeHidden = false,
+  parentButtonId: number | null = null
 ): TelegramInlineButton[][] {
   const filtered = [...buttons]
-    .filter((b) => includeHidden || b.is_active)
+    .filter((b) => (includeHidden || b.is_active) && (b.parent_button_id ?? null) === parentButtonId)
     .sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
 
   const rows: TelegramInlineButton[][] = [];
@@ -433,9 +438,11 @@ export function validateBotButtonStructure(params: {
   const categoryMap = new Map(params.categories.map((c) => [String(c.id), c]));
   const providerMap = new Map(params.providers.map((p) => [p.id, p]));
 
+  const buttonMap = new Map(params.buttons.map((b) => [b.id, b]));
   const globalIssues: ButtonValidationIssue[] = [];
   const activeButtons = params.buttons.filter((b) => b.is_active);
-  if (activeButtons.length === 0) {
+  const activeRootButtons = activeButtons.filter((b) => (b.parent_button_id ?? null) === null);
+  if (activeRootButtons.length === 0) {
     globalIssues.push({
       level: 'error',
       code: 'NO_ACTIVE_BUTTONS',
@@ -451,6 +458,17 @@ export function validateBotButtonStructure(params: {
     const inline = resolveButtonToTelegramInline(btn, params.providers);
     const payload = inline.url ? inline.url : inline.callback_data || '';
     const callbackBytes = inline.callback_data ? getUtf8ByteLength(inline.callback_data) : 0;
+
+    if (
+      btn.parent_button_id != null &&
+      (btn.parent_button_id === btn.id || !buttonMap.has(btn.parent_button_id))
+    ) {
+      issues.push({
+        level: 'error',
+        code: 'MISSING_PARENT',
+        message: `الزر الأب المرتبط (#${btn.parent_button_id}) غير موجود أو غير صالح.`,
+      });
+    }
 
     if (!btn.label.trim()) {
       issues.push({
@@ -482,13 +500,25 @@ export function validateBotButtonStructure(params: {
       }
 
       if (btn.is_active) {
-        const list = seenCallbacks.get(inline.callback_data) ?? [];
+        const scopeKey = `${btn.parent_button_id ?? 0}::${inline.callback_data}`;
+        const list = seenCallbacks.get(scopeKey) ?? [];
         list.push(btn.id);
-        seenCallbacks.set(inline.callback_data, list);
+        seenCallbacks.set(scopeKey, list);
       }
     }
 
-    if (btn.target_type === 'url') {
+    if (btn.target_type === 'submenu') {
+      const activeChildren = params.buttons.filter(
+        (child) => child.is_active && (child.parent_button_id ?? null) === btn.id
+      ).length;
+      if (activeChildren === 0) {
+        issues.push({
+          level: 'warning',
+          code: 'EMPTY_SUBMENU',
+          message: `القائمة الفرعية "${btn.label}" لا تحتوي على أزرار نشطة بالداخل بعد.`,
+        });
+      }
+    } else if (btn.target_type === 'url') {
       if (!/^https?:\/\/\S+$/i.test(btn.target_value.trim())) {
         issues.push({
           level: 'error',
@@ -586,15 +616,16 @@ export function validateBotButtonStructure(params: {
     });
   }
 
-  // Flag duplicate active callbacks as warnings
-  for (const [cb, ids] of seenCallbacks.entries()) {
+  // Flag duplicate active callbacks within the same menu level as warnings
+  for (const [scopeKey, ids] of seenCallbacks.entries()) {
     if (ids.length > 1) {
+      const cb = scopeKey.split('::').slice(1).join('::');
       for (const check of checks) {
         if (ids.includes(check.buttonId)) {
           check.issues.push({
             level: 'warning',
             code: 'DUPLICATE_CALLBACK',
-            message: `يوجد أكثر من زر نشط يرسل نفس الأمر (${cb}).`,
+            message: `يوجد أكثر من زر نشط في نفس القائمة يرسل نفس الأمر (${cb}).`,
           });
           if (check.status === 'pass') check.status = 'warning';
         }
@@ -907,6 +938,59 @@ export function simulateTelegramBotStep(
     };
   }
 
+  if (cb.startsWith('submenu_btn_')) {
+    const btnId = Number.parseInt(cb.slice('submenu_btn_'.length), 10);
+    const btn = state.buttons.find((b) => b.id === btnId);
+    if (!btn) {
+      return {
+        screenId: cb,
+        callbackData: cb,
+        callbackBytes,
+        title: 'قائمة فرعية غير موجودة',
+        messageLines: [`⚠️ تعذر العثور على القائمة الفرعية #${btnId}.`],
+        keyboard: [backRow],
+        routeType: 'error',
+        warnings: [`القائمة الفرعية #${btnId} غير موجودة.`],
+      };
+    }
+    const childRows = packInlineKeyboardRows(state.buttons, state.providers, false, btn.id);
+    const promptTemplate =
+      btn.reply_message?.trim() ||
+      btn.target_value?.trim() ||
+      'إختر مايناسبك من الأسفل:';
+    const renderedPrompt =
+      renderClientServiceReply(promptTemplate, {
+        serviceName: btn.label,
+        price: 0,
+        balance: 25,
+        userName: 'أحمد',
+      }) || promptTemplate;
+
+    const keyboard = [...childRows];
+    if (btn.parent_button_id != null) {
+      keyboard.push([
+        { text: '⬅️ رجوع', callback_data: `submenu_btn_${btn.parent_button_id}` },
+        { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu' },
+      ]);
+    } else {
+      keyboard.push([{ text: '⬅️ رجوع', callback_data: 'main_menu' }]);
+    }
+
+    return {
+      screenId: cb,
+      callbackData: cb,
+      callbackBytes,
+      title: btn.label,
+      messageLines: renderedPrompt.split('\n'),
+      keyboard,
+      routeType: 'submenu',
+      warnings:
+        childRows.length === 0
+          ? ['لا توجد أزرار فرعية داخل هذه القائمة بعد — أضف خيارات بالداخل لتظهر للعملاء.']
+          : [],
+    };
+  }
+
   if (cb.startsWith('custom_btn_')) {
     const btnId = Number.parseInt(cb.slice('custom_btn_'.length), 10);
     const btn = state.buttons.find((b) => b.id === btnId);
@@ -931,14 +1015,27 @@ export function simulateTelegramBotStep(
       }) ||
       btn.target_value ||
       'رسالة مخصصة';
+    const childRows = packInlineKeyboardRows(state.buttons, state.providers, false, btn.id);
+    const keyboard =
+      childRows.length > 0
+        ? [
+            ...childRows,
+            btn.parent_button_id != null
+              ? [
+                  { text: '⬅️ رجوع', callback_data: `submenu_btn_${btn.parent_button_id}` },
+                  { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu' },
+                ]
+              : [{ text: '⬅️ رجوع', callback_data: 'main_menu' }],
+          ]
+        : [backRow];
     return {
       screenId: cb,
       callbackData: cb,
       callbackBytes,
       title: btn.label,
       messageLines: renderedText.split('\n'),
-      keyboard: [backRow],
-      routeType: 'custom_text',
+      keyboard,
+      routeType: childRows.length > 0 ? 'submenu' : 'custom_text',
       warnings: [],
     };
   }

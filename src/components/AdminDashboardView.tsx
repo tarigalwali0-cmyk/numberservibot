@@ -7,6 +7,7 @@ import {
   EyeOff,
   FolderPlus,
   History,
+  Layers,
   LayoutDashboard,
   Megaphone,
   MessageSquareText,
@@ -35,11 +36,13 @@ import { BotButtonsManager } from './BotButtonsManager';
 import BotCommandsManager from './BotCommandsManager';
 import BotStepByStepBuilder from './BotStepByStepBuilder';
 import DefaultBotButtonsManager from './DefaultBotButtonsManager';
+import MultiProviderCatalogView from './MultiProviderCatalogView';
 import ProviderHubSection from './ProviderHubSection';
 import TransactionHistoryTable from './TransactionHistoryTable';
 
 export type AdminTab =
   | 'overview'
+  | 'catalog_explorer'
   | 'wizard'
   | 'commands'
   | 'default_buttons'
@@ -63,6 +66,10 @@ const TAB_META: Record<AdminTab, { title: string; subtitle: string }> = {
   overview: {
     title: 'نظرة عامة والتحليلات',
     subtitle: 'ملخص الأداء، حجم المبيعات، والوصول السريع لهيكلة البوت والعمليات.',
+  },
+  catalog_explorer: {
+    title: 'تصفح وتجربة جميع الخدمات والبرمجيات',
+    subtitle: 'استعرض جميع خدمات وبرمجيات المواقع الـ 9 في مكان واحد، جرب أي خدمة مجاناً أو حياً، وأضف ما يعجبك للبوت للعملاء فوراً.',
   },
   wizard: {
     title: 'إعداد واجهة البوت والخدمات خطوة بخطوة',
@@ -293,6 +300,12 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
       title: 'هيكلة البوت والخدمات',
       items: [
         {
+          id: 'catalog_explorer',
+          label: 'تصفح وتجربة جميع الخدمات',
+          icon: Layers,
+          badge: (overview.providerDirectory ?? []).length,
+        },
+        {
           id: 'wizard',
           label: 'إعداد البوت خطوة بخطوة',
           icon: Rocket,
@@ -449,7 +462,21 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
             </div>
 
             {/* Quick Navigation Actions */}
-            <div className="grid gap-3 md:grid-cols-3">
+            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+              <button
+                type="button"
+                onClick={() => setTab('catalog_explorer')}
+                className="flex items-start justify-between gap-3 rounded-2xl border border-sky-500/40 bg-slate-900 p-4 text-right hover:border-sky-400 transition"
+              >
+                <div className="space-y-1">
+                  <div className="text-sm font-bold text-white">تصفح وتجربة جميع الخدمات</div>
+                  <p className="text-xs text-slate-400">
+                    استعرض خدمات المواقع الـ 9، جربها بنفسك، وأضف ما يعجبك للبوت للعملاء.
+                  </p>
+                </div>
+                <Layers className="h-5 w-5 shrink-0 text-sky-400" />
+              </button>
+
               <button
                 type="button"
                 onClick={() => setTab('wizard')}
@@ -496,6 +523,20 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
             {/* 30-Day Orders & Revenue Performance Chart */}
             <AdminAnalyticsChart dailyMetrics={overview.dailyMetrics} />
           </div>
+        )}
+
+        {/* TAB: UNIFIED ALL-SITES CATALOG EXPLORER & INTERACTIVE TESTER */}
+        {tab === 'catalog_explorer' && (
+          <MultiProviderCatalogView
+            userId={overview.users[0]?.telegram_id ?? 1}
+            userBalance={overview.users[0]?.balance ?? 0}
+            isAdmin={true}
+            initialProviderId="all"
+            botCategories={overview.categories}
+            onOrderSuccess={syncAll}
+            onCatalogUpdated={syncAll}
+            onNotify={onNotify}
+          />
         )}
 
         {/* TAB: STEP-BY-STEP BOT BUILDER */}

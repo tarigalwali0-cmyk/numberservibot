@@ -33,6 +33,11 @@ import type {
   ServiceRecord,
 } from '../types';
 import {
+  BUILTIN_BUTTON_LABELS as BUILTIN_LABELS,
+  DEFAULT_SUBMENU_PROMPT as DEFAULT_SUBMENU_PROMPT_TEXT,
+  SMM_SOCIAL_SUBMENU_PRESETS,
+} from '../../shared/botMenuTemplates';
+import {
   REPLY_TEMPLATE_VARIABLES,
   renderClientServiceReply,
   simulateTelegramBotStep,
@@ -57,38 +62,6 @@ const TARGET_TYPE_LABELS: Record<BotButtonTargetType, string> = {
   text: 'رسالة نصية مخصصة',
   url: 'رابط خارجي (URL)',
   builtin: 'إجراء افتراضي بالبوت',
-};
-
-const DEFAULT_SUBMENU_PROMPT_TEXT =
-  'إختر مايناسبك من الأسفل ، كل قسم يحتوي على عدة خدمات ( متابعين 👤 - مشاهدات 👁️ - لايكات 👍 ) وخدمات أخرى 🔥.';
-
-const SMM_SOCIAL_SUBMENU_PRESETS: ReadonlyArray<{ label: string; prompt: string }> = [
-  { label: 'الخدمات الأكثر طلباً 🔥', prompt: 'اختر الخدمة الأكثر طلباً من الأسفل:' },
-  { label: '✈️ تيليجرام Telegram', prompt: 'اختر خدمة تيليجرام المطلوبة (متابعين - مشاهدات - تفاعلات):' },
-  { label: '💬 واتس أب Whatsapp', prompt: 'اختر خدمة واتساب المطلوبة من الأسفل:' },
-  { label: '📸 إنستقرام Instagram', prompt: 'اختر خدمة إنستقرام المطلوبة (متابعين - لايكات - مشاهدات):' },
-  { label: '📘 فيسبوك Facebook', prompt: 'اختر خدمة فيسبوك المطلوبة من الأسفل:' },
-  { label: '▶️ يوتيوب YouTube', prompt: 'اختر خدمة يوتيوب المطلوبة (مشتركين - مشاهدات - لايكات):' },
-  { label: '🎵 تيك توك TikTok', prompt: 'اختر خدمة تيك توك المطلوبة (متابعين - مشاهدات - لايكات):' },
-  { label: '🧵 ثريدز Threads', prompt: 'اختر خدمة ثريدز المطلوبة من الأسفل:' },
-  { label: '👻 سناب شات Snapchat', prompt: 'اختر خدمة سناب شات المطلوبة من الأسفل:' },
-  { label: '🐦 تويتر Twitter (اكس X)', prompt: 'اختر خدمة تويتر / إكس المطلوبة من الأسفل:' },
-  { label: '🟩 كيك Kick', prompt: 'اختر خدمة منصة كيك المطلوبة من الأسفل:' },
-];
-
-const BUILTIN_LABELS: Record<string, string> = {
-  categories_menu: 'تصفح الأقسام والخدمات',
-  herosms_apps_p_0: 'جميع برمجيات Hero-SMS',
-  jap_cats_p_0: 'جميع خدمات JAP',
-  mp_sms_grizzlysms_p_0: 'جميع برمجيات Grizzly SMS',
-  mp_sms_smspool_p_0: 'جميع برمجيات SMSPool',
-  mp_smm_smmkings_cats_p_0: 'جميع خدمات SMMKings',
-  all_api_providers: 'جميع المواقع المرتبطة (API)',
-  deposit_menu: 'شحن الرصيد',
-  my_profile: 'حسابي ومحفظتي',
-  my_orders: 'طلباتي الأخيرة',
-  my_referral: 'رابط الإحالة والأرباح',
-  contact_support: 'الدعم الفني والاستفسارات',
 };
 
 export const BotButtonsManager: React.FC<Props> = ({

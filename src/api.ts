@@ -1,4 +1,5 @@
 import type {
+  AdminAuthStatus,
   AdminCatalogTestResult,
   AdminOverviewData,
   BootstrapData,
@@ -25,19 +26,88 @@ import type {
   UserRecord,
 } from './types';
 
+// Stored strictly in memory for the current session (never localStorage/sessionStorage).
+let adminBearerToken: string | null = null;
+let onAdminAuthRequired: (() => void) | null = null;
+
+export function setAdminSessionToken(token: string | null): void {
+  adminBearerToken = token && token.trim() ? token.trim() : null;
+}
+
+export function getAdminSessionToken(): string | null {
+  return adminBearerToken;
+}
+
+export function setAdminAuthRequiredHandler(handler: (() => void) | null): void {
+  onAdminAuthRequired = handler;
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((options?.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (adminBearerToken && !headers.Authorization) {
+    headers.Authorization = `Bearer ${adminBearerToken}`;
+  }
+
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(options?.headers ?? {}) },
     ...options,
+    headers,
   });
-  const data = (await res.json()) as T & { error?: string };
+
+  const data = (await res.json().catch(() => ({}))) as T & {
+    error?: string;
+    requiresAdminAuth?: boolean;
+  };
   if (!res.ok) {
+    if (res.status === 401 && data.requiresAdminAuth) {
+      adminBearerToken = null;
+      onAdminAuthRequired?.();
+    }
     throw new Error(data.error || 'حدث خطأ أثناء الاتصال بالسيرفر.');
   }
   return data;
 }
 
 export const api = {
+  getAdminAuthStatus: () => request<AdminAuthStatus>('/api/admin/auth/status'),
+
+  claimAdminPasscode: (passcode: string) =>
+    request<{
+      ok: boolean;
+      token: string;
+      expiresAt: string;
+      authenticated: boolean;
+      adminClaimed: boolean;
+    }>('/api/admin/auth/claim', {
+      method: 'POST',
+      body: JSON.stringify({ passcode }),
+    }),
+
+  loginAdmin: (passcode: string) =>
+    request<{
+      ok: boolean;
+      token: string;
+      expiresAt: string;
+      authenticated: boolean;
+      adminClaimed: boolean;
+    }>('/api/admin/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ passcode }),
+    }),
+
+  logoutAdmin: () =>
+    request<{ ok: boolean; authenticated: boolean }>('/api/admin/auth/logout', {
+      method: 'POST',
+    }),
+
+  changeAdminPasscode: (newPasscode: string) =>
+    request<{ ok: boolean }>('/api/admin/auth/change-passcode', {
+      method: 'POST',
+      body: JSON.stringify({ newPasscode }),
+    }),
+
   getBootstrap: (userId?: number) =>
     request<BootstrapData>(userId ? `/api/bootstrap?userId=${userId}` : '/api/bootstrap'),
 

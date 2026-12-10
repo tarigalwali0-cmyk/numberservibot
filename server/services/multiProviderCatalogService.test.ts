@@ -6,14 +6,35 @@ import { ADMIN_ID } from '../config.ts';
 import { db } from '../db.ts';
 import { PROVIDER_REGISTRY } from './providerRegistry.ts';
 
-async function withServer(fn: (baseUrl: string) => Promise<void>): Promise<void> {
+async function withServer(
+  fn: (baseUrl: string, adminHeaders: Record<string, string>) => Promise<void>
+): Promise<void> {
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   const addr = server.address();
   assert.ok(addr && typeof addr === 'object');
   const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const statusRes = await fetch(`${baseUrl}/api/admin/auth/status`);
+  const status = (await statusRes.json()) as { adminClaimed: boolean };
+  const passcode = 'CatalogTestPass#2026';
+  const authRes = await fetch(
+    `${baseUrl}${status.adminClaimed ? '/api/admin/auth/login' : '/api/admin/auth/claim'}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode }),
+    }
+  );
+  const authData = (await authRes.json()) as { ok: boolean; token?: string };
+  assert.equal(authData.ok, true);
+  assert.ok(authData.token);
+
   try {
-    await fn(baseUrl);
+    await fn(baseUrl, {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${authData.token}`,
+    });
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
@@ -53,13 +74,13 @@ test('GET /api/providers/catalog-all merges all 9 providers with filters and fal
 });
 
 test('Admin catalog test-service supports SMS sandbox lifecycle (book -> swap -> check OTP -> cancel)', async () => {
-  await withServer(async (baseUrl) => {
+  await withServer(async (baseUrl, adminHeaders) => {
     const balBefore = db.getUser(ADMIN_ID)!.balance;
 
     // 1. Sandbox SMS reservation ($0)
     const testRes = await fetch(`${baseUrl}/api/admin/catalog/test-service`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: adminHeaders,
       body: JSON.stringify({
         providerId: 'grizzlysms',
         serviceId: 'wa',
@@ -88,7 +109,7 @@ test('Admin catalog test-service supports SMS sandbox lifecycle (book -> swap ->
     // 2. Swap number inside tester modal
     const swapRes = await fetch(`${baseUrl}/api/admin/catalog/test-service/${orderId}/action`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: adminHeaders,
       body: JSON.stringify({ action: 'swap' }),
     });
     assert.equal(swapRes.status, 200);
@@ -103,7 +124,7 @@ test('Admin catalog test-service supports SMS sandbox lifecycle (book -> swap ->
     // 3. Check OTP inside tester modal
     const checkRes = await fetch(`${baseUrl}/api/admin/catalog/test-service/${orderId}/action`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: adminHeaders,
       body: JSON.stringify({ action: 'check' }),
     });
     assert.equal(checkRes.status, 200);
@@ -119,7 +140,7 @@ test('Admin catalog test-service supports SMS sandbox lifecycle (book -> swap ->
     // 4. Book another sandbox SMS and cancel immediately
     const testRes2 = await fetch(`${baseUrl}/api/admin/catalog/test-service`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: adminHeaders,
       body: JSON.stringify({
         providerId: 'vaksms',
         serviceId: 'tg',
@@ -135,7 +156,7 @@ test('Admin catalog test-service supports SMS sandbox lifecycle (book -> swap ->
       `${baseUrl}/api/admin/catalog/test-service/${testData2.order.id}/action`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: adminHeaders,
         body: JSON.stringify({ action: 'cancel' }),
       }
     );
@@ -147,13 +168,13 @@ test('Admin catalog test-service supports SMS sandbox lifecycle (book -> swap ->
 });
 
 test('Admin catalog test-service supports SMM sandbox + Check Status and 1-click publish to bot & main menu', async () => {
-  await withServer(async (baseUrl) => {
+  await withServer(async (baseUrl, adminHeaders) => {
     const balBefore = db.getUser(ADMIN_ID)!.balance;
 
     // 1. Run SMM sandbox test order
     const smmTestRes = await fetch(`${baseUrl}/api/admin/catalog/test-service`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: adminHeaders,
       body: JSON.stringify({
         providerId: 'bulkfollows',
         serviceId: 'bf_demo_991',
@@ -184,7 +205,7 @@ test('Admin catalog test-service supports SMM sandbox + Check Status and 1-click
       `${baseUrl}/api/admin/catalog/test-service/${smmTestData.order.id}/action`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: adminHeaders,
         body: JSON.stringify({ action: 'check_smm' }),
       }
     );
@@ -200,7 +221,7 @@ test('Admin catalog test-service supports SMM sandbox + Check Status and 1-click
     // 3. Publish liked SMM service with customName + replyMessage + main menu button
     const publishRes = await fetch(`${baseUrl}/api/admin/providers/catalog/bulkfollows/import`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: adminHeaders,
       body: JSON.stringify({
         items: [
           {
@@ -248,7 +269,7 @@ test('Admin catalog test-service supports SMM sandbox + Check Status and 1-click
       `${baseUrl}/api/admin/providers/catalog/vaksms/import-country`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: adminHeaders,
         body: JSON.stringify({
           serviceId: 'wa',
           serviceName: 'واتساب',

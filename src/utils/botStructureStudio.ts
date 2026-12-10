@@ -1,3 +1,8 @@
+import {
+  packRowsByWidth,
+  renderReplyTemplate,
+  REPLY_TEMPLATE_VARIABLES,
+} from '../../shared/botMenuTemplates';
 import type {
   BotButtonRowWidth,
   BotButtonTargetType,
@@ -258,35 +263,13 @@ export interface ClientReplyTemplateVars {
   userName?: string;
 }
 
-export const REPLY_TEMPLATE_VARIABLES: ReadonlyArray<{ token: string; label: string }> = [
-  { token: '{service_name}', label: 'اسم الخدمة' },
-  { token: '{price}', label: 'السعر ($)' },
-  { token: '{category_name}', label: 'اسم القسم' },
-  { token: '{provider}', label: 'المزود' },
-  { token: '{description}', label: 'الوصف' },
-  { token: '{min}', label: 'الحد الأدنى' },
-  { token: '{max}', label: 'الحد الأقصى' },
-  { token: '{balance}', label: 'رصيد العميل' },
-  { token: '{user_name}', label: 'اسم العميل' },
-];
+export { REPLY_TEMPLATE_VARIABLES };
 
 export function renderClientServiceReply(
   template: string | null | undefined,
   vars: ClientReplyTemplateVars
 ): string | null {
-  const clean = String(template ?? '').trim();
-  if (!clean) return null;
-
-  return clean
-    .replaceAll('{service_name}', vars.serviceName)
-    .replaceAll('{category_name}', vars.categoryName || 'عام')
-    .replaceAll('{provider}', vars.providerName || 'تنفيذ مباشر')
-    .replaceAll('{description}', vars.description || 'تنفيذ تلقائي وسريع')
-    .replaceAll('{price}', vars.price.toFixed(2))
-    .replaceAll('{min}', String(vars.minAmount ?? 1))
-    .replaceAll('{max}', String(vars.maxAmount ?? 1))
-    .replaceAll('{balance}', (vars.balance ?? 25).toFixed(2))
-    .replaceAll('{user_name}', vars.userName || 'العميل');
+  return renderReplyTemplate(template, vars, 25);
 }
 
 export function packButtonPreviewRows(
@@ -296,24 +279,7 @@ export function packButtonPreviewRows(
   const active = [...buttons]
     .filter((b) => b.is_active && (b.parent_button_id ?? null) === parentButtonId)
     .sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
-  const rows: BotMenuButtonRecord[][] = [];
-  let pendingHalf: BotMenuButtonRecord | null = null;
-  for (const btn of active) {
-    if (btn.row_width === 'full') {
-      if (pendingHalf) {
-        rows.push([pendingHalf]);
-        pendingHalf = null;
-      }
-      rows.push([btn]);
-    } else if (pendingHalf) {
-      rows.push([pendingHalf, btn]);
-      pendingHalf = null;
-    } else {
-      pendingHalf = btn;
-    }
-  }
-  if (pendingHalf) rows.push([pendingHalf]);
-  return rows;
+  return packRowsByWidth(active, (b) => b.row_width);
 }
 
 export function packInlineKeyboardRows(

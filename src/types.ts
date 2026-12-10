@@ -216,10 +216,17 @@ export interface DefaultSystemButtonsConfig {
   navButtons: DefaultSystemButtonItem<NavDefaultButtonKey>[];
 }
 
+export interface AdminAuthStatus {
+  authenticated: boolean;
+  adminClaimed: boolean;
+  envPasscodeConfigured: boolean;
+}
+
 export interface BootstrapData {
   adminId: number;
   currentUser: UserRecord;
   isAdmin: boolean;
+  adminAuth?: AdminAuthStatus;
   referralStats: { count: number; earnings: number };
   referralReward: number;
   users: UserRecord[];

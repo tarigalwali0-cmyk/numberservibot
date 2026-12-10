@@ -1,3 +1,8 @@
+import {
+  DEFAULT_SUBMENU_PROMPT,
+  renderReplyTemplate,
+} from '../../shared/botMenuTemplates.ts';
+
 export type BotButtonTargetType =
   | 'submenu'
   | 'builtin'
@@ -188,8 +193,7 @@ const VALID_TARGET_TYPES = new Set<BotButtonTargetType>([
 
 const VALID_BUILTIN_VALUES = new Set(BUILTIN_BUTTON_ACTIONS.map((a) => a.value));
 
-export const DEFAULT_SUBMENU_PROMPT =
-  'إختر مايناسبك من الأسفل، أو تصفح الأقسام والخدمات المتوفرة:';
+export { DEFAULT_SUBMENU_PROMPT };
 
 /**
  * Strictly validates that an external button URL uses http:// or https:// only.
@@ -363,19 +367,7 @@ export function renderServiceReplyMessage(
   template: string | null | undefined,
   vars: ServiceReplyTemplateVars
 ): string | null {
-  const clean = String(template ?? '').trim();
-  if (!clean) return null;
-
-  return clean
-    .replaceAll('{service_name}', vars.serviceName)
-    .replaceAll('{category_name}', vars.categoryName || 'عام')
-    .replaceAll('{provider}', vars.providerName || 'تنفيذ مباشر')
-    .replaceAll('{description}', vars.description || 'تنفيذ تلقائي وسريع')
-    .replaceAll('{price}', vars.price.toFixed(2))
-    .replaceAll('{min}', String(vars.minAmount ?? 1))
-    .replaceAll('{max}', String(vars.maxAmount ?? 1))
-    .replaceAll('{balance}', (vars.balance ?? 0).toFixed(2))
-    .replaceAll('{user_name}', vars.userName || 'العميل');
+  return renderReplyTemplate(template, vars, 0);
 }
 
 export interface BotButtonCleanupPlan {

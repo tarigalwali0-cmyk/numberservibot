@@ -1,0 +1,443 @@
+import type { Express } from 'express';
+import { db, type ServiceApiType } from '../db.ts';
+import { requireAdminAuth } from '../security/auth.ts';
+import { isValidExternalButtonUrl } from '../services/botMenuBuilder.ts';
+import { listProviderDirectory } from '../services/providerRegistry.ts';
+import { smmClient } from '../services/smmService.ts';
+import { smsClient } from '../services/smsService.ts';
+import { telegramBot } from '../telegramBot.ts';
+import { parsePositiveInt } from './sharedHelpers.ts';
+
+export function registerAdminCoreRoutes(app: Express): void {
+  app.get('/api/admin/overview', requireAdminAuth, (_req, res) => {
+    res.json({
+      stats: db.getTotalStats(),
+      dailyMetrics: db.getDailyPerformance(30),
+      deposits: db.getDeposits(),
+      orders: db.getAllOrders(100),
+      users: db.getAllUsers(),
+      categories: db.getAllCategoriesAdmin(),
+      services: db.getAllServicesAdmin(true),
+      paymentMethods: db.getPaymentMethods(),
+      channels: db.getRequiredChannels(),
+      publicChannelId: telegramBot.getPublicChannelId(),
+      settings: db.getAllSettings(),
+      botButtons: db.getBotButtons(true),
+      defaultSystemButtons: db.getDefaultSystemButtonsConfig(),
+      botCommands: db.getBotCommands(true),
+      broadcastLogs: db.getBroadcastLogs(),
+      bot: telegramBot.getStatus(),
+      providers: {
+        heroSmsConfigured: smsClient.isConfigured(),
+        japConfigured: smmClient.isConfigured(),
+      },
+      providerDirectory: listProviderDirectory(),
+      databaseSummary: db.getDatabaseSummary(),
+    });
+  });
+
+  app.get('/api/admin/database/status', requireAdminAuth, (_req, res) => {
+    res.json({ ok: true, ...db.getDatabaseSummary() });
+  });
+
+  app.post('/api/admin/database/save', requireAdminAuth, (_req, res) => {
+    const saved = db.saveAllToDatabase();
+    res.json({
+      ...saved,
+      categories: db.getAllCategoriesAdmin(),
+      services: db.getAllServicesAdmin(true),
+      botButtons: db.getBotButtons(true),
+      botCommands: db.getBotCommands(true),
+      defaultSystemButtons: db.getDefaultSystemButtonsConfig(),
+      settings: db.getAllSettings(),
+    });
+  });
+
+  // ---- Deposits ----
+  app.post('/api/admin/deposits/:id/approve', requireAdminAuth, (req, res) => {
+    const id = parsePositiveInt(req.params.id);
+    const dep = id !== null ? db.approveDeposit(id) : null;
+    if (!dep) {
+      res.status(400).json({ error: 'هذا الطلب تمت معالجته مسبقاً أو غير موجود.' });
+      return;
+    }
+    res.json({ deposit: dep, user: db.getUser(dep.user_id) });
+  });
+
+  app.post('/api/admin/deposits/:id/reject', requireAdminAuth, (req, res) => {
+    const id = parsePositiveInt(req.params.id);
+    const dep = id !== null ? db.rejectDeposit(id) : null;
+    if (!dep) {
+      res.status(400).json({ error: 'هذا الطلب تمت معالجته مسبقاً أو غير موجود.' });
+      return;
+    }
+    res.json({ deposit: dep });
+  });
+
+  // ---- Categories ----
+  app.post('/api/admin/categories', requireAdminAuth, (req, res) => {
+    const { name, icon, description } = (req.body ?? {}) as {
+      name?: string;
+      icon?: string;
+      description?: string;
+    };
+    const cleanName = String(name ?? '').trim();
+    if (!cleanName || cleanName.length > 80) {
+      res.status(400).json({ error: 'يرجى إدخال اسم القسم (حتى 80 حرفاً).' });
+      return;
+    }
+    const id = db.addCategory(
+      cleanName,
+      String(icon ?? '📁').trim().slice(0, 12) || '📁',
+      String(description ?? '').trim().slice(0, 500)
+    );
+    res.status(201).json({ category: db.getCategoryById(id) });
+  });
+
+  app.patch('/api/admin/categories/:id', requireAdminAuth, (req, res) => {
+    const id = parsePositiveInt(req.params.id);
+    const { name, icon, description, is_active } = (req.body ?? {}) as {
+      name?: string;
+      icon?: string;
+      description?: string;
+      is_active?: boolean;
+    };
+    const updated =
+      id !== null
+        ? db.updateCategory(id, {
+            name: name !== undefined ? String(name).trim().slice(0, 80) : undefined,
+            icon: icon !== undefined ? String(icon).trim().slice(0, 12) : undefined,
+            description:
+              description !== undefined ? String(description).trim().slice(0, 500) : undefined,
+            is_active: typeof is_active === 'boolean' ? is_active : undefined,
+          })
+        : null;
+    if (!updated) {
+      res.status(404).json({ error: 'القسم غير موجود.' });
+      return;
+    }
+    res.json({ category: updated });
+  });
+
+  app.post('/api/admin/categories/:id/toggle', requireAdminAuth, (req, res) => {
+    const id = parsePositiveInt(req.params.id);
+    const updated = id !== null ? db.toggleCategoryVisibility(id) : null;
+    if (!updated) {
+      res.status(404).json({ error: 'القسم غير موجود.' });
+      return;
+    }
+    res.json({ category: updated });
+  });
+
+  app.delete('/api/admin/categories/:id', requireAdminAuth, (req, res) => {
+    const id = parsePositiveInt(req.params.id);
+    if (id === null || !db.deleteCategory(id)) {
+      res.status(404).json({ error: 'القسم غير موجود.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // ---- Services ----
+  app.post('/api/admin/services', requireAdminAuth, (req, res) => {
+    const body = (req.body ?? {}) as {
+      categoryId?: number;
+      name?: string;
+      description?: string;
+      replyMessage?: string | null;
+      reply_message?: string | null;
+      price?: number;
+      minAmount?: number;
+      maxAmount?: number;
+      apiType?: ServiceApiType;
+      providerName?: string | null;
+      apiServiceId?: string | null;
+    };
+    const catId = parsePositiveInt(body.categoryId);
+    const parsedPrice = Number.parseFloat(String(body.price));
+    const cleanName = String(body.name ?? '').trim();
+    if (
+      catId === null ||
+      !db.getCategoryById(catId) ||
+      !cleanName ||
+      cleanName.length > 140 ||
+      !Number.isFinite(parsedPrice) ||
+      parsedPrice < 0 ||
+      parsedPrice > 100_000
+    ) {
+      res.status(400).json({ error: 'يرجى التحقق من القسم واسم الخدمة والسعر.' });
+      return;
+    }
+    const allowedType: ServiceApiType =
+      body.apiType === 'sms' || body.apiType === 'smm' || body.apiType === 'manual'
+        ? body.apiType
+        : 'manual';
+    const minAmt = Math.max(1, Number.parseInt(String(body.minAmount ?? 1), 10) || 1);
+    const maxAmt = Math.max(minAmt, Number.parseInt(String(body.maxAmount ?? minAmt), 10) || minAmt);
+    const defaultProvider =
+      allowedType === 'sms'
+        ? 'Hero-SMS'
+        : allowedType === 'smm'
+          ? 'JustAnotherPanel'
+          : 'تنفيذ مباشر';
+    const resolvedProvider = body.providerName?.trim().slice(0, 64) || defaultProvider;
+    const resolvedApiId = body.apiServiceId?.trim().slice(0, 80) || null;
+    const rawReply = String(body.reply_message ?? body.replyMessage ?? '').trim();
+    if (rawReply.length > 1500) {
+      res.status(400).json({ error: 'رسالة الرد المخصصة للخدمة طويلة جداً (الحد الأقصى 1500 حرف).' });
+      return;
+    }
+
+    const id = db.addService(
+      catId,
+      cleanName,
+      String(body.description ?? 'تنفيذ فوري').trim().slice(0, 600),
+      parsedPrice,
+      minAmt,
+      maxAmt,
+      allowedType,
+      resolvedApiId,
+      resolvedProvider,
+      rawReply || null
+    );
+    res.status(201).json({ service: db.getServiceById(id) });
+  });
+
+  app.patch('/api/admin/services/:id', requireAdminAuth, (req, res) => {
+    const id = parsePositiveInt(req.params.id);
+    if (id === null) {
+      res.status(404).json({ error: 'الخدمة غير موجودة.' });
+      return;
+    }
+    const body = (req.body ?? {}) as {
+      category_id?: number;
+      name?: string;
+      description?: string;
+      reply_message?: string | null;
+      price?: number;
+      is_active?: boolean;
+      api_type?: ServiceApiType;
+      provider_name?: string | null;
+      api_service_id?: string | null;
+    };
+    if (
+      body.reply_message !== undefined &&
+      body.reply_message !== null &&
+      String(body.reply_message).trim().length > 1500
+    ) {
+      res.status(400).json({ error: 'رسالة الرد المخصصة للخدمة طويلة جداً (الحد الأقصى 1500 حرف).' });
+      return;
+    }
+    const parsedPrice =
+      body.price !== undefined ? Number.parseFloat(String(body.price)) : undefined;
+    if (parsedPrice !== undefined && (!Number.isFinite(parsedPrice) || parsedPrice < 0)) {
+      res.status(400).json({ error: 'يرجى إدخال سعر صالح.' });
+      return;
+    }
+    const updated = db.updateService(id, {
+      category_id: body.category_id !== undefined ? parsePositiveInt(body.category_id) ?? undefined : undefined,
+      name: body.name !== undefined ? String(body.name).trim().slice(0, 140) : undefined,
+      description:
+        body.description !== undefined ? String(body.description).trim().slice(0, 600) : undefined,
+      reply_message: body.reply_message,
+      price: parsedPrice,
+      is_active: typeof body.is_active === 'boolean' ? body.is_active : undefined,
+      api_type:
+        body.api_type === 'sms' || body.api_type === 'smm' || body.api_type === 'manual'
+          ? body.api_type
+          : undefined,
+      provider_name: body.provider_name,
+      api_service_id: body.api_service_id,
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'الخدمة غير موجودة.' });
+      return;
+    }
+    res.json({ service: updated });
+  });
+
+  app.post('/api/admin/services/:id/toggle', requireAdminAuth, (req, res) => {
+    const id = parsePositiveInt(req.params.id);
+    const updated = id !== null ? db.toggleServiceVisibility(id) : null;
+    if (!updated) {
+      res.status(404).json({ error: 'الخدمة غير موجودة.' });
+      return;
+    }
+    res.json({ service: updated });
+  });
+
+  app.patch('/api/admin/services/:id/price', requireAdminAuth, (req, res) => {
+    const id = parsePositiveInt(req.params.id);
+    const price = Number.parseFloat(String((req.body as { price?: number }).price));
+    if (id === null || !Number.isFinite(price) || price < 0 || price > 100_000) {
+      res.status(400).json({ error: 'يرجى إدخال سعر صالح.' });
+      return;
+    }
+    const updated = db.updateServicePrice(id, price);
+    if (!updated) {
+      res.status(404).json({ error: 'الخدمة غير موجودة.' });
+      return;
+    }
+    res.json({ service: updated });
+  });
+
+  app.delete('/api/admin/services/:id', requireAdminAuth, (req, res) => {
+    const id = parsePositiveInt(req.params.id);
+    if (id === null || !db.deleteService(id)) {
+      res.status(404).json({ error: 'الخدمة غير موجودة.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // ---- Payment Methods & Settings ----
+  app.put('/api/admin/payment-methods/:key', requireAdminAuth, (req, res) => {
+    const { details, title } = (req.body ?? {}) as { details?: string; title?: string };
+    if (!details || !details.trim()) {
+      res.status(400).json({ error: 'يرجى إدخال تفاصيل الحساب.' });
+      return;
+    }
+    const updated = db.updatePaymentMethod(
+      String(req.params.key ?? ''),
+      details.trim().slice(0, 1500),
+      title ? title.trim().slice(0, 120) : undefined
+    );
+    if (!updated) {
+      res.status(404).json({ error: 'طريقة الدفع غير موجودة.' });
+      return;
+    }
+    res.json({ paymentMethod: updated });
+  });
+
+  app.put('/api/admin/settings', requireAdminAuth, (req, res) => {
+    const allowedKeys = new Set([
+      'welcome_text',
+      'channel_sub_text',
+      'deposit_text',
+      'support_text',
+      'referral_text',
+      'referral_reward',
+      'public_channel_id',
+      'categories_menu_text',
+      'show_herosms_section',
+      'show_jap_section',
+      'herosms_section_label',
+      'herosms_section_text',
+      'jap_section_label',
+      'jap_section_text',
+      'provider_profit_margin',
+      'studio_countries_json',
+    ]);
+    const updates = (req.body ?? {}) as Record<string, unknown>;
+    for (const [k, rawVal] of Object.entries(updates)) {
+      if (!allowedKeys.has(k) || typeof rawVal !== 'string') continue;
+      const v = rawVal.trim();
+      if (k === 'referral_reward' || k === 'provider_profit_margin') {
+        const parsed = Number.parseFloat(v);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 500) continue;
+        db.setSetting(k, String(parsed));
+      } else if (k === 'show_herosms_section' || k === 'show_jap_section') {
+        db.setSetting(k, v === '0' ? '0' : '1');
+        db.syncSystemSectionSettingToBotButton(k, db.getSetting(k));
+      } else if (k === 'studio_countries_json') {
+        try {
+          const parsed = JSON.parse(v);
+          if (Array.isArray(parsed) && parsed.length > 0 && parsed.length <= 200) {
+            db.setSetting(k, JSON.stringify(parsed));
+          }
+        } catch {
+          // Ignore malformed JSON
+        }
+      } else if (v.length <= 2500) {
+        db.setSetting(k, v);
+        if (k === 'herosms_section_label' || k === 'jap_section_label') {
+          db.syncSystemSectionSettingToBotButton(k, db.getSetting(k));
+        }
+      }
+    }
+    res.json({ settings: db.getAllSettings() });
+  });
+
+  // ---- Users & Balances ----
+  app.get('/api/admin/users/lookup/:identifier', requireAdminAuth, (req, res) => {
+    const id = parsePositiveInt(req.params.identifier);
+    if (id === null) {
+      res.status(400).json({ error: 'يرجى إدخال رقم آيدي صالح.' });
+      return;
+    }
+    const user = db.findUserByIdOrAccount(id);
+    if (!user) {
+      res.status(404).json({ error: 'لم يتم العثور على مستخدم بهذا المعرف.' });
+      return;
+    }
+    res.json({
+      user,
+      referralStats: db.getReferralStats(user.telegram_id),
+      orders: db.getUserOrders(user.telegram_id, 10),
+    });
+  });
+
+  app.post('/api/admin/users/:identifier/balance', requireAdminAuth, (req, res) => {
+    const id = parsePositiveInt(req.params.identifier);
+    const amount = Number.parseFloat(String((req.body as { amount?: number }).amount));
+    if (id === null || !Number.isFinite(amount) || Math.abs(amount) > 100_000) {
+      res.status(400).json({ error: 'يرجى إدخال معرف ومبلغ صحيحين.' });
+      return;
+    }
+    const updated = db.updateBalance(id, amount);
+    if (!updated) {
+      res.status(400).json({ error: 'تعذر التعديل: المستخدم غير موجود أو الرصيد سيصبح سالباً.' });
+      return;
+    }
+    res.json({ user: updated });
+  });
+
+  app.post('/api/admin/users/:identifier/toggle-ban', requireAdminAuth, (req, res) => {
+    const id = parsePositiveInt(req.params.identifier);
+    const updated = id !== null ? db.toggleUserBan(id) : null;
+    if (!updated) {
+      res.status(404).json({ error: 'المستخدم غير موجود.' });
+      return;
+    }
+    res.json({ user: updated });
+  });
+
+  // ---- Required Channels & Broadcast ----
+  app.post('/api/admin/channels', requireAdminAuth, (req, res) => {
+    const { channelId, title, inviteLink } = (req.body ?? {}) as {
+      channelId?: string;
+      title?: string;
+      inviteLink?: string;
+    };
+    const cleanChan = String(channelId ?? '').trim();
+    const cleanTitle = String(title ?? '').trim();
+    const cleanLink = String(inviteLink ?? '').trim();
+    if (!cleanChan || !cleanTitle || !isValidExternalButtonUrl(cleanLink)) {
+      res.status(400).json({ error: 'يرجى إدخال معرف القناة والاسم ورابط دعوة يبدأ بـ https://' });
+      return;
+    }
+    const channel = db.addRequiredChannel(cleanChan, cleanTitle, cleanLink);
+    res.status(201).json({ channel });
+  });
+
+  app.delete('/api/admin/channels/:id', requireAdminAuth, (req, res) => {
+    const id = parsePositiveInt(req.params.id);
+    if (id === null || !db.deleteRequiredChannel(id)) {
+      res.status(404).json({ error: 'القناة غير موجودة.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/broadcast', requireAdminAuth, async (req, res) => {
+    const { message } = (req.body ?? {}) as { message?: string };
+    const cleanMsg = String(message ?? '').trim();
+    if (!cleanMsg || cleanMsg.length > 3500) {
+      res.status(400).json({ error: 'يرجى كتابة نص الإذاعة (حتى 3500 حرف).' });
+      return;
+    }
+    const delivery = await telegramBot.sendBroadcast(cleanMsg);
+    const log = db.addBroadcastLog(cleanMsg);
+    res.status(201).json({ log, delivery });
+  });
+}

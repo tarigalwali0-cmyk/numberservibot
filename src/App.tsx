@@ -7,6 +7,8 @@ import {
   Eye,
   EyeOff,
   Globe2,
+  Lock,
+  LogOut,
   Pencil,
   Play,
   Plus,
@@ -25,7 +27,8 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { api } from './api';
+import { api, setAdminAuthRequiredHandler, setAdminSessionToken } from './api';
+import AdminAuthGate from './components/AdminAuthGate';
 import AdminDashboardView, { type AdminTab } from './components/AdminDashboardView';
 import StorefrontView from './components/StorefrontView';
 import ToastContainer from './components/ToastContainer';
@@ -146,14 +149,11 @@ export default function App() {
       try {
         const res = await api.getBootstrap(uid);
         setData(res);
-        if (!res.isAdmin && mode === 'admin') {
-          setMode('storefront');
-        }
       } catch (err) {
         notify(err instanceof Error ? err.message : 'تعذر الاتصال بالسيرفر.', 'error');
       }
     },
-    [mode, notify]
+    [notify]
   );
 
   const loadSmsConfig = useCallback(async () => {
@@ -176,14 +176,53 @@ export default function App() {
   }, [cfgProviderId, notify]);
 
   useEffect(() => {
+    setAdminAuthRequiredHandler(() => {
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              isAdmin: false,
+              adminAuth: {
+                authenticated: false,
+                adminClaimed: prev.adminAuth?.adminClaimed ?? true,
+                envPasscodeConfigured: prev.adminAuth?.envPasscodeConfigured ?? false,
+              },
+            }
+          : prev
+      );
+    });
+    return () => setAdminAuthRequiredHandler(null);
+  }, []);
+
+  useEffect(() => {
     void loadBootstrap(activeUserId);
   }, [activeUserId, loadBootstrap]);
 
   useEffect(() => {
-    if (mode === 'config') {
+    if (mode === 'config' && data?.isAdmin) {
       void loadSmsConfig();
     }
-  }, [mode, loadSmsConfig]);
+  }, [mode, data?.isAdmin, loadSmsConfig]);
+
+  const handleAdminLogout = async () => {
+    try {
+      await api.logoutAdmin();
+    } catch {
+      // Clear local session regardless of network response
+    }
+    setAdminSessionToken(null);
+    setSmsConfig(null);
+    const fallbackCustomer =
+      data && activeUserId === data.adminId
+        ? data.users.find((u) => u.telegram_id !== data.adminId)?.telegram_id
+        : activeUserId;
+    if (data && activeUserId === data.adminId) {
+      setActiveUserId(fallbackCustomer);
+    }
+    setMode('storefront');
+    await loadBootstrap(fallbackCustomer);
+    notify('تم قفل جلسة الإدارة وتسجيل الخروج بأمان.', 'info');
+  };
 
   const handleProviderSelect = (nextId: string) => {
     setCfgProviderId(nextId);
@@ -395,11 +434,13 @@ export default function App() {
                   }}
                   className="bg-transparent text-xs font-semibold text-slate-200 focus:outline-none"
                 >
-                  {data.users.map((u) => (
-                    <option key={u.telegram_id} value={u.telegram_id} className="bg-slate-900">
-                      {u.first_name} (#{u.account_id}) — ${u.balance.toFixed(2)}
-                    </option>
-                  ))}
+                  {data.users
+                    .filter((u) => data.isAdmin || u.telegram_id !== data.adminId)
+                    .map((u) => (
+                      <option key={u.telegram_id} value={u.telegram_id} className="bg-slate-900">
+                        {u.first_name} (#{u.account_id}) — ${u.balance.toFixed(2)}
+                      </option>
+                    ))}
                 </select>
               </div>
 
@@ -425,22 +466,33 @@ export default function App() {
                 }`}
               >
                 <Sliders className="h-4 w-4" /> Telegraf & SMS API Config
+                {!data.isAdmin && <Lock className="h-3.5 w-3.5 opacity-80" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminInitialTab('overview');
+                  setMode('admin');
+                }}
+                className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold transition whitespace-nowrap ${
+                  mode === 'admin'
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'border border-slate-800 bg-slate-900 text-slate-300 hover:text-white'
+                }`}
+              >
+                <Shield className="h-4 w-4" /> لوحة الإدارة
+                {!data.isAdmin && <Lock className="h-3.5 w-3.5 text-amber-400" />}
               </button>
 
               {data.isAdmin && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setAdminInitialTab('overview');
-                    setMode('admin');
-                  }}
-                  className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold transition whitespace-nowrap ${
-                    mode === 'admin'
-                      ? 'bg-amber-400 text-slate-950'
-                      : 'border border-slate-800 bg-slate-900 text-slate-300 hover:text-white'
-                  }`}
+                  onClick={() => void handleAdminLogout()}
+                  title="قفل جلسة الإدارة"
+                  className="flex items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-bold text-rose-300 transition hover:bg-rose-500/20 whitespace-nowrap"
                 >
-                  <Shield className="h-4 w-4" /> لوحة الإدارة
+                  <LogOut className="h-3.5 w-3.5" /> قفل الإدارة
                 </button>
               )}
             </div>
@@ -454,6 +506,20 @@ export default function App() {
           <div className="rounded-2xl border border-slate-800 bg-slate-900 p-12 text-center text-sm text-slate-400">
             جاري تحميل منصة Number Servi Bot...
           </div>
+        ) : mode === 'config' && !data.isAdmin ? (
+          <AdminAuthGate
+            adminAuth={
+              data.adminAuth ?? {
+                authenticated: false,
+                adminClaimed: false,
+                envPasscodeConfigured: false,
+              }
+            }
+            targetTitle="Telegraf & SMS API Config"
+            onAuthenticated={() => loadBootstrap(activeUserId)}
+            onCancel={() => setMode('storefront')}
+            onNotify={notify}
+          />
         ) : mode === 'config' ? (
           /* ================================================================= */
           /* REACT CONFIGURATION DASHBOARD (SMS ENDPOINTS + TELEGRAF BUTTONS)  */
@@ -1407,6 +1473,20 @@ export default function App() {
               </div>
             ) : null}
           </section>
+        ) : mode === 'admin' && !data.isAdmin ? (
+          <AdminAuthGate
+            adminAuth={
+              data.adminAuth ?? {
+                authenticated: false,
+                adminClaimed: false,
+                envPasscodeConfigured: false,
+              }
+            }
+            targetTitle="لوحة الإدارة"
+            onAuthenticated={() => loadBootstrap(activeUserId)}
+            onCancel={() => setMode('storefront')}
+            onNotify={notify}
+          />
         ) : mode === 'admin' && data.isAdmin ? (
           <AdminDashboardView
             initialTab={adminInitialTab}

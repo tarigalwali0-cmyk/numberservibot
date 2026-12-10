@@ -95,6 +95,7 @@ export class SqliteDatabasePersistence {
         const dir = path.dirname(candidate);
         fs.mkdirSync(dir, { recursive: true });
         const dbConn = new DatabaseSync(candidate);
+        dbConn.exec('PRAGMA busy_timeout = 5000;');
         dbConn.exec('PRAGMA journal_mode = WAL;');
         dbConn.exec('PRAGMA synchronous = NORMAL;');
         this.initSchema(dbConn);

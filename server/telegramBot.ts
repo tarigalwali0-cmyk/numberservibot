@@ -1615,6 +1615,7 @@ class TelegramBotBridge {
       return;
     }
 
+    const kb = this.getMainMenuKeyboard(from.id);
     const customWelcome = db.getSetting('welcome_text', '').trim();
     const defaultWelcome =
       `👋 *أهلاً بك يا ${dbUser.first_name} في بوت خدمات نمبر برو!* 🌟\n\n` +
@@ -1625,7 +1626,9 @@ class TelegramBotBridge {
       '• ✈️ حسابات تليجرام قديمة وجاهزة (Session / Tdata)\n' +
       '• 🚀 خدمات السوشيال ميديا (متابعين، لايكات، مشاهدات)\n' +
       '• 🎮 شحن شدات الألعاب بأسعار منافسة وتنفيذ فوري\n\n' +
-      'اختر من القائمة أدناه للبدء:';
+      (kb.length > 0
+        ? 'اختر من القائمة أدناه للبدء:'
+        : '⚙️ جاري إعداد أزرار وخدمات البوت من لوحة التحكم...');
 
     const welcomeText = customWelcome
       ? customWelcome
@@ -1635,7 +1638,6 @@ class TelegramBotBridge {
           .replaceAll('{tg_id}', String(dbUser.telegram_id))
       : defaultWelcome;
 
-    const kb = this.getMainMenuKeyboard(from.id);
     if (editMessageId) await this.editMessage(chatId, editMessageId, welcomeText, kb, 'Markdown');
     else await this.sendMessage(chatId, welcomeText, kb, 'Markdown');
   }
@@ -2910,6 +2912,17 @@ class TelegramBotBridge {
     if (data === 'adm_btn_reset_defaults') {
       db.resetDefaultBotButtons();
       await this.answerCallback(cq.id, '🔄 تم استعادة الأزرار الافتراضية بنجاح!', true);
+      await this.showManageBotButtons(chatId, msgId);
+      return;
+    }
+
+    if (data === 'adm_btn_clear_all') {
+      const cleared = db.clearAllBotButtons();
+      await this.answerCallback(
+        cq.id,
+        `🗑️ تم إلغاء جميع الأزرار (${cleared.deletedCount}) للبدء من الصفر!`,
+        true
+      );
       await this.showManageBotButtons(chatId, msgId);
       return;
     }
@@ -5531,6 +5544,11 @@ class TelegramBotBridge {
       ]);
     }
 
+    if (buttons.length > 0) {
+      kb.push([
+        { text: '🗑️ إلغاء وحذف جميع الأزرار (البدء من الصفر)', callback_data: 'adm_btn_clear_all' },
+      ]);
+    }
     kb.push([
       { text: '🔄 استعادة الأزرار الافتراضية', callback_data: 'adm_btn_reset_defaults' },
     ]);

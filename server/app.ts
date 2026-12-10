@@ -1043,6 +1043,16 @@ app.delete('/api/admin/bot-buttons/:id', (req, res) => {
   res.json({ ok: true, botButtons: db.getBotButtons(true) });
 });
 
+app.post('/api/admin/bot-buttons/clear-all', (_req, res) => {
+  const result = db.clearAllBotButtons();
+  res.json({ ok: true, ...result });
+});
+
+app.delete('/api/admin/bot-buttons', (_req, res) => {
+  const result = db.clearAllBotButtons();
+  res.json({ ok: true, ...result });
+});
+
 app.post('/api/admin/bot-buttons/reset-defaults', (_req, res) => {
   const botButtons = db.resetDefaultBotButtons();
   res.json({ ok: true, botButtons, settings: db.getAllSettings() });

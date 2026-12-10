@@ -384,8 +384,10 @@ export default function DefaultBotButtonsManager({
             </div>
 
             {filteredMainButtons.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-slate-800 py-8 text-center text-xs text-slate-500">
-                لا توجد أزرار افتراضية مطابقة للبحث الحالي. اضغط «استعادة الافتراضي للكل» لإعادة تهيئتها.
+              <div className="rounded-xl border border-dashed border-slate-800 py-8 px-4 text-center text-xs text-slate-400 leading-relaxed">
+                {defaultMainButtons.length === 0
+                  ? 'تم إلغاء أزرار القائمة الرئيسية الافتراضية للبدء ببناء أزرار البوت يدوياً من الصفر عبر تبويب «هيكلة الأزرار والردود». يمكنك الضغط على «استعادة الافتراضي للكل» في أي وقت لإرجاعها.'
+                  : 'لا توجد أزرار افتراضية مطابقة للبحث الحالي.'}
               </div>
             ) : (
               <div className="space-y-2.5">

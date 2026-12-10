@@ -737,6 +737,7 @@ export function simulateTelegramBotStep(
     if (state.asAdmin) {
       keyboard.push([{ text: '⚙️ لوحة تحكم الإدارة', callback_data: 'admin_panel' }]);
     }
+    const isBlankSlate = state.buttons.length === 0;
     return {
       screenId: 'main_menu',
       callbackData: cb,
@@ -744,11 +745,16 @@ export function simulateTelegramBotStep(
       title: 'القائمة الرئيسية للبوت (/start)',
       messageLines: [
         `👋 أهلاً بك في بوت @${state.botUsername || 'numberservicbot'}!`,
-        'اختر القسم أو الخدمة المطلوبة من الأزرار التفاعلية أدناه:',
+        isBlankSlate
+          ? 'القائمة الرئيسية فارغة حالياً — ابدأ بإضافة الزر الأول من النموذج لبناء البوت خطوة بخطوة.'
+          : 'اختر القسم أو الخدمة المطلوبة من الأزرار التفاعلية أدناه:',
       ],
       keyboard,
       routeType: 'menu',
-      warnings: keyboard.length === 0 ? ['لا توجد أزرار نشطة في القائمة الرئيسية!'] : [],
+      warnings:
+        !isBlankSlate && keyboard.length === 0
+          ? ['جميع الأزرار الحالية مخفية عن العملاء!']
+          : [],
     };
   }
 

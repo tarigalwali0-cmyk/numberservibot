@@ -113,6 +113,17 @@ export const BotButtonsManager: React.FC<Props> = ({
   const [replyMessage, setReplyMessage] = useState('');
   const [syncReplyToService, setSyncReplyToService] = useState(true);
   const [rowWidth, setRowWidth] = useState<BotButtonRowWidth>('full');
+  const [serviceLinkMode, setServiceLinkMode] = useState<'existing' | 'create_new'>('existing');
+  const [newSvcName, setNewSvcName] = useState('');
+  const [newSvcCategoryId, setNewSvcCategoryId] = useState<string>(() => String(categories[0]?.id ?? ''));
+  const [newSvcProviderId, setNewSvcProviderId] = useState<string>(
+    () => providers[0]?.id ?? 'manual'
+  );
+  const [newSvcApiCode, setNewSvcApiCode] = useState('');
+  const [newSvcPrice, setNewSvcPrice] = useState('1.00');
+  const [newSvcMin, setNewSvcMin] = useState('1');
+  const [newSvcMax, setNewSvcMax] = useState('1000');
+  const [newSvcDescription, setNewSvcDescription] = useState('');
   const [serviceSearch, setServiceSearch] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -124,6 +135,8 @@ export const BotButtonsManager: React.FC<Props> = ({
   const [listTypeFilter, setListTypeFilter] = useState<'all' | BotButtonTargetType>('all');
   const [showAllLevelsInList, setShowAllLevelsInList] = useState(false);
   const [cleaningUp, setCleaningUp] = useState(false);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [clearingAll, setClearingAll] = useState(false);
 
   // Inline editing state
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -266,6 +279,22 @@ export const BotButtonsManager: React.FC<Props> = ({
   const liveRenderedDraftReply = useMemo(() => {
     const template = targetType === 'text' ? targetValue : replyMessage;
     if (!template.trim()) return null;
+    if (targetType === 'service' && serviceLinkMode === 'create_new') {
+      const cat = categories.find((c) => String(c.id) === newSvcCategoryId);
+      const prov = providers.find((p) => p.id === newSvcProviderId);
+      const parsedPrice = Number.parseFloat(newSvcPrice);
+      return renderClientServiceReply(template, {
+        serviceName: newSvcName.trim() || label.trim() || 'الخدمة الجديدة',
+        categoryName: cat?.name || 'عام',
+        providerName: prov?.name || 'تنفيذ مباشر',
+        description: newSvcDescription.trim() || 'تنفيذ تلقائي فوري',
+        price: Number.isFinite(parsedPrice) ? parsedPrice : 1,
+        minAmount: Number.parseInt(newSvcMin, 10) || 1,
+        maxAmount: Number.parseInt(newSvcMax, 10) || 1000,
+        balance: 25,
+        userName: 'أحمد',
+      });
+    }
     if (targetType === 'service' && selectedServicePreview) {
       const cat = categories.find((c) => c.id === selectedServicePreview.category_id);
       return renderClientServiceReply(template, {
@@ -296,7 +325,24 @@ export const BotButtonsManager: React.FC<Props> = ({
       balance: 25,
       userName: 'أحمد',
     });
-  }, [targetType, targetValue, replyMessage, selectedServicePreview, selectedCategoryPreview, categories, label]);
+  }, [
+    targetType,
+    targetValue,
+    replyMessage,
+    serviceLinkMode,
+    newSvcName,
+    newSvcCategoryId,
+    newSvcProviderId,
+    newSvcPrice,
+    newSvcMin,
+    newSvcMax,
+    newSvcDescription,
+    selectedServicePreview,
+    selectedCategoryPreview,
+    categories,
+    providers,
+    label,
+  ]);
 
   const handleTargetTypeChange = (nextType: BotButtonTargetType) => {
     setTargetType(nextType);
@@ -304,6 +350,12 @@ export const BotButtonsManager: React.FC<Props> = ({
       const firstSvc = filteredServices[0] || services[0];
       setTargetValue(String(firstSvc?.id ?? ''));
       setReplyMessage(firstSvc?.reply_message || '');
+      if (!newSvcCategoryId && categories[0]) {
+        setNewSvcCategoryId(String(categories[0].id));
+      }
+      if (!firstSvc) {
+        setServiceLinkMode('create_new');
+      }
     } else if (nextType === 'category') {
       setTargetValue(String(categories[0]?.id ?? ''));
       setReplyMessage('');
@@ -430,19 +482,68 @@ export const BotButtonsManager: React.FC<Props> = ({
       onNotify('يرجى إدخال اسم الزر الجديد.', 'warning');
       return;
     }
-    if (targetType !== 'submenu' && !targetValue.trim()) {
+
+    const isInlineCreateService =
+      targetType === 'service' && serviceLinkMode === 'create_new';
+
+    if (targetType !== 'submenu' && !isInlineCreateService && !targetValue.trim()) {
       onNotify('يرجى تحديد الخدمة أو الوجهة المرتبطة بالزر.', 'warning');
       return;
     }
+
+    if (isInlineCreateService) {
+      const catIdNum = Number.parseInt(newSvcCategoryId || String(categories[0]?.id ?? ''), 10);
+      const parsedPrice = Number.parseFloat(newSvcPrice);
+      if (!Number.isFinite(catIdNum) || catIdNum <= 0) {
+        onNotify('يرجى اختيار قسم للخدمة الجديدة أولاً.', 'warning');
+        return;
+      }
+      if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+        onNotify('يرجى إدخال سعر صحيح للخدمة الجديدة.', 'warning');
+        return;
+      }
+    }
+
     setSubmitting(true);
     try {
-      const resolvedValue =
-        targetType === 'submenu'
-          ? targetValue.trim() || DEFAULT_SUBMENU_PROMPT_TEXT
-          : targetValue.trim();
+      let resolvedTargetValue = targetValue.trim();
+
+      if (targetType === 'submenu') {
+        resolvedTargetValue = resolvedTargetValue || DEFAULT_SUBMENU_PROMPT_TEXT;
+      } else if (isInlineCreateService) {
+        const catIdNum = Number.parseInt(newSvcCategoryId || String(categories[0]?.id ?? ''), 10);
+        const parsedPrice = Number.parseFloat(newSvcPrice);
+        const selectedProv = providers.find((p) => p.id === newSvcProviderId);
+        const resolvedApiType = selectedProv ? selectedProv.category : 'manual';
+        const resolvedProviderName = selectedProv ? selectedProv.name : 'تنفيذ مباشر';
+        const minAmt =
+          resolvedApiType === 'smm'
+            ? Math.max(1, Number.parseInt(newSvcMin, 10) || 10)
+            : 1;
+        const maxAmt =
+          resolvedApiType === 'smm'
+            ? Math.max(minAmt, Number.parseInt(newSvcMax, 10) || 10000)
+            : 1;
+        const cleanReplyForSvc = replyMessage.trim() || null;
+
+        const svcRes = await api.addService({
+          categoryId: catIdNum,
+          name: newSvcName.trim() || label.trim(),
+          description: newSvcDescription.trim() || 'تنفيذ تلقائي فوري',
+          price: parsedPrice,
+          minAmount: minAmt,
+          maxAmount: maxAmt,
+          apiType: resolvedApiType,
+          providerName: resolvedProviderName,
+          apiServiceId: newSvcApiCode.trim() || null,
+          reply_message: cleanReplyForSvc,
+        });
+        resolvedTargetValue = String(svcRes.service.id);
+      }
+
       const cleanReply =
         targetType === 'submenu'
-          ? resolvedValue
+          ? resolvedTargetValue
           : targetType === 'text'
             ? null
             : replyMessage.trim() || null;
@@ -451,14 +552,19 @@ export const BotButtonsManager: React.FC<Props> = ({
       const createdRes = await api.createBotButton({
         label: label.trim(),
         target_type: targetType,
-        target_value: resolvedValue,
+        target_value: resolvedTargetValue,
         reply_message: cleanReply,
         parent_button_id: parentIdForNew,
         row_width: rowWidth,
       });
 
-      if (targetType === 'service' && syncReplyToService && cleanReply) {
-        const svcId = Number.parseInt(resolvedValue, 10);
+      if (
+        targetType === 'service' &&
+        !isInlineCreateService &&
+        syncReplyToService &&
+        cleanReply
+      ) {
+        const svcId = Number.parseInt(resolvedTargetValue, 10);
         if (Number.isFinite(svcId) && svcId > 0) {
           await api.updateService(svcId, { reply_message: cleanReply });
         }
@@ -466,17 +572,24 @@ export const BotButtonsManager: React.FC<Props> = ({
 
       setLabel('');
       setReplyMessage('');
-      if (targetType === 'text' || targetType === 'url' || targetType === 'submenu') {
+      if (isInlineCreateService) {
+        setNewSvcName('');
+        setNewSvcApiCode('');
+        setNewSvcDescription('');
+        setTargetValue(resolvedTargetValue);
+      } else if (targetType === 'text' || targetType === 'url' || targetType === 'submenu') {
         setTargetValue('');
       }
       await onRefresh();
       setPreviewCallback(parentIdForNew != null ? `submenu_btn_${parentIdForNew}` : 'main_menu');
       onNotify(
-        targetType === 'submenu'
-          ? `تم إنشاء القائمة الفرعية «${createdRes.button.label}» بنجاح! اضغط على «فتح الأزرار الداخلية» لإضافة الخيارات بداخلها.`
-          : parentIdForNew != null
-            ? `تمت إضافة الخيار «${createdRes.button.label}» داخل «${activeParentButton?.label}» بنجاح.`
-            : 'تمت إضافة الزر وربطه بالخدمة ورسالة الرد المخصصة بنجاح.',
+        isInlineCreateService
+          ? `تم إنشاء الخدمة «${newSvcName.trim() || createdRes.button.label}» وربطها بالزر بنجاح!`
+          : targetType === 'submenu'
+            ? `تم إنشاء القائمة الفرعية «${createdRes.button.label}» بنجاح! اضغط على «إضافة خيارات بالداخل» لبناء الأزرار بداخلها.`
+            : parentIdForNew != null
+              ? `تمت إضافة الخيار «${createdRes.button.label}» داخل «${activeParentButton?.label}» بنجاح.`
+              : 'تمت إضافة الزر وربطه بنجاح.',
         'success',
         {
           title: 'تم تحديث هيكلة البوت',
@@ -486,6 +599,27 @@ export const BotButtonsManager: React.FC<Props> = ({
       onNotify(err instanceof Error ? err.message : 'تعذر إضافة الزر.', 'error');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleClearAllButtons = async () => {
+    setClearingAll(true);
+    try {
+      const res = await api.clearAllBotButtons();
+      setConfirmClearAll(false);
+      setActiveParentId(null);
+      setEditingId(null);
+      setPreviewCallback('main_menu');
+      await onRefresh();
+      onNotify(
+        `تم إلغاء جميع الأزرار (${res.deletedCount} زر) — البوت جاهز الآن لبناء الأزرار خطوة بخطوة من الصفر.`,
+        'info',
+        { title: 'البدء من الصفر' }
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر حذف الأزرار.', 'error');
+    } finally {
+      setClearingAll(false);
     }
   };
 
@@ -735,82 +869,234 @@ export const BotButtonsManager: React.FC<Props> = ({
               </div>
             )}
 
-            {/* 2-Step Precision Category -> Service Picker */}
+            {/* 2-Step Precision Service Picker OR Inline Create + Link */}
             {targetType === 'service' && (
-              <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+              <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="text-xs font-bold text-sky-300">
-                    1. تصفية بالقسم ثم اختيار الخدمة ({filteredServices.length} / {services.length})
-                  </label>
-                </div>
-
-                <div className="grid gap-2 sm:grid-cols-2">
-                  <select
-                    value={selectedCategoryFilter}
-                    onChange={(e) => handleCategoryFilterChange(e.target.value)}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
-                  >
-                    <option value="all">📂 كل الأقسام ({categories.length})</option>
-                    {categories.map((c) => {
-                      const cnt = services.filter((s) => s.category_id === c.id).length;
-                      return (
-                        <option key={c.id} value={String(c.id)}>
-                          {c.icon} {c.name} ({cnt})
-                        </option>
-                      );
-                    })}
-                  </select>
-
-                  <div className="relative">
-                    <Search className="pointer-events-none absolute right-3 top-2.5 h-3.5 w-3.5 text-slate-500" />
-                    <input
-                      type="text"
-                      value={serviceSearch}
-                      onChange={(e) => setServiceSearch(e.target.value)}
-                      placeholder="ابحث بالاسم، المزود، أو الكود..."
-                      className="w-full rounded-lg border border-slate-700 bg-slate-900 py-2 pr-8 pl-3 text-xs text-white placeholder:text-slate-500"
-                    />
+                  <div className="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-xs font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setServiceLinkMode('existing')}
+                      className={`rounded-md px-3 py-1.5 transition ${
+                        serviceLinkMode === 'existing'
+                          ? 'bg-sky-500 text-slate-950'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      اختيار خدمة مضافة ({services.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setServiceLinkMode('create_new');
+                        if (!newSvcCategoryId && categories[0]) {
+                          setNewSvcCategoryId(String(categories[0].id));
+                        }
+                      }}
+                      className={`rounded-md px-3 py-1.5 transition ${
+                        serviceLinkMode === 'create_new'
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      + إنشاء وربط خدمة جديدة الآن
+                    </button>
                   </div>
                 </div>
 
-                <select
-                  value={targetValue}
-                  onChange={(e) => {
-                    setTargetValue(e.target.value);
-                    const picked = services.find((s) => String(s.id) === e.target.value);
-                    if (picked?.reply_message && !replyMessage.trim()) {
-                      setReplyMessage(picked.reply_message);
-                    }
-                  }}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
-                >
-                  {filteredServices.length === 0 && (
-                    <option value="">لا توجد خدمات مطابقة لهذا القسم أو البحث</option>
-                  )}
-                  {filteredServices.map((s) => (
-                    <option key={s.id} value={String(s.id)}>
-                      {s.category_icon ? `${s.category_icon} ` : ''}
-                      {s.name} — ${s.price.toFixed(2)}
-                      {s.provider_name ? ` (${s.provider_name})` : ''}
-                      {s.reply_message ? ' • [له رد مخصص]' : ''}
-                    </option>
-                  ))}
-                </select>
+                {serviceLinkMode === 'existing' ? (
+                  <>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <select
+                        value={selectedCategoryFilter}
+                        onChange={(e) => handleCategoryFilterChange(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                      >
+                        <option value="all">📂 كل الأقسام ({categories.length})</option>
+                        {categories.map((c) => {
+                          const cnt = services.filter((s) => s.category_id === c.id).length;
+                          return (
+                            <option key={c.id} value={String(c.id)}>
+                              {c.icon} {c.name} ({cnt})
+                            </option>
+                          );
+                        })}
+                      </select>
 
-                {selectedServicePreview && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/20 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-200">
-                    <span>
-                      الخدمة: <strong>{selectedServicePreview.name}</strong>
-                      {selectedServicePreview.api_service_id ? (
-                        <span className="mr-1.5 font-mono text-sky-300" dir="ltr">
-                          ({selectedServicePreview.api_service_id})
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute right-3 top-2.5 h-3.5 w-3.5 text-slate-500" />
+                        <input
+                          type="text"
+                          value={serviceSearch}
+                          onChange={(e) => setServiceSearch(e.target.value)}
+                          placeholder="ابحث بالاسم، المزود، أو الكود..."
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 py-2 pr-8 pl-3 text-xs text-white placeholder:text-slate-500"
+                        />
+                      </div>
+                    </div>
+
+                    <select
+                      value={targetValue}
+                      onChange={(e) => {
+                        setTargetValue(e.target.value);
+                        const picked = services.find((s) => String(s.id) === e.target.value);
+                        if (picked?.reply_message && !replyMessage.trim()) {
+                          setReplyMessage(picked.reply_message);
+                        }
+                      }}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                    >
+                      {filteredServices.length === 0 && (
+                        <option value="">لا توجد خدمات مطابقة لهذا القسم أو البحث</option>
+                      )}
+                      {filteredServices.map((s) => (
+                        <option key={s.id} value={String(s.id)}>
+                          {s.category_icon ? `${s.category_icon} ` : ''}
+                          {s.name} — ${s.price.toFixed(2)}
+                          {s.provider_name ? ` (${s.provider_name})` : ''}
+                          {s.reply_message ? ' • [له رد مخصص]' : ''}
+                        </option>
+                      ))}
+                    </select>
+
+                    {selectedServicePreview && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/20 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-200">
+                        <span>
+                          الخدمة: <strong>{selectedServicePreview.name}</strong>
+                          {selectedServicePreview.api_service_id ? (
+                            <span className="mr-1.5 font-mono text-sky-300" dir="ltr">
+                              ({selectedServicePreview.api_service_id})
+                            </span>
+                          ) : null}
                         </span>
-                      ) : null}
-                    </span>
-                    <span className="font-mono tabular-nums text-emerald-300">
-                      ${selectedServicePreview.price.toFixed(2)} •{' '}
-                      {selectedServicePreview.provider_name || 'تنفيذ مباشر'}
-                    </span>
+                        <span className="font-mono tabular-nums text-emerald-300">
+                          ${selectedServicePreview.price.toFixed(2)} •{' '}
+                          {selectedServicePreview.provider_name || 'تنفيذ مباشر'}
+                        </span>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="space-y-2.5 rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3">
+                    <div className="text-[11px] font-bold text-emerald-300">
+                      أنشئ الخدمة الجديدة وحدد المزود والسعر لترتبط تلقائياً بهذا الزر:
+                    </div>
+                    <div className="grid gap-2.5 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-slate-300">
+                          اسم الخدمة بالكتالوج (يأخذ اسم الزر إن تُرك فارغاً)
+                        </label>
+                        <input
+                          type="text"
+                          value={newSvcName}
+                          onChange={(e) => setNewSvcName(e.target.value)}
+                          placeholder={label.trim() || 'مثال: متابعين إنستقرام ثابت'}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white placeholder:text-slate-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-slate-300">
+                          القسم التابع له
+                        </label>
+                        <select
+                          value={newSvcCategoryId}
+                          onChange={(e) => setNewSvcCategoryId(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        >
+                          {categories.map((c) => (
+                            <option key={c.id} value={String(c.id)}>
+                              {c.icon} {c.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="grid gap-2.5 sm:grid-cols-3">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-slate-300">
+                          المزود (SMS / SMM / يدوي)
+                        </label>
+                        <select
+                          value={newSvcProviderId}
+                          onChange={(e) => setNewSvcProviderId(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        >
+                          {providers.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.category === 'sms' ? '📱' : '🚀'} {p.name}
+                            </option>
+                          ))}
+                          <option value="manual">🛠️ تنفيذ مباشر / يدوي</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-slate-300">
+                          كود الخدمة بالـ API (اختياري)
+                        </label>
+                        <input
+                          type="text"
+                          dir="ltr"
+                          value={newSvcApiCode}
+                          onChange={(e) => setNewSvcApiCode(e.target.value)}
+                          placeholder="wa:53 أو 4502"
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white placeholder:text-slate-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold text-slate-300">
+                          السعر ($)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          dir="ltr"
+                          value={newSvcPrice}
+                          onChange={(e) => setNewSvcPrice(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono tabular-nums text-xs text-white"
+                        />
+                      </div>
+                    </div>
+
+                    {providers.find((p) => p.id === newSvcProviderId)?.category === 'smm' && (
+                      <div className="grid gap-2.5 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-[11px] font-semibold text-slate-300">
+                            الحد الأدنى للكمية
+                          </label>
+                          <input
+                            type="number"
+                            min="1"
+                            dir="ltr"
+                            value={newSvcMin}
+                            onChange={(e) => setNewSvcMin(e.target.value)}
+                            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono tabular-nums text-xs text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-semibold text-slate-300">
+                            الحد الأقصى للكمية
+                          </label>
+                          <input
+                            type="number"
+                            min="1"
+                            dir="ltr"
+                            value={newSvcMax}
+                            onChange={(e) => setNewSvcMax(e.target.value)}
+                            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono tabular-nums text-xs text-white"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <input
+                      type="text"
+                      value={newSvcDescription}
+                      onChange={(e) => setNewSvcDescription(e.target.value)}
+                      placeholder="وصف مختصر للخدمة يظهر للعميل (مثال: تفعيل فوري أو ضمان 30 يوم)"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white placeholder:text-slate-500"
+                    />
                   </div>
                 )}
               </div>
@@ -1114,10 +1400,21 @@ export const BotButtonsManager: React.FC<Props> = ({
                   ? `تنظيف المكرر والمعطوب (${issueCount})`
                   : 'تنظيف المكرر والمعطوب'}
             </button>
+            {buttons.length > 0 && !confirmClearAll && (
+              <button
+                type="button"
+                onClick={() => setConfirmClearAll(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-bold text-rose-300 hover:bg-rose-500/20 whitespace-nowrap"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                إلغاء جميع الأزرار (البدء من الصفر)
+              </button>
+            )}
             <button
               type="button"
               onClick={async () => {
                 await api.resetDefaultBotButtons();
+                setConfirmClearAll(false);
                 await onRefresh();
                 openSubmenuLevel(null);
                 onNotify('تمت استعادة الأزرار الافتراضية للبوت بنجاح.', 'info');
@@ -1129,6 +1426,36 @@ export const BotButtonsManager: React.FC<Props> = ({
             </button>
           </div>
         </div>
+
+        {confirmClearAll && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/35 px-4 py-3 text-xs">
+            <div className="space-y-0.5 text-rose-200">
+              <div className="font-bold">هل أنت متأكد من إلغاء وحذف جميع أزرار البوت الحالية ({buttons.length} زر)؟</div>
+              <div className="text-[11px] text-rose-300/80">
+                سيتم مسح القائمة الرئيسية وجميع الأزرار الفرعية لتبدأ ببناء البوت زراً تلو الآخر من الصفر.
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={clearingAll}
+                onClick={() => void handleClearAllButtons()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-rose-400 disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {clearingAll ? 'جاري المسح...' : 'نعم، احذف جميع الأزرار'}
+              </button>
+              <button
+                type="button"
+                disabled={clearingAll}
+                onClick={() => setConfirmClearAll(false)}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+              >
+                تراجع
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Search & Type Filter Toolbar */}
         <div className="grid gap-2.5 sm:grid-cols-12">
@@ -1160,10 +1487,42 @@ export const BotButtonsManager: React.FC<Props> = ({
 
         <div className="space-y-2.5">
           {filteredButtonsList.length === 0 && (
-            <div className="rounded-xl border border-dashed border-slate-800 py-8 text-center text-xs text-slate-500">
-              {activeParentButton
-                ? `لا توجد أزرار داخل «${activeParentButton.label}» بعد — أضف زراً من النموذج بالأعلى أو اضغط «تعبئة أقسام السوشيال الشهيرة بالداخل».`
-                : 'لا توجد أزرار مطابقة لخيارات البحث الحالية.'}
+            <div className="rounded-xl border border-dashed border-slate-800 bg-slate-950/60 py-8 px-4 text-center space-y-3">
+              {activeParentButton ? (
+                <p className="text-xs text-slate-400">
+                  لا توجد أزرار داخل «{activeParentButton.label}» بعد — أضف زراً فرعياً أو خدمة من النموذج بالأعلى، أو اضغط «تعبئة أقسام السوشيال الشهيرة بالداخل».
+                </p>
+              ) : buttons.length === 0 ? (
+                <div className="mx-auto max-w-2xl space-y-3">
+                  <div className="text-sm font-bold text-emerald-300">
+                    تم إلغاء جميع أزرار التلجرام السابقة — البوت الآن جاهز للبناء زراً تلو الآخر من الصفر
+                  </div>
+                  <div className="grid gap-2.5 text-right sm:grid-cols-3 text-xs">
+                    <div className="rounded-lg border border-slate-800 bg-slate-900/90 p-3 space-y-1">
+                      <div className="font-bold text-sky-300">1. أنشئ الزر الرئيسي</div>
+                      <p className="text-[11px] text-slate-400">
+                        اكتب اسم الزر واختر «قائمة فرعية» (مثل: بدء طلبية رشق جديدة أو أرقام واتساب) ثم اضغط إضافة.
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-slate-800 bg-slate-900/90 p-3 space-y-1">
+                      <div className="font-bold text-amber-300">2. افتح الأزرار الداخلية</div>
+                      <p className="text-[11px] text-slate-400">
+                        اضغط «إضافة خيارات بالداخل» بجانب الزر لتبني الأزرار الفرعية بداخله (متابعين، مشاهدات، دول...).
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-slate-800 bg-slate-900/90 p-3 space-y-1">
+                      <div className="font-bold text-emerald-300">3. اربط كل زر فرعي بخدمته</div>
+                      <p className="text-[11px] text-slate-400">
+                        اختر «ربط بخدمة محددة» لربط أي خدمة جاهزة أو إنشاء خدمة جديدة ومزودها مباشرة من نفس المكان.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500">
+                  لا توجد أزرار مطابقة لخيارات البحث الحالية.
+                </p>
+              )}
             </div>
           )}
 

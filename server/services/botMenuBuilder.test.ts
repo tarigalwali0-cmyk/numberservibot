@@ -573,4 +573,127 @@ test('Telegram /start isolates root buttons from nested submenu options, and sub
   }
 });
 
+test('db starts with cleared bot buttons and clearAllBotButtons lets admin rebuild button-by-button with submenus and linked services', async () => {
+  const calls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+  telegramBot.clearConversations();
+  telegramBot.setApiTransport(async (method, payload): Promise<TelegramApiResponse> => {
+    calls.push({ method, payload });
+    if (method === 'getChatMember') return { ok: true, result: { status: 'member' } };
+    return { ok: true, result: { message_id: calls.length } };
+  });
+
+  // Restore first, then verify clearAllBotButtons & Telegram adm_btn_clear_all clear everything cleanly
+  db.resetDefaultBotButtons();
+  assert.ok(db.getBotButtons(true).length > 0);
+
+  await telegramBot.handleUpdate({
+    update_id: 990,
+    callback_query: {
+      id: 'cq_clear_all',
+      from: { id: ADMIN_ID, first_name: 'المشرف' },
+      data: 'adm_btn_clear_all',
+      message: { message_id: 1, chat: { id: ADMIN_ID } },
+    },
+  });
+  assert.equal(db.getBotButtons(true).length, 0);
+
+  // Customer /start with 0 buttons sends welcome without deleted default buttons
+  const custId = 666555444;
+  await telegramBot.handleUpdate({
+    update_id: 991,
+    message: {
+      message_id: 2,
+      chat: { id: custId },
+      from: { id: custId, first_name: 'منصور' },
+      text: '/start',
+    },
+  });
+  const emptyStartMsg = [...calls]
+    .reverse()
+    .find((c) => c.method === 'sendMessage' && c.payload.chat_id === custId);
+  assert.ok(emptyStartMsg);
+  const emptyKb = (
+    emptyStartMsg.payload.reply_markup as { inline_keyboard: Array<Array<unknown>> } | undefined
+  )?.inline_keyboard ?? [];
+  assert.equal(emptyKb.length, 0);
+
+  // Rebuild button-by-button: root submenu -> child button -> newly created service
+  const rootBtn = db.addBotButton({
+    label: '📱 شراء أرقام واتساب',
+    target_type: 'submenu',
+    target_value: 'اختر الدولة المطلوبة لأرقام واتساب:',
+    reply_message: 'اختر الدولة المطلوبة لأرقام واتساب:',
+    row_width: 'full',
+  });
+  const firstCat = db.getCategories()[0]!;
+  const newSvcId = db.addService(
+    firstCat.id,
+    'رقم واتساب سعودي خاص',
+    'تفعيل فوري برمز OTP',
+    1.75,
+    1,
+    1,
+    'sms',
+    'wa:53',
+    'Hero-SMS',
+    'رقم واتساب سعودي جاهز بسعر ${price}'
+  );
+  const childBtn = db.addBotButton({
+    label: '🇸🇦 واتساب السعودية ($1.75)',
+    target_type: 'service',
+    target_value: String(newSvcId),
+    parent_button_id: rootBtn.id,
+    row_width: 'full',
+  });
+
+  try {
+    await telegramBot.handleUpdate({
+      update_id: 992,
+      message: {
+        message_id: 3,
+        chat: { id: custId },
+        from: { id: custId, first_name: 'منصور' },
+        text: '/start',
+      },
+    });
+    const rebuiltStartMsg = [...calls]
+      .reverse()
+      .find((c) => c.method === 'sendMessage' && c.payload.chat_id === custId);
+    const rebuiltKb = (
+      rebuiltStartMsg!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.equal(rebuiltKb.length, 1);
+    assert.equal(rebuiltKb[0].text, '📱 شراء أرقام واتساب');
+    assert.equal(rebuiltKb[0].callback_data, `submenu_btn_${rootBtn.id}`);
+
+    // Click root button -> opens child linked directly to newSvcId
+    await telegramBot.handleUpdate({
+      update_id: 993,
+      callback_query: {
+        id: 'cq_open_rebuilt',
+        from: { id: custId, first_name: 'منصور' },
+        data: `submenu_btn_${rootBtn.id}`,
+        message: { message_id: 4, chat: { id: custId } },
+      },
+    });
+    const childMenuMsg = [...calls].reverse().find((c) => c.method === 'editMessageText');
+    const childKb = (
+      childMenuMsg!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(
+      childKb.some((b) => b.callback_data === `svc_${newSvcId}` && b.text === '🇸🇦 واتساب السعودية ($1.75)')
+    );
+  } finally {
+    db.clearAllBotButtons();
+    if (db.getServiceById(newSvcId)) db.deleteService(newSvcId);
+    if (db.getBotButtonById(childBtn.id)) db.deleteBotButton(childBtn.id);
+    telegramBot.setApiTransport(null);
+  }
+});
+
+
 

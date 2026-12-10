@@ -16,6 +16,7 @@ import type {
   ProviderCatalogSummaryItem,
   ProviderDirectoryItem,
   ServiceApiType,
+  ServiceRecord,
   SmsConfigDashboardResponse,
   SmsEndpointMappingRecord,
   SmsPurchaseTestResult,
@@ -164,7 +165,7 @@ export const api = {
     apiServiceId?: string | null;
     reply_message?: string | null;
   }) =>
-    request('/api/admin/services', {
+    request<{ service: ServiceRecord }>('/api/admin/services', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -281,6 +282,12 @@ export const api = {
     request<{ ok: boolean; botButtons: BotMenuButtonRecord[] }>(
       `/api/admin/bot-buttons/${id}`,
       { method: 'DELETE' }
+    ),
+
+  clearAllBotButtons: () =>
+    request<{ ok: boolean; deletedCount: number; botButtons: BotMenuButtonRecord[] }>(
+      '/api/admin/bot-buttons/clear-all',
+      { method: 'POST' }
     ),
 
   resetDefaultBotButtons: () =>

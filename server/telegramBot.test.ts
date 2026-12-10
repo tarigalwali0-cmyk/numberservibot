@@ -23,11 +23,12 @@ function setupMockTransport() {
   return calls;
 }
 
-test('Telegram /start registers referred user and sends full main menu', async () => {
+test('Telegram /start registers referred user cleanly with cleared menu and renders full menu after restoring defaults', async () => {
   const calls = setupMockTransport();
   const newTgId = 777111222;
   const adminBalBefore = db.getUser(ADMIN_ID)!.balance;
 
+  // Startup defaults have all Telegram main-menu buttons cleared for step-by-step building
   await telegramBot.handleUpdate({
     update_id: 1,
     message: {
@@ -43,17 +44,41 @@ test('Telegram /start registers referred user and sends full main menu', async (
   assert.equal(user.first_name, 'طارق');
   assert.ok(db.getUser(ADMIN_ID)!.balance > adminBalBefore, 'Referrer should receive reward');
 
-  const sent = calls.find((c) => c.method === 'sendMessage' && c.payload.chat_id === newTgId);
-  assert.ok(sent, 'Welcome message should be sent');
-  const kb = (sent.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> })
-    .inline_keyboard;
-  const callbacks = kb.flat().map((b) => b.callback_data);
-  assert.ok(callbacks.includes('categories_menu'));
-  assert.ok(callbacks.includes('deposit_menu'));
-  assert.ok(callbacks.includes('my_profile'));
-  assert.ok(callbacks.includes('my_orders'));
-  assert.ok(callbacks.includes('my_referral'));
-  assert.ok(callbacks.includes('contact_support'));
+  const initialSent = calls.find((c) => c.method === 'sendMessage' && c.payload.chat_id === newTgId);
+  assert.ok(initialSent, 'Welcome message should be sent even when menu is cleared');
+  const initialKb = (
+    initialSent.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> } | undefined
+  )?.inline_keyboard ?? [];
+  assert.equal(initialKb.flat().length, 0, 'Startup main menu starts cleared with zero buttons');
+
+  // Restoring defaults populates the full default main menu
+  db.resetDefaultBotButtons();
+  try {
+    await telegramBot.handleUpdate({
+      update_id: 1001,
+      message: {
+        message_id: 11,
+        chat: { id: newTgId },
+        from: { id: newTgId, first_name: 'طارق', username: 'tariq_test' },
+        text: '/start',
+      },
+    });
+    const sent = [...calls]
+      .reverse()
+      .find((c) => c.method === 'sendMessage' && c.payload.chat_id === newTgId);
+    assert.ok(sent, 'Welcome message should be sent');
+    const kb = (sent.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> })
+      .inline_keyboard;
+    const callbacks = kb.flat().map((b) => b.callback_data);
+    assert.ok(callbacks.includes('categories_menu'));
+    assert.ok(callbacks.includes('deposit_menu'));
+    assert.ok(callbacks.includes('my_profile'));
+    assert.ok(callbacks.includes('my_orders'));
+    assert.ok(callbacks.includes('my_referral'));
+    assert.ok(callbacks.includes('contact_support'));
+  } finally {
+    db.clearAllBotButtons();
+  }
 });
 
 test('Telegram deposit receipt photo notifies admin and approval credits balance', async () => {

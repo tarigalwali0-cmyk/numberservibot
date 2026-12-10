@@ -205,7 +205,6 @@ class InMemoryDatabase {
 
   private seedDefaults() {
     this.paymentMethods = structuredClone(DEFAULT_PAYMENT_METHODS);
-    this.seedDefaultBotButtons();
     this.seedDefaultBotCommands();
     this.defaultSystemButtons = createDefaultSystemButtonsConfig();
 
@@ -1472,6 +1471,15 @@ class InMemoryDatabase {
       removedDuplicates: plan.duplicateIds.length,
       removedOrphans: plan.orphanIds.length,
       botButtons: normalized,
+    };
+  }
+
+  clearAllBotButtons(): { deletedCount: number; botButtons: BotMenuButtonRecord[] } {
+    const deletedCount = this.botButtons.size;
+    this.botButtons.clear();
+    return {
+      deletedCount,
+      botButtons: [],
     };
   }
 

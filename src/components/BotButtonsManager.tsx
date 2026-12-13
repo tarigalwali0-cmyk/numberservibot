@@ -690,10 +690,10 @@ export const BotButtonsManager: React.FC<Props> = ({
 
       const res = await api.saveDatabaseState();
       await onRefresh();
-      const summaryText = `تم حفظ ${res.counts.botButtons} زر (${res.counts.childButtons} زر فرعي و ${res.counts.linkedServiceButtons} رابط خدمة) و ${res.counts.activeServices} خدمة مفعلة في قاعدة البيانات بنجاح.`;
+      const summaryText = `تم تأكيد حفظ ${res.counts.botButtons} زر (${res.counts.childButtons} زر فرعي و ${res.counts.linkedServiceButtons} رابط خدمة) و ${res.counts.activeServices} خدمة مفعلة بشكل دائم (تبقى محفوظة بعد إعادة تشغيل الخادم).`;
       setLastSavedSummary(summaryText);
       onNotify(summaryText, 'success', {
-        title: 'تم الحفظ في قاعدة البيانات',
+        title: 'تم الحفظ الدائم في قاعدة البيانات',
       });
     } catch (err) {
       onNotify(
@@ -745,11 +745,11 @@ export const BotButtonsManager: React.FC<Props> = ({
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-3.5">
         <div className="space-y-0.5">
           <div className="text-sm font-bold text-white">
-            حفظ جميع الأزرار والخدمات المربوطة في قاعدة البيانات
+            الحفظ الدائم للأزرار والخدمات المربوطة
           </div>
           <p className="text-xs text-slate-300">
             {lastSavedSummary ||
-              `تُحفظ التعديلات تلقائياً — ويمكنك الضغط هنا لتأكيد حفظ جميع الأزرار (${buttons.length}) والخدمات المربوطة وتفعيلها فوراً.`}
+              `تُحفظ كل إضافة أو تعديل تلقائياً في قاعدة البيانات ونسخة المشروع الدائمة بحيث تبقى محفوظة حتى بعد إعادة تشغيل الخادم (${buttons.length} زر حالياً).`}
           </p>
         </div>
         <button

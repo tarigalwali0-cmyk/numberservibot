@@ -1297,5 +1297,113 @@ test('Dashboard controls default bot main menu, SMS order, navigation, and admin
   }
 });
 
+test('Telegram /currency switches customer currency and formats service confirmation and /start balance', async () => {
+  const calls = setupMockTransport();
+  const testTgId = 888444333;
+  const user = db.getOrCreateUser(testTgId, 'curr_tester', 'عميل العملة');
+  const prevCurrency = user.preferred_currency ?? null;
+  const prevBalance = user.balance;
+  db.updateBalance(testTgId, 1.5 - prevBalance);
+
+  const createdSvcId = db.addService(
+    0,
+    'واتساب اختبار العملة',
+    'خدمة اختبار تحويل العملة',
+    0.7,
+    1,
+    1,
+    'manual',
+    null,
+    'تنفيذ مباشر',
+    '💲 السعر: ${price}\n💳 رصيدك: ${balance}\nالعملة: {currency}'
+  );
+
+  try {
+    // 1. /currency displays selector matching the stacked Telegram currency menu
+    await telegramBot.handleUpdate({
+      update_id: 9501,
+      message: {
+        message_id: 9501,
+        chat: { id: testTgId },
+        from: { id: testTgId, first_name: 'عميل العملة', username: 'curr_tester' },
+        text: '/currency',
+      },
+    });
+    const currMsg = [...calls].reverse().find((c) => c.method === 'sendMessage');
+    assert.ok(currMsg);
+    assert.ok(String(currMsg.payload.text).includes('اختر عملتك'));
+    const currCallbacks = (
+      currMsg.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard
+      .flat()
+      .map((b) => b.callback_data);
+    assert.ok(currCallbacks.includes('set_currency_USD'));
+    assert.ok(currCallbacks.includes('set_currency_SAR'));
+    assert.ok(currCallbacks.includes('set_currency_YER_N'));
+    assert.ok(currCallbacks.includes('set_currency_YER_S'));
+
+    // 2. Selecting YER_N updates user preference and confirms
+    await telegramBot.handleUpdate({
+      update_id: 9502,
+      callback_query: {
+        id: 'cq_set_yer_n',
+        from: { id: testTgId, first_name: 'عميل العملة', username: 'curr_tester' },
+        data: 'set_currency_YER_N',
+        message: { message_id: 9501, chat: { id: testTgId } },
+      },
+    });
+    assert.equal(db.getUser(testTgId)?.preferred_currency, 'YER_N');
+    const selectEdit = [...calls].reverse().find((c) => c.method === 'editMessageText');
+    assert.ok(selectEdit);
+    assert.ok(String(selectEdit.payload.text).includes('ريال يمني شمال'));
+    assert.ok(String(selectEdit.payload.text).includes('802.50 ريال 🇾🇪'));
+
+    // 3. Opening service confirmation converts price ($0.70 -> 374.50) and balance ($1.50 -> 802.50)
+    await telegramBot.handleUpdate({
+      update_id: 9503,
+      callback_query: {
+        id: 'cq_svc_yer_n',
+        from: { id: testTgId, first_name: 'عميل العملة', username: 'curr_tester' },
+        data: `svc_${createdSvcId}`,
+        message: { message_id: 9501, chat: { id: testTgId } },
+      },
+    });
+    const svcEdit = [...calls].reverse().find((c) => c.method === 'editMessageText');
+    assert.ok(svcEdit);
+    const svcText = String(svcEdit.payload.text);
+    assert.ok(svcText.includes('374.50 ريال 🇾🇪'), `Expected converted price in: ${svcText}`);
+    assert.ok(svcText.includes('802.50 ريال 🇾🇪'), `Expected converted balance in: ${svcText}`);
+
+    // 4. /start formats {balance} in the customer's chosen currency
+    await telegramBot.handleUpdate({
+      update_id: 9504,
+      message: {
+        message_id: 9504,
+        chat: { id: testTgId },
+        from: { id: testTgId, first_name: 'عميل العملة', username: 'curr_tester' },
+        text: '/start',
+      },
+    });
+    const startAfter = [...calls].reverse().find((c) => c.method === 'sendMessage');
+    assert.ok(startAfter);
+    assert.ok(String(startAfter.payload.text).includes('802.50 ريال 🇾🇪'));
+  } finally {
+    db.deleteService(createdSvcId);
+    if (prevCurrency) {
+      db.setUserPreferredCurrency(testTgId, prevCurrency);
+    } else {
+      db.setUserPreferredCurrency(testTgId, 'USD');
+    }
+    const currBal = db.getUser(testTgId)?.balance ?? 0;
+    if (currBal !== prevBalance) {
+      db.updateBalance(testTgId, prevBalance - currBal);
+    }
+    telegramBot.setApiTransport(null);
+  }
+});
+
+
 
 

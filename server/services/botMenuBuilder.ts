@@ -2,6 +2,7 @@ import {
   DEFAULT_SUBMENU_PROMPT,
   renderReplyTemplate,
 } from '../../shared/botMenuTemplates.ts';
+import type { CurrencyConfig } from '../../shared/currencies.ts';
 
 export type BotButtonTargetType =
   | 'submenu'
@@ -53,6 +54,7 @@ export const BUILTIN_BUTTON_ACTIONS: ReadonlyArray<{
   { value: 'my_profile', label: 'حسابي ومحفظتي' },
   { value: 'my_orders', label: 'طلباتي الأخيرة' },
   { value: 'my_referral', label: 'رابط الإحالة والأرباح' },
+  { value: 'currency_menu', label: 'تغيير العملة' },
   { value: 'contact_support', label: 'الدعم الفني والاستفسارات' },
 ];
 
@@ -358,6 +360,7 @@ export interface ServiceReplyTemplateVars {
   maxAmount?: number;
   balance?: number;
   userName?: string;
+  currency?: CurrencyConfig;
 }
 
 /**

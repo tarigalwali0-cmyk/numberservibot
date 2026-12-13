@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -241,3 +242,293 @@ test('SQLite persistence supports standalone services (category_id = 0) linked d
     fs.rmSync(tmp.dir, { recursive: true, force: true });
   }
 });
+
+test('SQLite uses single-file atomic mode (no WAL lag) and workspace snapshot restores buttons if .db is wiped', () => {
+  const tmp = makeTempDbPath('snapshot-recovery');
+  const backupFile = path.join(tmp.dir, 'bot-workspace-snapshot.json');
+  try {
+    const db1 = createDatabaseInstance(tmp.file, backupFile);
+
+    // 1. Add sensitive keys (must NOT leak to workspace JSON) and custom bot layout
+    db1.setSetting('admin_passcode_hash', 'scrypt$salt$secret_hash_value');
+    db1.setSetting('herosms_api_key', 'hero_secret_123');
+    db1.setSetting('jap_api_key', 'jap_secret_456');
+    db1.setSetting('welcome_text', 'رسالة ترحيب محفوظة دائماً');
+
+    const rootMenu = db1.addBotButton({
+      label: '🛒 قائمة الخدمات السريعة',
+      target_type: 'submenu',
+      target_value: 'اختر الخدمة المطلوبة:',
+      reply_message: 'اختر الخدمة المطلوبة:',
+      row_width: 'full',
+      is_active: true,
+    });
+
+    const standaloneId = db1.addService(
+      0,
+      'خدمة VIP مستقلة دائمة',
+      'وصف خدمة VIP',
+      3.75,
+      1,
+      100,
+      'smm',
+      '7771',
+      'Peakerr'
+    );
+
+    const childBtn = db1.addBotButton({
+      label: '⭐ طلب خدمة VIP',
+      target_type: 'service',
+      target_value: String(standaloneId),
+      reply_message: 'تفاصيل {service_name}: ${price}',
+      parent_button_id: rootMenu.id,
+      row_width: 'half',
+      is_active: true,
+    });
+
+    const summary = db1.getDatabaseSummary();
+    assert.equal(summary.workspaceBackupPath, backupFile);
+    assert.equal(fs.existsSync(`${tmp.file}-wal`), false, 'Single-file DELETE mode must not leave a -wal file');
+    assert.equal(fs.existsSync(backupFile), true, 'Workspace JSON snapshot must exist');
+
+    const rawBackup = fs.readFileSync(backupFile, 'utf8');
+    assert.equal(rawBackup.includes('secret_hash_value'), false);
+    assert.equal(rawBackup.includes('hero_secret_123'), false);
+    assert.equal(rawBackup.includes('jap_secret_456'), false);
+    assert.equal(rawBackup.includes('رسالة ترحيب محفوظة دائماً'), true);
+
+    db1.closePersistence();
+
+    // 2. Simulate complete .db deletion (container reset / wiped gitignored DB)
+    fs.rmSync(tmp.file, { force: true });
+    assert.equal(fs.existsSync(tmp.file), false);
+
+    // 3. Boot fresh instance — must auto-restore buttons, services, and non-secret settings from workspace snapshot
+    const db2 = createDatabaseInstance(tmp.file, backupFile);
+    try {
+      const restoredButtons = db2.getBotButtons(true);
+      assert.equal(restoredButtons.length, 2);
+      assert.equal(db2.getBotButtonById(rootMenu.id)?.label, '🛒 قائمة الخدمات السريعة');
+      assert.equal(db2.getBotButtonById(childBtn.id)?.target_value, String(standaloneId));
+      assert.equal(db2.getServiceById(standaloneId)?.name, 'خدمة VIP مستقلة دائمة');
+      assert.equal(db2.getSetting('welcome_text'), 'رسالة ترحيب محفوظة دائماً');
+      // Sensitive keys were not in workspace snapshot
+      assert.equal(db2.getSetting('admin_passcode_hash', ''), '');
+
+      // Adding a new button after recovery must receive a non-colliding ID
+      const nextBtn = db2.addBotButton({
+        label: '🆕 زر بعد الاستعادة',
+        target_type: 'text',
+        target_value: 'تم الحفظ بنجاح',
+        row_width: 'full',
+        is_active: true,
+      });
+      assert.ok(nextBtn.id > childBtn.id);
+      assert.equal(db2.getBotButtons(true).length, 3);
+    } finally {
+      db2.closePersistence();
+    }
+  } finally {
+    fs.rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});
+
+test('Workspace snapshot remembers intentional clearAllBotButtons across full .db wipe', () => {
+  const tmp = makeTempDbPath('snapshot-clear-all');
+  const backupFile = path.join(tmp.dir, 'bot-workspace-snapshot.json');
+  try {
+    const db1 = createDatabaseInstance(tmp.file, backupFile);
+    db1.resetDefaultBotButtons();
+    assert.ok(db1.getBotButtons(true).length > 0);
+    db1.clearAllBotButtons();
+    assert.equal(db1.getBotButtons(true).length, 0);
+    db1.closePersistence();
+
+    fs.rmSync(tmp.file, { force: true });
+
+    const db2 = createDatabaseInstance(tmp.file, backupFile);
+    try {
+      assert.equal(db2.getBotButtons(true).length, 0);
+    } finally {
+      db2.closePersistence();
+    }
+  } finally {
+    fs.rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});
+
+test('Real Express API + Telegram /start preserves newly added bot buttons across full server process restarts and .db wipe', () => {
+  const tmp = makeTempDbPath('process-restart');
+  const backupFile = path.join(tmp.dir, 'bot-workspace-snapshot.json');
+  const childEnv = {
+    ...process.env,
+    BOT_DB_PATH: tmp.file,
+    BOT_WORKSPACE_BACKUP_PATH: backupFile,
+    ADMIN_PASSCODE: 'RestartTestPass123!',
+  };
+
+  const localTsx = path.join(process.cwd(), 'node_modules', '.bin', 'tsx');
+  const runTsxScript = (imports: string, body: string): string => {
+    const script = `${imports}\n(async () => {\n${body}\n})().catch((err) => { console.error(err); process.exit(1); });`;
+    return fs.existsSync(localTsx)
+      ? execFileSync(localTsx, ['-e', script], {
+          cwd: process.cwd(),
+          env: childEnv,
+          encoding: 'utf8',
+          timeout: 20_000,
+        })
+      : execFileSync('npx', ['--yes', 'tsx', '-e', script], {
+          cwd: process.cwd(),
+          env: childEnv,
+          encoding: 'utf8',
+          timeout: 20_000,
+        });
+  };
+
+  try {
+    // Process 1: Boot Express app, sign in as admin, add a new submenu button + service button via HTTP API, then shut down
+    const phase1Out = runTsxScript(
+      `
+      import { app } from './server/app.ts';
+      import { db } from './server/db.ts';
+      `,
+      `
+      const srv = app.listen(0, '127.0.0.1');
+      await new Promise((r) => srv.once('listening', r));
+      const { port } = srv.address();
+      const base = 'http://127.0.0.1:' + port;
+      const loginRes = await fetch(base + '/api/admin/auth/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ passcode: process.env.ADMIN_PASSCODE }),
+      });
+      const loginData = await loginRes.json();
+      const headers = {
+        'content-type': 'application/json',
+        authorization: 'Bearer ' + loginData.token,
+      };
+      const createMenu = await fetch(base + '/api/admin/bot-buttons', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          label: '🚀 زر حقيقي بعد إعادة التشغيل',
+          target_type: 'submenu',
+          target_value: 'اختر الخدمة:',
+          reply_message: 'اختر الخدمة:',
+          row_width: 'full',
+          is_active: true,
+        }),
+      });
+      const menuJson = await createMenu.json();
+      const createSvcBtn = await fetch(base + '/api/admin/bot-buttons', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          label: '💎 خدمة مربوطة دائمة',
+          target_type: 'service',
+          target_value: '1',
+          parent_button_id: menuJson.button.id,
+          row_width: 'half',
+          is_active: true,
+        }),
+      });
+      const svcBtnJson = await createSvcBtn.json();
+      console.log(JSON.stringify({ menuId: menuJson.button.id, svcBtnId: svcBtnJson.button.id }));
+      await new Promise((r) => srv.close(r));
+      db.closePersistence();
+    `
+    );
+
+    const created = JSON.parse(phase1Out.trim()) as { menuId: number; svcBtnId: number };
+    assert.ok(created.menuId > 0);
+    assert.ok(created.svcBtnId > created.menuId);
+
+    // Process 2: Normal server restart against the saved SQLite DB — verify API and Telegram /start both show the new button
+    const phase2Out = runTsxScript(
+      `
+      import { app } from './server/app.ts';
+      import { db } from './server/db.ts';
+      import { telegramBot } from './server/telegramBot.ts';
+      `,
+      `
+      const sent = [];
+      telegramBot.setApiTransport(async (method, payload) => {
+        if (method === 'sendMessage') sent.push(payload);
+        return { ok: true, result: { message_id: sent.length } };
+      });
+      const srv = app.listen(0, '127.0.0.1');
+      await new Promise((r) => srv.once('listening', r));
+      const { port } = srv.address();
+      const base = 'http://127.0.0.1:' + port;
+      const loginRes = await fetch(base + '/api/admin/auth/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ passcode: process.env.ADMIN_PASSCODE }),
+      });
+      const { token } = await loginRes.json();
+      const listRes = await fetch(base + '/api/admin/bot-buttons', {
+        headers: { authorization: 'Bearer ' + token },
+      });
+      const listJson = await listRes.json();
+      await telegramBot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 10,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 1790537848, type: 'private' },
+          from: { id: 1790537848, is_bot: false, first_name: 'Admin' },
+          text: '/start',
+        },
+      });
+      console.log(JSON.stringify({ botButtons: listJson.botButtons, telegramSent: sent }));
+      await new Promise((r) => srv.close(r));
+      db.closePersistence();
+    `
+    );
+
+    const phase2 = JSON.parse(phase2Out.trim()) as {
+      botButtons: Array<{ id: number; label: string }>;
+      telegramSent: Array<{ reply_markup?: { inline_keyboard?: Array<Array<{ text: string; callback_data?: string }>> } }>;
+    };
+    assert.equal(phase2.botButtons.length, 2);
+    assert.equal(phase2.botButtons[0].label, '🚀 زر حقيقي بعد إعادة التشغيل');
+    const tgButtons2 = phase2.telegramSent[0]?.reply_markup?.inline_keyboard?.flat() ?? [];
+    assert.ok(tgButtons2.some((b) => b.text === '🚀 زر حقيقي بعد إعادة التشغيل'));
+
+    // Process 3: Wipe SQLite .db completely and boot fresh process — verify workspace snapshot auto-recovers buttons!
+    fs.rmSync(tmp.file, { force: true });
+    const phase3Out = runTsxScript(
+      `
+      import { db } from './server/db.ts';
+      import { telegramBot } from './server/telegramBot.ts';
+      `,
+      `
+      const sent = [];
+      telegramBot.setApiTransport(async (method, payload) => {
+        if (method === 'sendMessage') sent.push(payload);
+        return { ok: true, result: { message_id: sent.length } };
+      });
+      await telegramBot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 11,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 1790537848, type: 'private' },
+          from: { id: 1790537848, is_bot: false, first_name: 'Admin' },
+          text: '/start',
+        },
+      });
+      console.log(JSON.stringify({ botButtons: db.getBotButtons(true), telegramSent: sent }));
+      db.closePersistence();
+    `
+    );
+    const phase3 = JSON.parse(phase3Out.trim()) as typeof phase2;
+    assert.equal(phase3.botButtons.length, 2);
+    const tgButtons3 = phase3.telegramSent[0]?.reply_markup?.inline_keyboard?.flat() ?? [];
+    assert.ok(tgButtons3.some((b) => b.text === '🚀 زر حقيقي بعد إعادة التشغيل'));
+  } finally {
+    fs.rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});
+
+

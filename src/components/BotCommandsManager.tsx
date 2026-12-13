@@ -55,6 +55,7 @@ const BUILTIN_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'deposit_menu', label: 'بوابة شحن الرصيد (/deposit)' },
   { value: 'all_api_providers', label: 'جميع مزودي الـ API (/providers)' },
   { value: 'my_referral', label: 'رابط الإحالة والمكافآت (/referral)' },
+  { value: 'currency_menu', label: 'تغيير العملة (/currency)' },
   { value: 'contact_support', label: 'الدعم الفني (/support)' },
   { value: 'help_menu', label: 'دليل الأوامر (/help)' },
   { value: 'cancel_action', label: 'إلغاء العملية الجارية (/cancel)' },

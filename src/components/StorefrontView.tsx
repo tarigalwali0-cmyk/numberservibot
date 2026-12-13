@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
+  Coins,
   Copy,
   CreditCard,
   Crown,
@@ -20,6 +21,11 @@ import {
   Wallet,
   XCircle,
 } from 'lucide-react';
+import {
+  DEFAULT_CURRENCIES,
+  formatCurrencyAmount,
+  resolveCurrencyFromList,
+} from '../../shared/currencies';
 import { api } from '../api';
 import type { BootstrapData, ServiceRecord } from '../types';
 import type { NotifyFn } from '../utils/toastQueue';
@@ -67,6 +73,39 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
 
   // Simulated referral test registration
   const [newUserName, setNewUserName] = useState('');
+  const [switchingCurrency, setSwitchingCurrency] = useState(false);
+
+  const activeCurrencies = useMemo(
+    () => (data.currencies ?? DEFAULT_CURRENCIES).filter((c) => c.isActive),
+    [data.currencies]
+  );
+
+  const activeCurrency = useMemo(
+    () =>
+      resolveCurrencyFromList(
+        data.currencies ?? DEFAULT_CURRENCIES,
+        data.currentUser.preferred_currency
+      ),
+    [data.currencies, data.currentUser.preferred_currency]
+  );
+
+  const fmtMoney = (usdAmount: number) => formatCurrencyAmount(usdAmount, activeCurrency);
+
+  const handleCurrencyChange = async (nextCode: string) => {
+    setSwitchingCurrency(true);
+    try {
+      const res = await api.setUserCurrency(data.currentUser.telegram_id, nextCode);
+      await onRefresh();
+      onNotify(`تم تغيير عملة العرض إلى ${res.currency.name}`, 'info', {
+        title: 'تحديث العملة',
+        duration: 2800,
+      });
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر تغيير العملة.', 'error');
+    } finally {
+      setSwitchingCurrency(false);
+    }
+  };
 
   const availableProviders = useMemo(() => {
     const set = new Set<string>();
@@ -103,12 +142,15 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
 
   const welcomePreview = useMemo(() => {
     const raw = data.settings.welcome_text || '';
+    const formattedBal = formatCurrencyAmount(data.currentUser.balance, activeCurrency);
     return raw
       .replaceAll('{name}', data.currentUser.first_name)
       .replaceAll('{id}', String(data.currentUser.account_id))
-      .replaceAll('{balance}', data.currentUser.balance.toFixed(2))
+      .replaceAll('${balance}', formattedBal)
+      .replaceAll('{balance}$', formattedBal)
+      .replaceAll('{balance}', formattedBal)
       .replaceAll('{tg_id}', String(data.currentUser.telegram_id));
-  }, [data.settings.welcome_text, data.currentUser]);
+  }, [data.settings.welcome_text, data.currentUser, activeCurrency]);
 
   const referralLink = `https://t.me/${data.bot.username}?start=ref_${data.currentUser.telegram_id}`;
 
@@ -134,7 +176,7 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
       if (res.order.phone_number) {
         onNotify(`تم حجز الرقم ${res.order.phone_number} بنجاح! يمكنك فحص الكود من قائمة طلباتي.`);
       } else {
-        onNotify(`تم تأكيد الطلب #${res.order.id} وخصم $${res.order.cost.toFixed(2)} بنجاح.`);
+        onNotify(`تم تأكيد الطلب #${res.order.id} وخصم ${fmtMoney(res.order.cost)} بنجاح.`);
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'فشل إنشاء الطلب.', 'error');
@@ -278,7 +320,7 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
       setNewUserName('');
       await onRefresh();
       onNotify(
-        `تم تسجيل ${res.user.first_name} (ID: ${res.user.account_id}) عبر رابطك وإضافة $${data.referralReward.toFixed(2)} لمحفظتك!`
+        `تم تسجيل ${res.user.first_name} (ID: ${res.user.account_id}) عبر رابطك وإضافة ${fmtMoney(data.referralReward)} لمحفظتك!`
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'تعذر تسجيل المستخدم.', 'error');
@@ -342,12 +384,38 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
               {welcomePreview}
             </p>
           </div>
-          <div className="flex shrink-0 items-center gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-5 py-3.5">
-            <Wallet className="h-7 w-7 text-emerald-400" />
-            <div>
-              <div className="text-xs text-emerald-300">الرصيد المتاح</div>
-              <div className="font-mono text-2xl font-bold text-white">
-                ${data.currentUser.balance.toFixed(2)}
+          <div className="flex flex-col gap-2.5 shrink-0 sm:flex-row sm:items-center">
+            <div className="flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-950/90 px-3 py-2.5">
+              <Coins className="h-4 w-4 text-amber-400 shrink-0" />
+              <label htmlFor="storefront-currency-select" className="sr-only">
+                اختيار عملة العرض
+              </label>
+              <select
+                id="storefront-currency-select"
+                aria-label="اختيار عملة العرض"
+                disabled={switchingCurrency}
+                value={activeCurrency.code}
+                onChange={(e) => void handleCurrencyChange(e.target.value)}
+                className="bg-transparent text-xs font-bold text-slate-100 focus:outline-none disabled:opacity-50"
+              >
+                {activeCurrencies.map((c) => (
+                  <option key={c.code} value={c.code} className="bg-slate-900 text-white">
+                    {c.buttonLabel}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-5 py-3.5">
+              <Wallet className="h-7 w-7 text-emerald-400" />
+              <div>
+                <div className="text-xs text-emerald-300">الرصيد المتاح ({activeCurrency.name})</div>
+                <div
+                  data-testid="storefront-wallet-balance"
+                  className="font-mono text-2xl font-bold tabular-nums text-white"
+                >
+                  {fmtMoney(data.currentUser.balance)}
+                </div>
               </div>
             </div>
           </div>
@@ -584,8 +652,8 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                           الحد: <span className="font-mono text-slate-200">{svc.min_amount}</span> —{' '}
                           <span className="font-mono text-slate-200">{svc.max_amount}</span>
                         </span>
-                        <span className="font-mono text-lg font-bold text-emerald-400">
-                          ${svc.price.toFixed(2)}
+                        <span className="font-mono text-lg font-bold tabular-nums text-emerald-400">
+                          {fmtMoney(svc.price)}
                         </span>
                       </div>
                       <button
@@ -755,7 +823,9 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                     </div>
                     <div className="flex items-center justify-between text-sm">
                       <span className="font-semibold text-white">{dep.method}</span>
-                      <span className="font-mono font-bold text-emerald-400">${dep.amount.toFixed(2)}</span>
+                      <span className="font-mono font-bold tabular-nums text-emerald-400">
+                        {fmtMoney(dep.amount)}
+                      </span>
                     </div>
                     <div className="text-xs text-slate-400">{dep.receipt_note}</div>
                   </div>
@@ -814,7 +884,10 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                       الكمية: <span className="font-mono text-slate-100">{order.quantity}</span>
                     </div>
                     <div>
-                      التكلفة: <span className="font-mono font-bold text-emerald-400">${order.cost.toFixed(2)}</span>
+                      التكلفة:{' '}
+                      <span className="font-mono font-bold tabular-nums text-emerald-400">
+                        {fmtMoney(order.cost)}
+                      </span>
                     </div>
                   </div>
 
@@ -932,9 +1005,9 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
               <div className="mt-1 font-mono text-xl font-bold text-white">{data.currentUser.telegram_id}</div>
             </div>
             <div className="rounded-xl border border-slate-800 bg-slate-950 p-4">
-              <div className="text-xs text-slate-400">الرصيد المتاح</div>
-              <div className="mt-1 font-mono text-xl font-bold text-emerald-400">
-                ${data.currentUser.balance.toFixed(2)}
+              <div className="text-xs text-slate-400">الرصيد المتاح ({activeCurrency.name})</div>
+              <div className="mt-1 font-mono text-xl font-bold tabular-nums text-emerald-400">
+                {fmtMoney(data.currentUser.balance)}
               </div>
             </div>
             <div className="rounded-xl border border-slate-800 bg-slate-950 p-4">
@@ -949,8 +1022,8 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
             </div>
             <div className="rounded-xl border border-slate-800 bg-slate-950 p-4">
               <div className="text-xs text-slate-400">أرباح الإحالات</div>
-              <div className="mt-1 font-mono text-xl font-bold text-emerald-400">
-                ${data.referralStats.earnings.toFixed(2)}
+              <div className="mt-1 font-mono text-xl font-bold tabular-nums text-emerald-400">
+                {fmtMoney(data.referralStats.earnings)}
               </div>
             </div>
           </div>
@@ -968,8 +1041,10 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
             <h3 className="text-lg font-bold text-white">نظام الإحالة ومكافآت الأصدقاء</h3>
             <p className="text-sm text-slate-300 leading-relaxed">
               احصل على{' '}
-              <span className="font-mono font-bold text-emerald-400">${data.referralReward.toFixed(2)}</span> رصيد
-              تلقائي عن كل صديق ينضم عبر رابط الدعوة الخاص بك.
+              <span className="font-mono font-bold tabular-nums text-emerald-400">
+                {fmtMoney(data.referralReward)}
+              </span>{' '}
+              رصيد تلقائي عن كل صديق ينضم عبر رابط الدعوة الخاص بك.
             </p>
             <div className="flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-950 p-3">
               <code className="flex-1 truncate font-mono text-xs text-sky-300" dir="ltr">
@@ -990,8 +1065,8 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
               </div>
               <div className="rounded-xl border border-slate-800 bg-slate-950 p-4">
                 <div className="text-xs text-slate-400">إجمالي الأرباح</div>
-                <div className="mt-1 font-mono text-2xl font-bold text-emerald-400">
-                  ${data.referralStats.earnings.toFixed(2)}
+                <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-emerald-400">
+                  {fmtMoney(data.referralStats.earnings)}
                 </div>
               </div>
             </div>
@@ -1133,12 +1208,14 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
 
             <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950 px-4 py-3 text-sm">
               <span className="text-slate-400">التكلفة الإجمالية:</span>
-              <span className="font-mono text-lg font-bold text-emerald-400">${estimatedCost.toFixed(2)}</span>
+              <span className="font-mono text-lg font-bold tabular-nums text-emerald-400">
+                {fmtMoney(estimatedCost)}
+              </span>
             </div>
 
             {data.currentUser.balance < estimatedCost && (
               <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
-                رصيدك الحالي (${data.currentUser.balance.toFixed(2)}) أقل من تكلفة الطلب. يرجى شحن الرصيد أولاً.
+                رصيدك الحالي ({fmtMoney(data.currentUser.balance)}) أقل من تكلفة الطلب. يرجى شحن الرصيد أولاً.
               </div>
             )}
 

@@ -33,6 +33,7 @@ export interface PersistedDatabaseSnapshot {
   defaultSystemButtons: DefaultSystemButtonsConfig;
   deferredCancels: DeferredCancelRecord[];
   rejectedPhones: string[];
+  botButtonsClearedIntentionally?: boolean;
   counters: {
     nextAccountId: number;
     nextCategoryId: number;
@@ -46,6 +47,41 @@ export interface PersistedDatabaseSnapshot {
     nextDeferredCancelId: number;
   };
   lastSavedAt: string;
+}
+
+export interface WorkspaceConfigBackup {
+  version: number;
+  updatedAt: string;
+  botButtonsClearedIntentionally: boolean;
+  botButtons: BotMenuButtonRecord[];
+  categories: CategoryRecord[];
+  services: ServiceRecord[];
+  botCommands: BotCommandRecord[];
+  defaultSystemButtons: DefaultSystemButtonsConfig;
+  providerOverrides: ProviderItemOverride[];
+  requiredChannels: RequiredChannelRecord[];
+  paymentMethods: Record<string, PaymentMethod>;
+  settings: Array<[string, string]>;
+  counters: {
+    nextCategoryId: number;
+    nextServiceId: number;
+    nextBotButtonId: number;
+    nextBotCommandId: number;
+    nextChannelId: number;
+  };
+}
+
+const SENSITIVE_SETTING_KEYS = new Set([
+  'admin_passcode_hash',
+  'herosms_api_key',
+  'jap_api_key',
+]);
+
+export function isSensitiveSettingKey(key: string): boolean {
+  const normalized = key.trim().toLowerCase();
+  if (!normalized) return false;
+  if (SENSITIVE_SETTING_KEYS.has(normalized)) return true;
+  return /(_api_key|_secret|_token|_password|_hash|^admin_passcode)$/i.test(normalized);
 }
 
 export function resolveDefaultDbPath(explicitPath?: string | null): string | null {
@@ -63,6 +99,29 @@ export function resolveDefaultDbPath(explicitPath?: string | null): string | nul
   return path.join(process.cwd(), 'data', 'number-servi-bot.db');
 }
 
+export function resolveWorkspaceBackupPath(
+  requestedDbPath?: string | null,
+  explicitBackupPath?: string | null
+): string | null {
+  if (explicitBackupPath === null) return null;
+  if (typeof explicitBackupPath === 'string' && explicitBackupPath.trim()) {
+    const clean = explicitBackupPath.trim();
+    return clean === ':none:' || clean === 'none' ? null : clean;
+  }
+  // Keep explicit DB test instances isolated unless a workspaceBackupPath is also passed
+  if (requestedDbPath !== undefined) {
+    return null;
+  }
+  const envBackupPath = (process.env.BOT_WORKSPACE_BACKUP_PATH ?? '').trim();
+  if (envBackupPath) {
+    return envBackupPath === ':none:' || envBackupPath === 'none' ? null : envBackupPath;
+  }
+  if (process.env.NODE_ENV === 'test' || process.env.NODE_TEST_CONTEXT) {
+    return null;
+  }
+  return path.join(process.cwd(), 'data', 'bot-workspace-snapshot.json');
+}
+
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
   try {
@@ -75,9 +134,11 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
 export class SqliteDatabasePersistence {
   private sqlite: DatabaseSync | null = null;
   private resolvedPath: string | null = null;
+  private workspaceBackupPath: string | null = null;
   private lastSavedAt: string | null = null;
 
-  constructor(requestedPath?: string | null) {
+  constructor(requestedPath?: string | null, explicitWorkspaceBackupPath?: string | null) {
+    this.workspaceBackupPath = resolveWorkspaceBackupPath(requestedPath, explicitWorkspaceBackupPath);
     const target = resolveDefaultDbPath(requestedPath);
     if (!target) return;
     this.openWithFallback(target);
@@ -96,8 +157,9 @@ export class SqliteDatabasePersistence {
         fs.mkdirSync(dir, { recursive: true });
         const dbConn = new DatabaseSync(candidate);
         dbConn.exec('PRAGMA busy_timeout = 5000;');
-        dbConn.exec('PRAGMA journal_mode = WAL;');
-        dbConn.exec('PRAGMA synchronous = NORMAL;');
+        // Switching to DELETE mode checkpoints any legacy WAL file directly into the main .db file
+        dbConn.exec('PRAGMA journal_mode = DELETE;');
+        dbConn.exec('PRAGMA synchronous = FULL;');
         this.initSchema(dbConn);
         this.sqlite = dbConn;
         this.resolvedPath = candidate;
@@ -125,6 +187,7 @@ export class SqliteDatabasePersistence {
         balance REAL NOT NULL,
         referred_by INTEGER,
         is_banned INTEGER NOT NULL DEFAULT 0,
+        preferred_currency TEXT,
         created_at TEXT NOT NULL
       );
 
@@ -233,14 +296,23 @@ export class SqliteDatabasePersistence {
         phone TEXT PRIMARY KEY
       );
     `);
+    try {
+      conn.exec(`ALTER TABLE users ADD COLUMN preferred_currency TEXT;`);
+    } catch {
+      // Column already exists on initialized databases
+    }
   }
 
   isPersistent(): boolean {
-    return this.sqlite !== null;
+    return this.sqlite !== null || this.workspaceBackupPath !== null;
   }
 
   getDbPath(): string | null {
     return this.resolvedPath;
+  }
+
+  getWorkspaceBackupPath(): string | null {
+    return this.workspaceBackupPath;
   }
 
   getLastSavedAt(): string | null {
@@ -266,7 +338,7 @@ export class SqliteDatabasePersistence {
     const users = (
       this.sqlite
         .prepare(
-          `SELECT telegram_id, account_id, username, first_name, balance, referred_by, is_banned, created_at FROM users`
+          `SELECT telegram_id, account_id, username, first_name, balance, referred_by, is_banned, preferred_currency, created_at FROM users`
         )
         .all() as Array<{
         telegram_id: number;
@@ -276,6 +348,7 @@ export class SqliteDatabasePersistence {
         balance: number;
         referred_by: number | null;
         is_banned: number;
+        preferred_currency?: string | null;
         created_at: string;
       }>
     ).map((u) => ({
@@ -286,6 +359,7 @@ export class SqliteDatabasePersistence {
       balance: u.balance,
       referred_by: u.referred_by ?? null,
       is_banned: Boolean(u.is_banned),
+      preferred_currency: u.preferred_currency ?? null,
       created_at: u.created_at,
     }));
 
@@ -517,6 +591,7 @@ export class SqliteDatabasePersistence {
     );
 
     const lastSavedAt = meta.get('last_saved_at') || new Date().toISOString();
+    const botButtonsClearedIntentionally = meta.get('bot_buttons_cleared_intentionally') === '1';
     this.lastSavedAt = lastSavedAt;
 
     if (!defaultSystemButtons) return null;
@@ -537,14 +612,106 @@ export class SqliteDatabasePersistence {
       defaultSystemButtons,
       deferredCancels,
       rejectedPhones,
+      botButtonsClearedIntentionally,
       counters,
       lastSavedAt,
     };
   }
 
+  loadWorkspaceBackup(): WorkspaceConfigBackup | null {
+    if (!this.workspaceBackupPath || !fs.existsSync(this.workspaceBackupPath)) return null;
+    try {
+      const raw = fs.readFileSync(this.workspaceBackupPath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<WorkspaceConfigBackup> | null;
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.botButtons)) {
+        return null;
+      }
+      return {
+        version: typeof parsed.version === 'number' ? parsed.version : 1,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+        botButtonsClearedIntentionally: Boolean(parsed.botButtonsClearedIntentionally),
+        botButtons: Array.isArray(parsed.botButtons) ? parsed.botButtons : [],
+        categories: Array.isArray(parsed.categories) ? parsed.categories : [],
+        services: Array.isArray(parsed.services) ? parsed.services : [],
+        botCommands: Array.isArray(parsed.botCommands) ? parsed.botCommands : [],
+        defaultSystemButtons: parsed.defaultSystemButtons as DefaultSystemButtonsConfig,
+        providerOverrides: Array.isArray(parsed.providerOverrides) ? parsed.providerOverrides : [],
+        requiredChannels: Array.isArray(parsed.requiredChannels) ? parsed.requiredChannels : [],
+        paymentMethods:
+          parsed.paymentMethods && typeof parsed.paymentMethods === 'object'
+            ? parsed.paymentMethods
+            : {},
+        settings: Array.isArray(parsed.settings)
+          ? parsed.settings.filter(
+              (entry): entry is [string, string] =>
+                Array.isArray(entry) &&
+                entry.length === 2 &&
+                typeof entry[0] === 'string' &&
+                typeof entry[1] === 'string' &&
+                !isSensitiveSettingKey(entry[0])
+            )
+          : [],
+        counters: {
+          nextCategoryId: Number(parsed.counters?.nextCategoryId) || 1,
+          nextServiceId: Number(parsed.counters?.nextServiceId) || 1,
+          nextBotButtonId: Number(parsed.counters?.nextBotButtonId) || 1,
+          nextBotCommandId: Number(parsed.counters?.nextBotCommandId) || 1,
+          nextChannelId: Number(parsed.counters?.nextChannelId) || 1,
+        },
+      };
+    } catch (err) {
+      console.warn(
+        `[WorkspaceSnapshot] Could not read ${this.workspaceBackupPath}:`,
+        err instanceof Error ? err.message : err
+      );
+      return null;
+    }
+  }
+
+  saveWorkspaceBackup(
+    snapshot: Omit<PersistedDatabaseSnapshot, 'lastSavedAt'>,
+    savedAt = new Date().toISOString()
+  ): void {
+    if (!this.workspaceBackupPath) return;
+    const backup: WorkspaceConfigBackup = {
+      version: 1,
+      updatedAt: savedAt,
+      botButtonsClearedIntentionally: Boolean(snapshot.botButtonsClearedIntentionally),
+      botButtons: snapshot.botButtons,
+      categories: snapshot.categories,
+      services: snapshot.services,
+      botCommands: snapshot.botCommands,
+      defaultSystemButtons: snapshot.defaultSystemButtons,
+      providerOverrides: snapshot.providerOverrides,
+      requiredChannels: snapshot.requiredChannels,
+      paymentMethods: snapshot.paymentMethods,
+      settings: snapshot.settings.filter(([key]) => !isSensitiveSettingKey(key)),
+      counters: {
+        nextCategoryId: snapshot.counters.nextCategoryId,
+        nextServiceId: snapshot.counters.nextServiceId,
+        nextBotButtonId: snapshot.counters.nextBotButtonId,
+        nextBotCommandId: snapshot.counters.nextBotCommandId,
+        nextChannelId: snapshot.counters.nextChannelId,
+      },
+    };
+    try {
+      const dir = path.dirname(this.workspaceBackupPath);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmpFile = `${this.workspaceBackupPath}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(backup, null, 2), 'utf8');
+      fs.renameSync(tmpFile, this.workspaceBackupPath);
+    } catch (err) {
+      console.warn(
+        `[WorkspaceSnapshot] Could not save ${this.workspaceBackupPath}:`,
+        err instanceof Error ? err.message : err
+      );
+    }
+  }
+
   saveSnapshot(snapshot: Omit<PersistedDatabaseSnapshot, 'lastSavedAt'>): string {
     const savedAt = new Date().toISOString();
     this.lastSavedAt = savedAt;
+    this.saveWorkspaceBackup(snapshot, savedAt);
     if (!this.sqlite) return savedAt;
 
     const conn = this.sqlite;
@@ -568,7 +735,7 @@ export class SqliteDatabasePersistence {
       `);
 
       const insertUser = conn.prepare(
-        `INSERT INTO users (telegram_id, account_id, username, first_name, balance, referred_by, is_banned, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO users (telegram_id, account_id, username, first_name, balance, referred_by, is_banned, preferred_currency, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const u of snapshot.users) {
         insertUser.run(
@@ -579,6 +746,7 @@ export class SqliteDatabasePersistence {
           u.balance,
           u.referred_by ?? null,
           u.is_banned ? 1 : 0,
+          u.preferred_currency ?? null,
           u.created_at
         );
       }
@@ -717,6 +885,10 @@ export class SqliteDatabasePersistence {
       upsertMeta.run('schema_initialized', '1');
       upsertMeta.run('counters_json', JSON.stringify(snapshot.counters));
       upsertMeta.run('default_system_buttons_json', JSON.stringify(snapshot.defaultSystemButtons));
+      upsertMeta.run(
+        'bot_buttons_cleared_intentionally',
+        snapshot.botButtonsClearedIntentionally ? '1' : '0'
+      );
       upsertMeta.run('last_saved_at', savedAt);
 
       conn.exec('COMMIT;');

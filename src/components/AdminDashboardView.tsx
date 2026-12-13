@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Ban,
   Check,
+  Coins,
   CreditCard,
   Eye,
   EyeOff,
@@ -35,6 +36,7 @@ import BotBuilderStudio from './BotBuilderStudio';
 import { BotButtonsManager } from './BotButtonsManager';
 import BotCommandsManager from './BotCommandsManager';
 import BotStepByStepBuilder from './BotStepByStepBuilder';
+import CurrencyManager from './CurrencyManager';
 import DefaultBotButtonsManager from './DefaultBotButtonsManager';
 import MultiProviderCatalogView from './MultiProviderCatalogView';
 import ProviderHubSection from './ProviderHubSection';
@@ -53,6 +55,7 @@ export type AdminTab =
   | 'deposits'
   | 'users'
   | 'texts'
+  | 'currencies'
   | 'channels'
   | 'providers';
 
@@ -110,6 +113,10 @@ const TAB_META: Record<AdminTab, { title: string; subtitle: string }> = {
   texts: {
     title: 'الرسائل العامة وطرق الدفع',
     subtitle: 'تعديل الرسالة الترحيبية ونصوص البوت العامة وتفاصيل وسائل الشحن.',
+  },
+  currencies: {
+    title: 'العملات وأسعار الصرف',
+    subtitle: 'إضافة وتعديل عملات البوت (دولار، سعودي، يمني شمال/جنوب...) وأسعار الصرف للعملاء.',
   },
   channels: {
     title: 'القنوات الإجبارية والإذاعة',
@@ -339,6 +346,12 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
       items: [
         { id: 'users', label: 'المستخدمون والأرصدة', icon: Users, badge: overview.users.length },
         { id: 'texts', label: 'الرسائل وطرق الدفع', icon: MessageSquareText },
+        {
+          id: 'currencies',
+          label: 'العملات وأسعار الصرف',
+          icon: Coins,
+          badge: (overview.currencies ?? []).filter((c) => c.isActive).length,
+        },
         { id: 'channels', label: 'القنوات والإذاعة', icon: Megaphone },
         { id: 'providers', label: 'مزودو الـ API', icon: Plug },
       ],
@@ -1737,6 +1750,16 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
               ))}
             </div>
           </div>
+        )}
+
+        {/* TAB: CURRENCIES */}
+        {tab === 'currencies' && (
+          <CurrencyManager
+            currencies={overview.currencies ?? []}
+            botButtons={overview.botButtons ?? []}
+            onRefresh={syncAll}
+            onNotify={onNotify}
+          />
         )}
 
         {/* TAB: CHANNELS & BROADCAST */}

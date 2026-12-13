@@ -25,6 +25,7 @@ export function registerAdminCoreRoutes(app: Express): void {
       botButtons: db.getBotButtons(true),
       defaultSystemButtons: db.getDefaultSystemButtonsConfig(),
       botCommands: db.getBotCommands(true),
+      currencies: db.getCurrencies(true),
       broadcastLogs: db.getBroadcastLogs(),
       bot: telegramBot.getStatus(),
       providers: {
@@ -49,6 +50,7 @@ export function registerAdminCoreRoutes(app: Express): void {
       botButtons: db.getBotButtons(true),
       botCommands: db.getBotCommands(true),
       defaultSystemButtons: db.getDefaultSystemButtonsConfig(),
+      currencies: db.getCurrencies(true),
       settings: db.getAllSettings(),
     });
   });
@@ -448,5 +450,92 @@ export function registerAdminCoreRoutes(app: Express): void {
     const delivery = await telegramBot.sendBroadcast(cleanMsg);
     const log = db.addBroadcastLog(cleanMsg);
     res.status(201).json({ log, delivery });
+  });
+
+  // ---- Multi-Currency & Exchange Rates ----
+  app.get('/api/admin/currencies', requireAdminAuth, (_req, res) => {
+    res.json({
+      currencies: db.getCurrencies(true),
+      defaultCurrency: db.getDefaultCurrency(),
+    });
+  });
+
+  app.post('/api/admin/currencies', requireAdminAuth, (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const result = db.upsertCurrency({
+      code: String(body.code ?? ''),
+      name: typeof body.name === 'string' ? body.name : undefined,
+      symbol: typeof body.symbol === 'string' ? body.symbol : undefined,
+      buttonLabel: typeof body.buttonLabel === 'string' ? body.buttonLabel : undefined,
+      ratePerUsd: body.ratePerUsd !== undefined ? Number(body.ratePerUsd) : undefined,
+      decimals: body.decimals !== undefined ? Number(body.decimals) : undefined,
+      symbolPosition: body.symbolPosition === 'prefix' ? 'prefix' : 'suffix',
+      isActive: body.isActive !== undefined ? Boolean(body.isActive) : true,
+      isDefault: body.isDefault !== undefined ? Boolean(body.isDefault) : false,
+    });
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({
+      currency: result.currency,
+      currencies: result.currencies,
+      defaultCurrency: db.getDefaultCurrency(),
+    });
+  });
+
+  app.patch('/api/admin/currencies/:code', requireAdminAuth, (req, res) => {
+    const code = String(req.params.code ?? '');
+    const existing = db.getCurrencyByCode(code);
+    if (!existing) {
+      res.status(404).json({ error: 'العملة غير موجودة.' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const result = db.upsertCurrency({
+      code: existing.code,
+      name: body.name !== undefined ? String(body.name) : existing.name,
+      symbol: body.symbol !== undefined ? String(body.symbol) : existing.symbol,
+      buttonLabel: body.buttonLabel !== undefined ? String(body.buttonLabel) : existing.buttonLabel,
+      ratePerUsd: body.ratePerUsd !== undefined ? Number(body.ratePerUsd) : existing.ratePerUsd,
+      decimals: body.decimals !== undefined ? Number(body.decimals) : existing.decimals,
+      symbolPosition:
+        body.symbolPosition === 'prefix' || body.symbolPosition === 'suffix'
+          ? body.symbolPosition
+          : existing.symbolPosition,
+      isActive: body.isActive !== undefined ? Boolean(body.isActive) : existing.isActive,
+      isDefault: body.isDefault !== undefined ? Boolean(body.isDefault) : existing.isDefault,
+    });
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({
+      currency: result.currency,
+      currencies: result.currencies,
+      defaultCurrency: db.getDefaultCurrency(),
+    });
+  });
+
+  app.delete('/api/admin/currencies/:code', requireAdminAuth, (req, res) => {
+    const result = db.deleteCurrency(String(req.params.code ?? ''));
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      currencies: result.currencies,
+      defaultCurrency: db.getDefaultCurrency(),
+    });
+  });
+
+  app.post('/api/admin/currencies/reset', requireAdminAuth, (_req, res) => {
+    const currencies = db.resetDefaultCurrencies();
+    res.json({
+      ok: true,
+      currencies,
+      defaultCurrency: db.getDefaultCurrency(),
+    });
   });
 }

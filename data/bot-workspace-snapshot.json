@@ -1,0 +1,1025 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-13T22:29:58.810Z",
+  "botButtonsClearedIntentionally": false,
+  "botButtons": [
+    {
+      "id": 1,
+      "label": "بداء طلبية رشق جديدة 🏪",
+      "target_type": "submenu",
+      "target_value": "قم بزيادة متابعين حساباتك من هنا 🙋🏻‍♂\n\n🤖︙إختر مايناسبك من الأسفل ، كل قسم يحتوي على عدة خدمات ( متابعين 👥 - مشاهدات 👁 - لايكات 👍 ) وخدمات أخرى 🔥.",
+      "reply_message": "قم بزيادة متابعين حساباتك من هنا 🙋🏻‍♂\n\n🤖︙إختر مايناسبك من الأسفل ، كل قسم يحتوي على عدة خدمات ( متابعين 👥 - مشاهدات 👁 - لايكات 👍 ) وخدمات أخرى 🔥.",
+      "parent_button_id": null,
+      "row_width": "full",
+      "sort_order": 10,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:20:58.209Z"
+    },
+    {
+      "id": 2,
+      "label": "ارقام وهميه واتساب",
+      "target_type": "submenu",
+      "target_value": "اختر الدوله التي تناسبك",
+      "reply_message": "اختر الدوله التي تناسبك",
+      "parent_button_id": null,
+      "row_width": "half",
+      "sort_order": 20,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:22:23.239Z"
+    },
+    {
+      "id": 3,
+      "label": "📦 اشتراكات البرامج Ai",
+      "target_type": "submenu",
+      "target_value": "📦 اشتراكات البرامج\n\n✨ اختر البرنامج الذي تريد الاشتراك فيه:",
+      "reply_message": "📦 اشتراكات البرامج\n\n✨ اختر البرنامج الذي تريد الاشتراك فيه:",
+      "parent_button_id": null,
+      "row_width": "half",
+      "sort_order": 30,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:23:08.603Z"
+    },
+    {
+      "id": 4,
+      "label": "الألعاب والتطبيقات 🛒",
+      "target_type": "submenu",
+      "target_value": "🎮︙الألعاب والتطبيقات\n\n⚡️︙اشحن ألعابك وتطبيقاتك فورًا وبأفضل الأسعار\n✅︙جميع الخدمات تعمل تلقائيًا على مدار الساعة\n\n👇︙اختر القسم:",
+      "reply_message": "🎮︙الألعاب والتطبيقات\n\n⚡️︙اشحن ألعابك وتطبيقاتك فورًا وبأفضل الأسعار\n✅︙جميع الخدمات تعمل تلقائيًا على مدار الساعة\n\n👇︙اختر القسم:",
+      "parent_button_id": null,
+      "row_width": "half",
+      "sort_order": 40,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:24:04.008Z"
+    },
+    {
+      "id": 5,
+      "label": "جنوب أفريقيا (South Africa)",
+      "target_type": "service",
+      "target_value": "28",
+      "reply_message": "اهلا  {user_name}\n\nالخدمه: {service_name}\n\nالسعر:  {price}",
+      "parent_button_id": 2,
+      "row_width": "full",
+      "sort_order": 50,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:27:28.604Z"
+    },
+    {
+      "id": 6,
+      "label": "Syria 🇸🇾 سوريا",
+      "target_type": "service",
+      "target_value": "29",
+      "reply_message": null,
+      "parent_button_id": 2,
+      "row_width": "full",
+      "sort_order": 60,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:28:21.772Z"
+    },
+    {
+      "id": 7,
+      "label": "الخدمات الأكثر طلباً 🔥",
+      "target_type": "submenu",
+      "target_value": "اختر الخدمة الأكثر طلباً من الأسفل:",
+      "reply_message": "اختر الخدمة الأكثر طلباً من الأسفل:",
+      "parent_button_id": 1,
+      "row_width": "full",
+      "sort_order": 70,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:29:37.825Z"
+    },
+    {
+      "id": 8,
+      "label": "✈️ تيليجرام Telegram",
+      "target_type": "submenu",
+      "target_value": "اختر خدمة تيليجرام المطلوبة (متابعين - مشاهدات - تفاعلات):",
+      "reply_message": "اختر خدمة تيليجرام المطلوبة (متابعين - مشاهدات - تفاعلات):",
+      "parent_button_id": 1,
+      "row_width": "full",
+      "sort_order": 80,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:29:37.831Z"
+    },
+    {
+      "id": 9,
+      "label": "💬 واتس أب Whatsapp",
+      "target_type": "submenu",
+      "target_value": "اختر خدمة واتساب المطلوبة من الأسفل:",
+      "reply_message": "اختر خدمة واتساب المطلوبة من الأسفل:",
+      "parent_button_id": 1,
+      "row_width": "full",
+      "sort_order": 90,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:29:37.834Z"
+    },
+    {
+      "id": 10,
+      "label": "📸 إنستقرام Instagram",
+      "target_type": "submenu",
+      "target_value": "اختر خدمة إنستقرام المطلوبة (متابعين - لايكات - مشاهدات):",
+      "reply_message": "اختر خدمة إنستقرام المطلوبة (متابعين - لايكات - مشاهدات):",
+      "parent_button_id": 1,
+      "row_width": "full",
+      "sort_order": 100,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:29:37.838Z"
+    },
+    {
+      "id": 11,
+      "label": "📘 فيسبوك Facebook",
+      "target_type": "submenu",
+      "target_value": "اختر خدمة فيسبوك المطلوبة من الأسفل:",
+      "reply_message": "اختر خدمة فيسبوك المطلوبة من الأسفل:",
+      "parent_button_id": 1,
+      "row_width": "full",
+      "sort_order": 110,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:29:37.841Z"
+    },
+    {
+      "id": 12,
+      "label": "▶️ يوتيوب YouTube",
+      "target_type": "submenu",
+      "target_value": "اختر خدمة يوتيوب المطلوبة (مشتركين - مشاهدات - لايكات):",
+      "reply_message": "اختر خدمة يوتيوب المطلوبة (مشتركين - مشاهدات - لايكات):",
+      "parent_button_id": 1,
+      "row_width": "full",
+      "sort_order": 120,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:29:37.845Z"
+    },
+    {
+      "id": 13,
+      "label": "🎵 تيك توك TikTok",
+      "target_type": "submenu",
+      "target_value": "اختر خدمة تيك توك المطلوبة (متابعين - مشاهدات - لايكات):",
+      "reply_message": "اختر خدمة تيك توك المطلوبة (متابعين - مشاهدات - لايكات):",
+      "parent_button_id": 1,
+      "row_width": "full",
+      "sort_order": 130,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:29:37.849Z"
+    },
+    {
+      "id": 14,
+      "label": "🧵 ثريدز Threads",
+      "target_type": "submenu",
+      "target_value": "اختر خدمة ثريدز المطلوبة من الأسفل:",
+      "reply_message": "اختر خدمة ثريدز المطلوبة من الأسفل:",
+      "parent_button_id": 1,
+      "row_width": "full",
+      "sort_order": 140,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:29:37.852Z"
+    },
+    {
+      "id": 15,
+      "label": "👻 سناب شات Snapchat",
+      "target_type": "submenu",
+      "target_value": "اختر خدمة سناب شات المطلوبة من الأسفل:",
+      "reply_message": "اختر خدمة سناب شات المطلوبة من الأسفل:",
+      "parent_button_id": 1,
+      "row_width": "full",
+      "sort_order": 150,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:29:37.855Z"
+    },
+    {
+      "id": 16,
+      "label": "🐦 تويتر Twitter (اكس X)",
+      "target_type": "submenu",
+      "target_value": "اختر خدمة تويتر / إكس المطلوبة من الأسفل:",
+      "reply_message": "اختر خدمة تويتر / إكس المطلوبة من الأسفل:",
+      "parent_button_id": 1,
+      "row_width": "full",
+      "sort_order": 160,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:29:37.860Z"
+    },
+    {
+      "id": 17,
+      "label": "🟩 كيك Kick",
+      "target_type": "submenu",
+      "target_value": "اختر خدمة منصة كيك المطلوبة من الأسفل:",
+      "reply_message": "اختر خدمة منصة كيك المطلوبة من الأسفل:",
+      "parent_button_id": 1,
+      "row_width": "full",
+      "sort_order": 170,
+      "is_active": true,
+      "is_system": false,
+      "created_at": "2026-12-13T22:29:37.863Z"
+    }
+  ],
+  "categories": [
+    {
+      "id": 1,
+      "name": "أرقام واتساب وتفعيل SMS",
+      "icon": "📱",
+      "description": "أرقام افتراضية فورية لاستقبال أكواد التفعيل لواتساب وتليجرام ومختلف التطبيقات.",
+      "is_active": true
+    },
+    {
+      "id": 2,
+      "name": "حسابات تليجرام جاهزة (Session/Tdata)",
+      "icon": "✈️",
+      "description": "حسابات تليجرام جاهزة ونظيفة مفعّلة بأرقام دولية مع تسليم سريع.",
+      "is_active": true
+    },
+    {
+      "id": 3,
+      "name": "خدمات إنستغرام (متابعين ولايكات)",
+      "icon": "📷",
+      "description": "زيادة متابعين ولايكات ومشاهدات إنستغرام بجودة عالية وتنفيذ تلقائي سريع.",
+      "is_active": true
+    },
+    {
+      "id": 4,
+      "name": "خدمات تيك توك (مشاهدات ومتابعين)",
+      "icon": "🎵",
+      "description": "تعزيز حسابات ومقاطع تيك توك بمتابعين ومشاهدات فائقة السرعة.",
+      "is_active": true
+    },
+    {
+      "id": 5,
+      "name": "خدمات تيليجرام (أعضاء ومشاهدات)",
+      "icon": "📢",
+      "description": "تزويد القنوات والمجموعات بأعضاء ومشاهدات ثابتة وبأفضل الأسعار.",
+      "is_active": true
+    },
+    {
+      "id": 6,
+      "name": "شحن ألعاب (شدات ببجي وفري فاير)",
+      "icon": "🎮",
+      "description": "شحن شدات ببجي موبايل وجواهر الألعاب بشكل رسمي وفوري عبر الـ ID.",
+      "is_active": true
+    },
+    {
+      "id": 7,
+      "name": "أرقام Non-VoIP وحسابات عالمية",
+      "icon": "🛡️",
+      "description": "أرقام شرائح حقيقية عالية القبول لتفعيل ChatGPT، PayPal، Google، و Discord عبر SMSPool و GrizzlySMS.",
+      "is_active": true
+    },
+    {
+      "id": 8,
+      "name": "أرقام اقتصادية وتفعيل سريع",
+      "icon": "⚡",
+      "description": "أرقام افتراضية بأسعار اقتصادية وتوفر فوري عبر 5sim و Vak-SMS لمختلف التطبيقات العالمية.",
+      "is_active": true
+    },
+    {
+      "id": 9,
+      "name": "خدمات يوتيوب ومنصة X (تويتر)",
+      "icon": "🎬",
+      "description": "مشاهدات ومشتركين يوتيوب ومتابعين وتفاعل منصة X بجودة وكالات وثبات عالٍ عبر Peakerr و SMMKings.",
+      "is_active": true
+    },
+    {
+      "id": 10,
+      "name": "خدمات فيسبوك وسناب شات والجملة",
+      "icon": "🌐",
+      "description": "باقات جملة اقتصادية لمتابعين ولايكات فيسبوك ومشاهدات سناب شات وريلز إنستغرام عبر BulkFollows و Peakerr.",
+      "is_active": true
+    }
+  ],
+  "services": [
+    {
+      "id": 1,
+      "category_id": 1,
+      "name": "رقم واتساب أمريكي (+1) مع كود تفعيل فوري",
+      "description": "رقم مؤقت لاستلام كود واتساب لمرة واحدة",
+      "reply_message": null,
+      "price": 0.5,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "sms",
+      "api_service_id": "wa:187",
+      "provider_name": "Hero-SMS",
+      "is_active": true
+    },
+    {
+      "id": 2,
+      "category_id": 1,
+      "name": "رقم تليجرام بريطاني (+44) كود فوري",
+      "description": "رقم مؤقت لاستلام كود تليجرام لمرة واحدة",
+      "reply_message": null,
+      "price": 0.75,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "sms",
+      "api_service_id": "tg:16",
+      "provider_name": "Hero-SMS",
+      "is_active": true
+    },
+    {
+      "id": 3,
+      "category_id": 1,
+      "name": "رقم واتساب روسي (+7) جاهز",
+      "description": "رقم وهمي مخصص لواتساب",
+      "reply_message": null,
+      "price": 0.6,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "sms",
+      "api_service_id": "wa:0",
+      "provider_name": "Hero-SMS",
+      "is_active": true
+    },
+    {
+      "id": 4,
+      "category_id": 2,
+      "name": "حساب تليجرام عمر شهر مع ملف Session",
+      "description": "حساب جاهز ونظيف مفعل برقم دولي",
+      "reply_message": null,
+      "price": 1.2,
+      "min_amount": 1,
+      "max_amount": 10,
+      "api_type": "manual",
+      "api_service_id": null,
+      "provider_name": "تنفيذ مباشر",
+      "is_active": true
+    },
+    {
+      "id": 5,
+      "category_id": 3,
+      "name": "متابعين إنستغرام مكس [ضمان 30 يوم]",
+      "description": "سرعة 10K باليوم - حقيقي مكس",
+      "reply_message": null,
+      "price": 0.8,
+      "min_amount": 100,
+      "max_amount": 50000,
+      "api_type": "smm",
+      "api_service_id": "auto:instagram followers",
+      "provider_name": "JustAnotherPanel",
+      "is_active": true
+    },
+    {
+      "id": 6,
+      "category_id": 3,
+      "name": "لايكات إنستغرام فورية [سريعة جداً]",
+      "description": "تبدأ فوراً بدون كلمة سر",
+      "reply_message": null,
+      "price": 0.2,
+      "min_amount": 50,
+      "max_amount": 20000,
+      "api_type": "smm",
+      "api_service_id": "auto:instagram likes",
+      "provider_name": "JustAnotherPanel",
+      "is_active": true
+    },
+    {
+      "id": 7,
+      "category_id": 4,
+      "name": "مشاهدات تيك توك فائقة السرعة [مليون مشاهدة]",
+      "description": "السرعة: مليون خلال ساعة",
+      "reply_message": null,
+      "price": 0.05,
+      "min_amount": 1000,
+      "max_amount": 1000000,
+      "api_type": "smm",
+      "api_service_id": "auto:tiktok views",
+      "provider_name": "JustAnotherPanel",
+      "is_active": true
+    },
+    {
+      "id": 8,
+      "category_id": 4,
+      "name": "متابعين تيك توك حقيقيين",
+      "description": "متابعين بجودة عالية مع ضمان",
+      "reply_message": null,
+      "price": 1.5,
+      "min_amount": 100,
+      "max_amount": 20000,
+      "api_type": "smm",
+      "api_service_id": "auto:tiktok followers",
+      "provider_name": "JustAnotherPanel",
+      "is_active": true
+    },
+    {
+      "id": 9,
+      "category_id": 5,
+      "name": "أعضاء قنوات ومجموعات تليجرام [ثابتين]",
+      "description": "إضافة سريعة وأعضاء حسابات حقيقية",
+      "reply_message": null,
+      "price": 0.9,
+      "min_amount": 100,
+      "max_amount": 25000,
+      "api_type": "smm",
+      "api_service_id": "auto:telegram members",
+      "provider_name": "JustAnotherPanel",
+      "is_active": true
+    },
+    {
+      "id": 10,
+      "category_id": 6,
+      "name": "شحن 60 شدة ببجي موبايل (UC)",
+      "description": "الشحن فوري عبر الـ ID الرسمي",
+      "reply_message": null,
+      "price": 0.95,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "manual",
+      "api_service_id": null,
+      "provider_name": "تنفيذ مباشر",
+      "is_active": true
+    },
+    {
+      "id": 11,
+      "category_id": 6,
+      "name": "شحن 325 شدة ببجي موبايل (UC)",
+      "description": "الشحن فوري عبر الـ ID الرسمي",
+      "reply_message": null,
+      "price": 4.8,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "manual",
+      "api_service_id": null,
+      "provider_name": "تنفيذ مباشر",
+      "is_active": true
+    },
+    {
+      "id": 12,
+      "category_id": 7,
+      "name": "رقم أمريكي Non-VoIP لتفعيل ChatGPT / OpenAI",
+      "description": "شريحة أمريكية حقيقية (SMSPool) بنسبة نجاح عالية لتفعيل OpenAI",
+      "reply_message": null,
+      "price": 1.45,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "sms",
+      "api_service_id": "openai:1",
+      "provider_name": "SMSPool",
+      "is_active": true
+    },
+    {
+      "id": 13,
+      "category_id": 7,
+      "name": "رقم أمريكي Non-VoIP لتفعيل PayPal والبنوك",
+      "description": "رقم شريحة أمريكية موثوقة (SMSPool) مخصص للخدمات المالية وPayPal",
+      "reply_message": null,
+      "price": 2.1,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "sms",
+      "api_service_id": "paypal:1",
+      "provider_name": "SMSPool",
+      "is_active": true
+    },
+    {
+      "id": 14,
+      "category_id": 7,
+      "name": "رقم ألماني (+49) لتفعيل Google / Gmail",
+      "description": "تفعيل فوري لحسابات جوجل ويوتيوب (GrizzlySMS) مع استبدال سريع",
+      "reply_message": null,
+      "price": 0.95,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "sms",
+      "api_service_id": "go:43",
+      "provider_name": "GrizzlySMS",
+      "is_active": true
+    },
+    {
+      "id": 15,
+      "category_id": 7,
+      "name": "رقم بريطاني (+44) لتفعيل Discord ومنصة X",
+      "description": "رقم بريطاني مستقر (GrizzlySMS) لاستقبال أكواد Discord وX فوراً",
+      "reply_message": null,
+      "price": 0.85,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "sms",
+      "api_service_id": "ds:16",
+      "provider_name": "GrizzlySMS",
+      "is_active": true
+    },
+    {
+      "id": 16,
+      "category_id": 8,
+      "name": "رقم كندي (+1) لتفعيل واتساب وتليجرام",
+      "description": "توفر كبير ووصول سريع للكود عبر مزود 5sim لأكثر من 180 دولة",
+      "reply_message": null,
+      "price": 0.65,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "sms",
+      "api_service_id": "whatsapp:canada",
+      "provider_name": "5sim",
+      "is_active": true
+    },
+    {
+      "id": 17,
+      "category_id": 8,
+      "name": "رقم هولندي (+31) لتفعيل سناب شات وإنستغرام",
+      "description": "رقم أوروبي نظيف وسريع عبر 5sim لتفعيل سناب شات وإنستغرام",
+      "reply_message": null,
+      "price": 0.55,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "sms",
+      "api_service_id": "snapchat:netherlands",
+      "provider_name": "5sim",
+      "is_active": true
+    },
+    {
+      "id": 18,
+      "category_id": 8,
+      "name": "رقم اقتصادي لتفعيل تيك توك وفيسبوك",
+      "description": "خيار اقتصادي فوري عبر Vak-SMS لإنشاء وتفعيل حسابات تيك توك وفيسبوك",
+      "reply_message": null,
+      "price": 0.35,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "sms",
+      "api_service_id": "tk:ru",
+      "provider_name": "Vak-SMS",
+      "is_active": true
+    },
+    {
+      "id": 19,
+      "category_id": 8,
+      "name": "رقم إندونيسي (+62) اقتصادي لتفعيل واتساب",
+      "description": "أرخص رقم متاح لتفعيل واتساب فوراً عبر Vak-SMS مع استرداد تلقائي",
+      "reply_message": null,
+      "price": 0.3,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "sms",
+      "api_service_id": "wa:id",
+      "provider_name": "Vak-SMS",
+      "is_active": true
+    },
+    {
+      "id": 20,
+      "category_id": 9,
+      "name": "مشاهدات يوتيوب حقيقية سريعة [ضمان عدم نقص]",
+      "description": "مشاهدات عالية الاحتفاظ مع تعويض تلقائي لمدة 30 يوماً عبر Peakerr",
+      "reply_message": null,
+      "price": 1.35,
+      "min_amount": 100,
+      "max_amount": 100000,
+      "api_type": "smm",
+      "api_service_id": "auto:youtube views",
+      "provider_name": "Peakerr",
+      "is_active": true
+    },
+    {
+      "id": 21,
+      "category_id": 9,
+      "name": "مشتركين قناة يوتيوب ثابتين [جودة وكالات]",
+      "description": "مشتركين حقيقيين بثبات مرتفع ومناسب لتفعيل الربح عبر SMMKings",
+      "reply_message": null,
+      "price": 6.5,
+      "min_amount": 50,
+      "max_amount": 10000,
+      "api_type": "smm",
+      "api_service_id": "auto:youtube subscribers",
+      "provider_name": "SMMKings",
+      "is_active": true
+    },
+    {
+      "id": 22,
+      "category_id": 9,
+      "name": "متابعين منصة X (تويتر) حقيقيين مكس",
+      "description": "زيادة متابعين منصة X بتسليم تدريجي آمن عبر Peakerr",
+      "reply_message": null,
+      "price": 2.4,
+      "min_amount": 100,
+      "max_amount": 50000,
+      "api_type": "smm",
+      "api_service_id": "auto:twitter followers",
+      "provider_name": "Peakerr",
+      "is_active": true
+    },
+    {
+      "id": 23,
+      "category_id": 9,
+      "name": "لايكات وإعادة تغريد X فورية",
+      "description": "تعزيز تفاعل التغريدات فوراً وبجودة عالية عبر SMMKings",
+      "reply_message": null,
+      "price": 0.9,
+      "min_amount": 50,
+      "max_amount": 25000,
+      "api_type": "smm",
+      "api_service_id": "auto:twitter likes",
+      "provider_name": "SMMKings",
+      "is_active": true
+    },
+    {
+      "id": 24,
+      "category_id": 10,
+      "name": "متابعين صفحات فيسبوك [جملة اقتصادية]",
+      "description": "أسعار جملة منافسة لمتابعين صفحات وحسابات فيسبوك عبر BulkFollows",
+      "reply_message": null,
+      "price": 1.1,
+      "min_amount": 100,
+      "max_amount": 100000,
+      "api_type": "smm",
+      "api_service_id": "auto:facebook followers",
+      "provider_name": "BulkFollows",
+      "is_active": true
+    },
+    {
+      "id": 25,
+      "category_id": 10,
+      "name": "لايكات وتفاعل منشورات فيسبوك سريع",
+      "description": "تفاعل فوري على منشورات وصور فيسبوك بأسعار جملة عبر BulkFollows",
+      "reply_message": null,
+      "price": 0.45,
+      "min_amount": 100,
+      "max_amount": 50000,
+      "api_type": "smm",
+      "api_service_id": "auto:facebook likes",
+      "provider_name": "BulkFollows",
+      "is_active": true
+    },
+    {
+      "id": 26,
+      "category_id": 10,
+      "name": "مشاهدات قصص وأضواء سناب شات فورية",
+      "description": "رفع مشاهدات سناب شات سبوتلايت والقصص بسرعة عالية عبر Peakerr",
+      "reply_message": null,
+      "price": 1.2,
+      "min_amount": 500,
+      "max_amount": 100000,
+      "api_type": "smm",
+      "api_service_id": "auto:snapchat",
+      "provider_name": "Peakerr",
+      "is_active": true
+    },
+    {
+      "id": 27,
+      "category_id": 10,
+      "name": "باقة مشاهدات ولايكات ريلز إنستغرام [جملة]",
+      "description": "باقة اقتصادية لتصدر الإكسبلور ورفع مشاهدات الريلز عبر BulkFollows",
+      "reply_message": null,
+      "price": 0.35,
+      "min_amount": 500,
+      "max_amount": 250000,
+      "api_type": "smm",
+      "api_service_id": "auto:instagram reels views",
+      "provider_name": "BulkFollows",
+      "is_active": true
+    },
+    {
+      "id": 28,
+      "category_id": 0,
+      "name": "جنوب أفريقيا (South Africa)",
+      "description": "تنفيذ تلقائي فوري",
+      "reply_message": "اهلا  {user_name}\n\nالخدمه: {service_name}\n\nالسعر:  {price}",
+      "price": 0.5,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "sms",
+      "api_service_id": "wa:31",
+      "provider_name": "Hero-SMS",
+      "is_active": true
+    },
+    {
+      "id": 29,
+      "category_id": 0,
+      "name": "Syria 🇸🇾 سوريا",
+      "description": "تنفيذ تلقائي فوري",
+      "reply_message": null,
+      "price": 0.5,
+      "min_amount": 1,
+      "max_amount": 1,
+      "api_type": "sms",
+      "api_service_id": "Wa:110",
+      "provider_name": "Hero-SMS",
+      "is_active": true
+    }
+  ],
+  "botCommands": [
+    {
+      "id": 1,
+      "command": "start",
+      "description": "تشغيل البوت وعرض القائمة الرئيسية",
+      "action_type": "builtin",
+      "action_value": "main_menu",
+      "reply_message": null,
+      "scope": "public",
+      "sort_order": 10,
+      "is_active": true,
+      "is_system": true,
+      "created_at": "2026-12-13T21:51:40.076Z"
+    },
+    {
+      "id": 2,
+      "command": "services",
+      "description": "تصفح جميع الأقسام وخدمات الأرقام والسوشيال",
+      "action_type": "builtin",
+      "action_value": "categories_menu",
+      "reply_message": null,
+      "scope": "public",
+      "sort_order": 20,
+      "is_active": true,
+      "is_system": true,
+      "created_at": "2026-12-13T21:51:40.076Z"
+    },
+    {
+      "id": 3,
+      "command": "buy",
+      "description": "شراء رقم سريع عبر الأمر (/buy service_id country_id)",
+      "action_type": "builtin",
+      "action_value": "quick_buy",
+      "reply_message": null,
+      "scope": "public",
+      "sort_order": 30,
+      "is_active": true,
+      "is_system": true,
+      "created_at": "2026-12-13T21:51:40.076Z"
+    },
+    {
+      "id": 4,
+      "command": "orders",
+      "description": "عرض سجل طلباتك وحالة الأرقام والأكواد",
+      "action_type": "builtin",
+      "action_value": "my_orders",
+      "reply_message": null,
+      "scope": "public",
+      "sort_order": 40,
+      "is_active": true,
+      "is_system": true,
+      "created_at": "2026-12-13T21:51:40.076Z"
+    },
+    {
+      "id": 5,
+      "command": "wallet",
+      "description": "ملف الحساب ورصيد المحفظة المتوفر",
+      "action_type": "builtin",
+      "action_value": "my_profile",
+      "reply_message": null,
+      "scope": "public",
+      "sort_order": 50,
+      "is_active": true,
+      "is_system": true,
+      "created_at": "2026-12-13T21:51:40.076Z"
+    },
+    {
+      "id": 6,
+      "command": "deposit",
+      "description": "شحن رصيد المحفظة وطرق التحويل",
+      "action_type": "builtin",
+      "action_value": "deposit_menu",
+      "reply_message": null,
+      "scope": "public",
+      "sort_order": 60,
+      "is_active": true,
+      "is_system": true,
+      "created_at": "2026-12-13T21:51:40.076Z"
+    },
+    {
+      "id": 7,
+      "command": "providers",
+      "description": "استعراض المواقع والمزودين المرتبطين عبر API",
+      "action_type": "builtin",
+      "action_value": "all_api_providers",
+      "reply_message": null,
+      "scope": "public",
+      "sort_order": 70,
+      "is_active": true,
+      "is_system": true,
+      "created_at": "2026-12-13T21:51:40.076Z"
+    },
+    {
+      "id": 8,
+      "command": "referral",
+      "description": "رابط الدعوة ومكافآت الأصدقاء",
+      "action_type": "builtin",
+      "action_value": "my_referral",
+      "reply_message": null,
+      "scope": "public",
+      "sort_order": 80,
+      "is_active": true,
+      "is_system": true,
+      "created_at": "2026-12-13T21:51:40.076Z"
+    },
+    {
+      "id": 9,
+      "command": "support",
+      "description": "التواصل مع الدعم الفني وخدمة العملاء",
+      "action_type": "builtin",
+      "action_value": "contact_support",
+      "reply_message": null,
+      "scope": "public",
+      "sort_order": 90,
+      "is_active": true,
+      "is_system": true,
+      "created_at": "2026-12-13T21:51:40.076Z"
+    },
+    {
+      "id": 10,
+      "command": "help",
+      "description": "دليل استخدام البوت وجميع الأوامر المتاحة",
+      "action_type": "builtin",
+      "action_value": "help_menu",
+      "reply_message": null,
+      "scope": "public",
+      "sort_order": 100,
+      "is_active": true,
+      "is_system": true,
+      "created_at": "2026-12-13T21:51:40.076Z"
+    },
+    {
+      "id": 11,
+      "command": "cancel",
+      "description": "إلغاء العملية الجارية والعودة للبداية",
+      "action_type": "builtin",
+      "action_value": "cancel_action",
+      "reply_message": null,
+      "scope": "public",
+      "sort_order": 110,
+      "is_active": true,
+      "is_system": true,
+      "created_at": "2026-12-13T21:51:40.076Z"
+    },
+    {
+      "id": 12,
+      "command": "admin",
+      "description": "لوحة تحكم الإدارة داخل البوت (للمشرف فقط)",
+      "action_type": "builtin",
+      "action_value": "admin_panel",
+      "reply_message": null,
+      "scope": "admin",
+      "sort_order": 120,
+      "is_active": true,
+      "is_system": true,
+      "created_at": "2026-12-13T21:51:40.076Z"
+    }
+  ],
+  "defaultSystemButtons": {
+    "smsOrderButtons": [
+      {
+        "key": "check_code",
+        "label": "📩 استلام الكود",
+        "defaultLabel": "📩 استلام الكود",
+        "description": "فحص وصول كود التفعيل (OTP) للرقم المشتَرى",
+        "is_active": true
+      },
+      {
+        "key": "swap_number",
+        "label": "🔄 تغيير الرقم",
+        "defaultLabel": "🔄 تغيير الرقم",
+        "description": "استبدال الرقم يدوياً برقم جديد نظيف مجاناً",
+        "is_active": true
+      },
+      {
+        "key": "cancel_order",
+        "label": "❌ الغاء شراء الرقم",
+        "defaultLabel": "❌ الغاء شراء الرقم",
+        "description": "إلغاء الطلب فوراً واسترداد 100% من الرصيد للمحفظة",
+        "is_active": true
+      },
+      {
+        "key": "copy_number",
+        "label": "📋 نسخ الرقم",
+        "defaultLabel": "📋 نسخ الرقم",
+        "description": "عرض ونسخ رقم الهاتف سريعاً داخل المحادثة",
+        "is_active": true
+      },
+      {
+        "key": "back_home",
+        "label": "🔙 رجوع",
+        "defaultLabel": "🔙 رجوع",
+        "description": "العودة إلى القائمة الرئيسية للبوت",
+        "is_active": true
+      }
+    ],
+    "navButtons": [
+      {
+        "key": "back_main",
+        "label": "🔙 العودة للقائمة الرئيسية",
+        "defaultLabel": "🔙 العودة للقائمة الرئيسية",
+        "description": "زر الرجوع الافتراضي في جميع القوائم الفرعية",
+        "is_active": true
+      },
+      {
+        "key": "back_categories",
+        "label": "🔙 العودة للأقسام",
+        "defaultLabel": "🔙 العودة للأقسام",
+        "description": "زر الرجوع من داخل الخدمات إلى قائمة الأقسام",
+        "is_active": true
+      },
+      {
+        "key": "admin_panel",
+        "label": "⚙️ لوحة تحكم الإدارة (Admin)",
+        "defaultLabel": "⚙️ لوحة تحكم الإدارة (Admin)",
+        "description": "زر دخول الأدمن الظاهر أسفل القائمة الرئيسية للمشرف",
+        "is_active": true
+      }
+    ]
+  },
+  "providerOverrides": [],
+  "requiredChannels": [
+    {
+      "id": 1,
+      "channel_id": "-1006030566028",
+      "title": "قناة @numberservicbot الرسمية",
+      "invite_link": "https://t.me/numberservicbot",
+      "is_active": true
+    }
+  ],
+  "paymentMethods": {
+    "kuraimi": {
+      "title": "بنك الكريمي (حساب / محفظة مميز)",
+      "details": "رقم الحساب: 3001234567\nالاسم: خدمات نمبر برو\nالعملة: ريال يمني / ريال سعودي / دولار"
+    },
+    "jeeb": {
+      "title": "محفظة جيب / كاش",
+      "details": "رقم المحفظة: 777000111\nالاسم: خدمات نمبر"
+    },
+    "binance": {
+      "title": "Binance Pay / USDT (TRC20)",
+      "details": "Binance Pay ID: 1790537848\nأو شبكة USDT TRC20:\nTYDzsPxxxxxxSampleWalletAddressxxxxxx"
+    },
+    "asia_zain": {
+      "title": "آسيا سيل / زين كاش / فودافون كاش",
+      "details": "تواصل مع الإدارة أو أرسل كرت التعبئة مباشرة مع الإشعار"
+    }
+  },
+  "settings": [
+    [
+      "welcome_text",
+      "👋 أهلاً بك يا {name} في بوت خدمات نمبر برو! 🌟\n\n🆔 معرّف حسابك الخاص (ID): {id}\n💰 رصيدك المتوفر: ${balance}\n\nالمنصة الأولى المتكاملة لشراء وتفعيل الأرقام الافتراضية وخدمات السوشيال ميديا وشحن الألعاب."
+    ],
+    [
+      "channel_sub_text",
+      "⚠️ عذراً، يجب عليك الانضمام إلى القنوات والمجموعات التالية أولاً لاستخدام البوت!\n\n👇 يرجى الانضمام إلى الروابط أدناه ثم الضغط على زر «تحقق من الاشتراك»:"
+    ],
+    [
+      "deposit_text",
+      "💳 بوابة شحن الرصيد:\nاختر طريقة الدفع المناسبة لك لإظهار بيانات التحويل، ثم أرسل بيانات/إشعار التحويل لتأكيد الإيداع في محفظتك فوراً."
+    ],
+    [
+      "support_text",
+      "💬 الدعم الفني وخدمة العملاء:\nإذا واجهتك أي مشكلة في شحن الرصيد أو تنفيذ الطلبات، فريق الدعم متواجد لخدمتك على مدار الساعة.\nمعرف الأدمن: {admin_id}"
+    ],
+    [
+      "referral_text",
+      "👥 نظام الإحالة ومكافآت الأصدقاء:\nاحصل على ${reward} رصيد مجاني يُضاف لمحفظتك تلقائياً عن كل صديق ينضم عبر رابطك الخاص!\n\n🔗 رابط الدعوة: {link}"
+    ],
+    [
+      "referral_reward",
+      "0.05"
+    ],
+    [
+      "public_channel_id",
+      "-1006030566028"
+    ],
+    [
+      "provider_profit_margin",
+      "20"
+    ],
+    [
+      "categories_menu_text",
+      "🛍️ *الأقسام والخدمات المتوفرة:*\n━━━━━━━━━━━━━━━━━━\nاختر القسم أو المزود المباشر أدناه لاستعراض الخدمات والأسعار:"
+    ],
+    [
+      "show_herosms_section",
+      "1"
+    ],
+    [
+      "herosms_section_label",
+      "📱 جميع برمجيات Hero-SMS"
+    ],
+    [
+      "herosms_section_text",
+      "📱 *جميع برمجيات Hero-SMS المتوفرة*\nاختر البرنامج لعرض الدول والأسعار الفورية:"
+    ],
+    [
+      "show_jap_section",
+      "1"
+    ],
+    [
+      "jap_section_label",
+      "🚀 جميع خدمات JAP"
+    ],
+    [
+      "jap_section_text",
+      "🚀 *جميع خدمات JustAnotherPanel المباشرة*\nاختر القسم لعرض الخدمات المتاحة:"
+    ]
+  ],
+  "counters": {
+    "nextCategoryId": 11,
+    "nextServiceId": 30,
+    "nextBotButtonId": 18,
+    "nextBotCommandId": 13,
+    "nextChannelId": 2
+  }
+}

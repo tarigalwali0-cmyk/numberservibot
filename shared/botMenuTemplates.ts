@@ -1,3 +1,10 @@
+import {
+  DEFAULT_CURRENCIES,
+  formatCurrencyAmount,
+  formatCurrencyNumericValue,
+  type CurrencyConfig,
+} from './currencies.ts';
+
 export const DEFAULT_SUBMENU_PROMPT =
   'إختر مايناسبك من الأسفل ، كل قسم يحتوي على عدة خدمات ( متابعين 👤 - مشاهدات 👁️ - لايكات 👍 ) وخدمات أخرى 🔥.';
 
@@ -39,12 +46,14 @@ export const BUILTIN_BUTTON_LABELS: Record<string, string> = {
   my_profile: 'حسابي ومحفظتي',
   my_orders: 'طلباتي الأخيرة',
   my_referral: 'رابط الإحالة والأرباح',
+  currency_menu: 'تغيير العملة',
   contact_support: 'الدعم الفني والاستفسارات',
 };
 
 export const REPLY_TEMPLATE_VARIABLES: ReadonlyArray<{ token: string; label: string }> = [
   { token: '{service_name}', label: 'اسم الخدمة' },
-  { token: '{price}', label: 'السعر ($)' },
+  { token: '{price}', label: 'السعر' },
+  { token: '{currency}', label: 'العملة' },
   { token: '{category_name}', label: 'اسم القسم' },
   { token: '{provider}', label: 'المزود' },
   { token: '{description}', label: 'الوصف' },
@@ -64,6 +73,7 @@ export interface ReplyTemplateVariables {
   maxAmount?: number;
   balance?: number;
   userName?: string;
+  currency?: CurrencyConfig;
 }
 
 export function renderReplyTemplate(
@@ -74,16 +84,40 @@ export function renderReplyTemplate(
   const clean = String(template ?? '').trim();
   if (!clean) return null;
 
-  return clean
+  const activeCurrency = vars.currency ?? DEFAULT_CURRENCIES[0];
+  const balUsd = vars.balance ?? defaultBalance;
+  const priceNumeric = formatCurrencyNumericValue(vars.price, activeCurrency);
+  const balNumeric = formatCurrencyNumericValue(balUsd, activeCurrency);
+  const priceFormatted = formatCurrencyAmount(vars.price, activeCurrency);
+  const balFormatted = formatCurrencyAmount(balUsd, activeCurrency);
+
+  let rendered = clean
     .replaceAll('{service_name}', vars.serviceName)
     .replaceAll('{category_name}', vars.categoryName || 'عام')
     .replaceAll('{provider}', vars.providerName || 'تنفيذ مباشر')
     .replaceAll('{description}', vars.description || 'تنفيذ تلقائي وسريع')
-    .replaceAll('{price}', vars.price.toFixed(2))
+    .replaceAll('{price_formatted}', priceFormatted)
+    .replaceAll('{balance_formatted}', balFormatted)
+    .replaceAll('{currency}', activeCurrency.symbol)
+    .replaceAll('{currency_name}', activeCurrency.name)
     .replaceAll('{min}', String(vars.minAmount ?? 1))
     .replaceAll('{max}', String(vars.maxAmount ?? 1))
-    .replaceAll('{balance}', (vars.balance ?? defaultBalance).toFixed(2))
     .replaceAll('{user_name}', vars.userName || 'العميل');
+
+  if (activeCurrency.code !== 'USD') {
+    // Convert legacy `${price}` / `${balance}` placeholders gracefully when another currency is active
+    rendered = rendered
+      .replaceAll('${price}', priceFormatted)
+      .replaceAll('${balance}', balFormatted)
+      .replaceAll('{price}', priceFormatted)
+      .replaceAll('{balance}', balFormatted);
+  } else {
+    rendered = rendered
+      .replaceAll('{price}', priceNumeric)
+      .replaceAll('{balance}', balNumeric);
+  }
+
+  return rendered;
 }
 
 export function packRowsByWidth<T>(

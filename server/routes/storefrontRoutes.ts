@@ -92,6 +92,8 @@ export function registerStorefrontRoutes(app: Express): void {
       botButtons: db.getBotButtons(false),
       userOrders: db.getUserOrders(currentUser.telegram_id, 25),
       userDeposits: db.getDeposits(currentUser.telegram_id),
+      currencies: db.getCurrencies(false),
+      defaultCurrency: db.getDefaultCurrency(),
       replacementPolicy: getSmsReplacementPolicy(),
       bot: telegramBot.getStatus(),
       providers: {
@@ -128,6 +130,32 @@ export function registerStorefrontRoutes(app: Express): void {
 
     const user = db.getOrCreateUser(telegramId, cleanUsername, cleanName, cleanRefRaw);
     res.status(201).json({ user });
+  });
+
+  // ---- Update Customer Display Currency ----
+  app.post('/api/users/currency', mutationRateLimiter, (req, res) => {
+    const { userId, currencyCode } = (req.body ?? {}) as {
+      userId?: number;
+      currencyCode?: string;
+    };
+    const caller = resolveCustomerContext(req, userId);
+    if (!caller.ok) {
+      res.status(caller.status).json({
+        error: caller.error,
+        requiresAdminAuth: caller.requiresAdminAuth,
+      });
+      return;
+    }
+    const updated = db.setUserPreferredCurrency(caller.user.telegram_id, String(currencyCode ?? ''));
+    if (!updated) {
+      res.status(400).json({ error: 'العملة المختارة غير متاحة أو غير مفعّلة حالياً.' });
+      return;
+    }
+    res.json({
+      user: updated.user,
+      currency: updated.currency,
+      currencies: db.getCurrencies(false),
+    });
   });
 
   // ---- Create Service Order (SMS / SMM / Manual) ----

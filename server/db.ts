@@ -14,7 +14,9 @@ import {
 } from '../src/utils/dailyMetrics.ts';
 import {
   SqliteDatabasePersistence,
+  isSensitiveSettingKey,
   type PersistedDatabaseSnapshot,
+  type WorkspaceConfigBackup,
 } from './dbPersistence.ts';
 import {
   DEFAULT_BOT_MENU_BUTTONS,
@@ -36,6 +38,16 @@ import {
   type NavDefaultButtonKey,
   type SmsOrderDefaultButtonKey,
 } from './services/defaultBotButtonsConfig.ts';
+import {
+  cloneDefaultCurrencies,
+  ensureSingleDefaultCurrency,
+  getDefaultCurrencyFromList,
+  normalizeCurrencyCode,
+  parseCurrenciesJson,
+  resolveCurrencyFromList,
+  validateCurrencyInput,
+  type CurrencyConfig,
+} from '../shared/currencies.ts';
 
 export type {
   BotButtonRowWidth,
@@ -57,6 +69,7 @@ export interface UserRecord {
   balance: number;
   referred_by: number | null;
   is_banned: boolean;
+  preferred_currency?: string | null;
   created_at: string;
 }
 
@@ -191,6 +204,7 @@ class InMemoryDatabase {
   private defaultSystemButtons: DefaultSystemButtonsConfig = createDefaultSystemButtonsConfig();
   private deferredCancels = new Map<number, DeferredCancelRecord>();
   private rejectedPhones = new Set<string>();
+  private botButtonsClearedIntentionally = false;
 
   private nextAccountId = 1001;
   private nextCategoryId = 1;
@@ -206,15 +220,30 @@ class InMemoryDatabase {
   private persistence: SqliteDatabasePersistence;
   private persistSuspended = false;
 
-  constructor(dbFilePath?: string | null) {
-    this.persistence = new SqliteDatabasePersistence(dbFilePath);
+  constructor(dbFilePath?: string | null, workspaceBackupPath?: string | null) {
+    this.persistence = new SqliteDatabasePersistence(dbFilePath, workspaceBackupPath);
     const snapshot = this.persistence.loadSnapshot();
+    const workspaceBackup = this.persistence.loadWorkspaceBackup();
     if (snapshot) {
       this.hydrateFromSnapshot(snapshot);
+      if (
+        this.botButtons.size === 0 &&
+        !this.botButtonsClearedIntentionally &&
+        workspaceBackup &&
+        (workspaceBackup.botButtons.length > 0 || workspaceBackup.botButtonsClearedIntentionally)
+      ) {
+        this.applyWorkspaceBackup(workspaceBackup);
+        this.persist();
+      } else if (!workspaceBackup) {
+        this.persistence.saveWorkspaceBackup(this.buildSnapshot());
+      }
     } else {
       this.persistSuspended = true;
       try {
         this.seedDefaults();
+        if (workspaceBackup) {
+          this.applyWorkspaceBackup(workspaceBackup);
+        }
       } finally {
         this.persistSuspended = false;
       }
@@ -239,6 +268,8 @@ class InMemoryDatabase {
       defaultSystemButtons: structuredClone(this.defaultSystemButtons),
       deferredCancels: Array.from(this.deferredCancels.values()),
       rejectedPhones: Array.from(this.rejectedPhones.values()),
+      botButtonsClearedIntentionally:
+        this.botButtons.size > 0 ? false : this.botButtonsClearedIntentionally,
       counters: {
         nextAccountId: this.nextAccountId,
         nextCategoryId: this.nextCategoryId,
@@ -252,6 +283,71 @@ class InMemoryDatabase {
         nextDeferredCancelId: this.nextDeferredCancelId,
       },
     };
+  }
+
+  private applyWorkspaceBackup(backup: WorkspaceConfigBackup): void {
+    if (backup.categories.length > 0) {
+      this.categories = new Map(backup.categories.map((c) => [c.id, c]));
+    }
+    if (backup.services.length > 0) {
+      this.services = new Map(backup.services.map((s) => [s.id, s]));
+    }
+    this.botButtons = new Map(backup.botButtons.map((b) => [b.id, b]));
+    this.botButtonsClearedIntentionally =
+      this.botButtons.size > 0 ? false : Boolean(backup.botButtonsClearedIntentionally);
+
+    if (backup.botCommands.length > 0) {
+      this.botCommands = new Map(backup.botCommands.map((c) => [c.id, c]));
+    }
+    if (backup.defaultSystemButtons) {
+      this.defaultSystemButtons = structuredClone(backup.defaultSystemButtons);
+    }
+    this.providerOverrides = new Map(
+      backup.providerOverrides.map((ov) => [this.providerOverrideKey(ov.provider, ov.itemId), ov])
+    );
+    if (backup.requiredChannels.length > 0) {
+      this.requiredChannels = new Map(backup.requiredChannels.map((ch) => [ch.id, ch]));
+    }
+    if (backup.paymentMethods && Object.keys(backup.paymentMethods).length > 0) {
+      this.paymentMethods = structuredClone(backup.paymentMethods);
+    }
+    for (const [k, v] of backup.settings) {
+      if (!isSensitiveSettingKey(k)) {
+        this.settings.set(k, v);
+      }
+    }
+
+    const maxCatId = Array.from(this.categories.keys()).reduce((m, id) => Math.max(m, id), 0);
+    const maxSvcId = Array.from(this.services.keys()).reduce((m, id) => Math.max(m, id), 0);
+    const maxBtnId = Array.from(this.botButtons.keys()).reduce((m, id) => Math.max(m, id), 0);
+    const maxCmdId = Array.from(this.botCommands.keys()).reduce((m, id) => Math.max(m, id), 0);
+    const maxChanId = Array.from(this.requiredChannels.keys()).reduce((m, id) => Math.max(m, id), 0);
+
+    this.nextCategoryId = Math.max(
+      this.nextCategoryId,
+      backup.counters.nextCategoryId || 1,
+      maxCatId + 1
+    );
+    this.nextServiceId = Math.max(
+      this.nextServiceId,
+      backup.counters.nextServiceId || 1,
+      maxSvcId + 1
+    );
+    this.nextBotButtonId = Math.max(
+      this.nextBotButtonId,
+      backup.counters.nextBotButtonId || 1,
+      maxBtnId + 1
+    );
+    this.nextBotCommandId = Math.max(
+      this.nextBotCommandId,
+      backup.counters.nextBotCommandId || 1,
+      maxCmdId + 1
+    );
+    this.nextChannelId = Math.max(
+      this.nextChannelId,
+      backup.counters.nextChannelId || 1,
+      maxChanId + 1
+    );
   }
 
   private hydrateFromSnapshot(snapshot: PersistedDatabaseSnapshot): void {
@@ -278,6 +374,8 @@ class InMemoryDatabase {
     this.defaultSystemButtons = snapshot.defaultSystemButtons;
     this.deferredCancels = new Map(snapshot.deferredCancels.map((dc) => [dc.id, dc]));
     this.rejectedPhones = new Set(snapshot.rejectedPhones);
+    this.botButtonsClearedIntentionally =
+      this.botButtons.size > 0 ? false : Boolean(snapshot.botButtonsClearedIntentionally);
 
     this.nextAccountId = snapshot.counters.nextAccountId;
     this.nextCategoryId = snapshot.counters.nextCategoryId;
@@ -307,6 +405,7 @@ class InMemoryDatabase {
     return {
       persistent: this.persistence.isPersistent(),
       dbPath: this.persistence.getDbPath(),
+      workspaceBackupPath: this.persistence.getWorkspaceBackupPath(),
       lastSavedAt: this.persistence.getLastSavedAt(),
       counts: {
         categories: this.categories.size,
@@ -392,6 +491,7 @@ class InMemoryDatabase {
       'jap_section_text',
       '🚀 *جميع خدمات JustAnotherPanel المباشرة*\nاختر القسم لعرض الخدمات المتاحة:'
     );
+    this.settings.set('currencies_json', JSON.stringify(cloneDefaultCurrencies()));
 
     // Seed default required channel
     this.addRequiredChannel(
@@ -624,6 +724,7 @@ class InMemoryDatabase {
       balance: data.balance,
       referred_by: data.referred_by,
       is_banned: false,
+      preferred_currency: null,
       created_at: new Date().toISOString(),
     });
   }
@@ -663,6 +764,7 @@ class InMemoryDatabase {
       balance: 0,
       referred_by: validReferrer,
       is_banned: false,
+      preferred_currency: null,
       created_at: new Date().toISOString(),
     };
     this.users.set(telegramId, user);
@@ -1370,6 +1472,104 @@ class InMemoryDatabase {
     return Object.fromEntries(this.settings.entries());
   }
 
+  // ---- Multi-Currency & Exchange Rates ----
+  getCurrencies(includeInactive = false): CurrencyConfig[] {
+    const all = parseCurrenciesJson(this.settings.get('currencies_json'));
+    return includeInactive ? all : all.filter((c) => c.isActive);
+  }
+
+  getDefaultCurrency(): CurrencyConfig {
+    return getDefaultCurrencyFromList(this.getCurrencies(true));
+  }
+
+  getCurrencyByCode(code: string): CurrencyConfig | null {
+    const normalized = normalizeCurrencyCode(code);
+    if (!normalized) return null;
+    return this.getCurrencies(true).find((c) => c.code === normalized) ?? null;
+  }
+
+  getUserCurrency(telegramId: number): CurrencyConfig {
+    const user = this.users.get(telegramId);
+    const list = this.getCurrencies(true);
+    return resolveCurrencyFromList(list, user?.preferred_currency ?? null);
+  }
+
+  setUserPreferredCurrency(
+    identifier: number,
+    code: string
+  ): { user: UserRecord; currency: CurrencyConfig } | null {
+    const user = this.findUserByIdOrAccount(identifier);
+    if (!user) return null;
+    const activeList = this.getCurrencies(false);
+    const normalized = normalizeCurrencyCode(code);
+    const match = activeList.find((c) => c.code === normalized);
+    if (!match) return null;
+    user.preferred_currency = match.code;
+    this.persist();
+    return { user, currency: match };
+  }
+
+  upsertCurrency(
+    input: Partial<CurrencyConfig> & { code: string }
+  ): { ok: true; currency: CurrencyConfig; currencies: CurrencyConfig[] } | { ok: false; error: string } {
+    const validated = validateCurrencyInput(input);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    const nextItem = validated.normalized;
+    const list = this.getCurrencies(true).map((c) => ({ ...c }));
+    const existingIdx = list.findIndex((c) => c.code === nextItem.code);
+    if (existingIdx >= 0) {
+      list[existingIdx] = nextItem;
+    } else {
+      list.push(nextItem);
+    }
+    if (nextItem.isDefault) {
+      for (const item of list) {
+        item.isDefault = item.code === nextItem.code;
+        if (item.code === nextItem.code) item.isActive = true;
+      }
+    }
+    ensureSingleDefaultCurrency(list);
+    this.settings.set('currencies_json', JSON.stringify(list));
+    this.persist();
+    return {
+      ok: true,
+      currency: list.find((c) => c.code === nextItem.code) ?? nextItem,
+      currencies: list,
+    };
+  }
+
+  deleteCurrency(
+    code: string
+  ): { ok: true; currencies: CurrencyConfig[] } | { ok: false; error: string } {
+    const normalized = normalizeCurrencyCode(code);
+    if (!normalized || normalized === 'USD') {
+      return { ok: false, error: 'لا يمكن حذف الدولار الأمريكي ($) لأنه العملة المرجعية الأساسية للنظام.' };
+    }
+    const list = this.getCurrencies(true).map((c) => ({ ...c }));
+    const filtered = list.filter((c) => c.code !== normalized);
+    if (filtered.length === list.length) {
+      return { ok: false, error: 'العملة غير موجودة.' };
+    }
+    ensureSingleDefaultCurrency(filtered);
+    this.settings.set('currencies_json', JSON.stringify(filtered));
+    for (const user of this.users.values()) {
+      if (user.preferred_currency === normalized) {
+        user.preferred_currency = null;
+      }
+    }
+    this.persist();
+    return { ok: true, currencies: filtered };
+  }
+
+  resetDefaultCurrencies(): CurrencyConfig[] {
+    const defaults = cloneDefaultCurrencies();
+    this.settings.set('currencies_json', JSON.stringify(defaults));
+    this.persist();
+    return defaults;
+  }
+
   getPaymentMethods(): Record<string, PaymentMethod> {
     return structuredClone(this.paymentMethods);
   }
@@ -1499,6 +1699,7 @@ class InMemoryDatabase {
       created_at: new Date().toISOString(),
     };
     this.botButtons.set(id, record);
+    this.botButtonsClearedIntentionally = false;
     this.persist();
     return record;
   }
@@ -1641,6 +1842,9 @@ class InMemoryDatabase {
     for (const delId of toDelete) {
       this.botButtons.delete(delId);
     }
+    if (this.botButtons.size === 0) {
+      this.botButtonsClearedIntentionally = true;
+    }
     this.persist();
     return true;
   }
@@ -1780,6 +1984,7 @@ class InMemoryDatabase {
   clearAllBotButtons(): { deletedCount: number; botButtons: BotMenuButtonRecord[] } {
     const deletedCount = this.botButtons.size;
     this.botButtons.clear();
+    this.botButtonsClearedIntentionally = true;
     this.persist();
     return {
       deletedCount,
@@ -1789,6 +1994,7 @@ class InMemoryDatabase {
 
   resetDefaultBotButtons(): BotMenuButtonRecord[] {
     this.seedDefaultBotButtons();
+    this.botButtonsClearedIntentionally = false;
     this.settings.set('show_herosms_section', '1');
     this.settings.set('show_jap_section', '1');
     this.settings.set('herosms_section_label', '📱 جميع برمجيات Hero-SMS');
@@ -2106,8 +2312,11 @@ class InMemoryDatabase {
   }
 }
 
-export function createDatabaseInstance(dbFilePath?: string | null): InMemoryDatabase {
-  return new InMemoryDatabase(dbFilePath);
+export function createDatabaseInstance(
+  dbFilePath?: string | null,
+  workspaceBackupPath?: string | null
+): InMemoryDatabase {
+  return new InMemoryDatabase(dbFilePath, workspaceBackupPath);
 }
 
 export const db = new InMemoryDatabase();

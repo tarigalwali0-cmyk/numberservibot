@@ -11,6 +11,7 @@ import type {
   BotFlowTestResult,
   BotMenuButtonRecord,
   CategoryRecord,
+  CurrencyConfig,
   DefaultSystemButtonsConfig,
   DeferredCancelRecord,
   OrderRecord,
@@ -115,6 +116,12 @@ export const api = {
     request<{ user: UserRecord }>('/api/users/register', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  setUserCurrency: (userId: number, currencyCode: string) =>
+    request<{ ok: boolean; user: UserRecord; currency: CurrencyConfig }>('/api/users/currency', {
+      method: 'POST',
+      body: JSON.stringify({ userId, currencyCode }),
     }),
 
   createOrder: (payload: {
@@ -560,6 +567,51 @@ export const api = {
     request('/api/admin/settings', {
       method: 'PUT',
       body: JSON.stringify(updates),
+    }),
+
+  getCurrencies: () =>
+    request<{ ok: boolean; currencies: CurrencyConfig[]; defaultCurrency: CurrencyConfig }>(
+      '/api/admin/currencies'
+    ),
+
+  upsertCurrency: (payload: Partial<CurrencyConfig> & { code: string; name: string; symbol: string; ratePerUsd: number }) =>
+    request<{
+      ok: boolean;
+      currency: CurrencyConfig;
+      currencies: CurrencyConfig[];
+      defaultCurrency: CurrencyConfig;
+    }>('/api/admin/currencies', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateCurrency: (code: string, payload: Partial<CurrencyConfig>) =>
+    request<{
+      ok: boolean;
+      currency: CurrencyConfig;
+      currencies: CurrencyConfig[];
+      defaultCurrency: CurrencyConfig;
+    }>(`/api/admin/currencies/${encodeURIComponent(code)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteCurrency: (code: string) =>
+    request<{
+      ok: boolean;
+      currencies: CurrencyConfig[];
+      defaultCurrency: CurrencyConfig;
+    }>(`/api/admin/currencies/${encodeURIComponent(code)}`, {
+      method: 'DELETE',
+    }),
+
+  resetCurrencies: () =>
+    request<{
+      ok: boolean;
+      currencies: CurrencyConfig[];
+      defaultCurrency: CurrencyConfig;
+    }>('/api/admin/currencies/reset', {
+      method: 'POST',
     }),
 
   updateUserBalance: (identifier: number, amount: number) =>

@@ -3,6 +3,7 @@ import {
   renderReplyTemplate,
   REPLY_TEMPLATE_VARIABLES,
 } from '../../shared/botMenuTemplates';
+import type { CurrencyConfig } from '../../shared/currencies';
 import type {
   BotButtonRowWidth,
   BotButtonTargetType,
@@ -173,6 +174,7 @@ const BUILTIN_CALLBACKS = new Set([
   'my_profile',
   'my_orders',
   'my_referral',
+  'currency_menu',
   'contact_support',
 ]);
 
@@ -261,6 +263,7 @@ export interface ClientReplyTemplateVars {
   maxAmount?: number;
   balance?: number;
   userName?: string;
+  currency?: CurrencyConfig;
 }
 
 export { REPLY_TEMPLATE_VARIABLES };
@@ -1184,6 +1187,10 @@ export function simulateTelegramBotStep(
     contact_support: {
       title: '💬 الدعم الفني والاستفسارات',
       lines: ['تواصل مع فريق الدعم الفني المباشر لحل أي استفسار أو طلب شحن.'],
+    },
+    currency_menu: {
+      title: '💲 اختر عملتك',
+      lines: ['دولار أمريكي ($)', 'ريال سعودي 🇸🇦 (ريال 🇸🇦)', 'ريال يمني شمال 🇾🇪 (ريال 🇾🇪)', 'ريال يمني جنوب 🇾🇪 (ريال.ج)'],
     },
     admin_panel: {
       title: '⚙️ لوحة تحكم الإدارة (داخل تيليجرام)',

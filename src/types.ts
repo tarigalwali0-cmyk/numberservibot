@@ -1,3 +1,7 @@
+import type { CurrencyConfig } from '../shared/currencies';
+
+export type { CurrencyConfig };
+
 export type ServiceApiType = 'sms' | 'smm' | 'manual';
 
 export interface UserRecord {
@@ -6,6 +10,7 @@ export interface UserRecord {
   username: string;
   first_name: string;
   balance: number;
+  preferred_currency?: string | null;
   referred_by: number | null;
   is_banned: boolean;
   created_at: string;
@@ -238,6 +243,8 @@ export interface BootstrapData {
   botButtons: BotMenuButtonRecord[];
   userOrders: OrderRecord[];
   userDeposits: DepositRecord[];
+  currencies?: CurrencyConfig[];
+  defaultCurrency?: CurrencyConfig;
   replacementPolicy?: SmsReplacementPolicy;
   bot: { configured: boolean; running: boolean; username: string };
   providers: { heroSmsConfigured: boolean; japConfigured: boolean };
@@ -292,6 +299,8 @@ export interface AdminOverviewData {
   botButtons: BotMenuButtonRecord[];
   defaultSystemButtons?: DefaultSystemButtonsConfig;
   botCommands?: BotCommandRecord[];
+  currencies?: CurrencyConfig[];
+  defaultCurrency?: CurrencyConfig;
   broadcastLogs: BroadcastLogRecord[];
   bot: { configured: boolean; running: boolean; username: string };
   providers: { heroSmsConfigured: boolean; japConfigured: boolean };

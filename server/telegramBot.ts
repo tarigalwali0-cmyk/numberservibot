@@ -60,6 +60,11 @@ import {
   filterHeroApps,
   filterJapServices,
 } from '../src/utils/providerCatalog.ts';
+import {
+  formatCurrencyAmount,
+  formatCurrencyNumericValue,
+  type CurrencyConfig,
+} from '../shared/currencies.ts';
 
 export interface TelegramUser {
   id: number;
@@ -834,6 +839,20 @@ class TelegramBotBridge {
     return nav.is_active ? [[{ text: nav.label, callback_data: 'categories_menu' }]] : [];
   }
 
+  private getUserCurrency(userOrId?: number | UserRecord | null): CurrencyConfig {
+    if (userOrId && typeof userOrId === 'object') {
+      return db.getUserCurrency(userOrId.telegram_id);
+    }
+    if (typeof userOrId === 'number' && Number.isFinite(userOrId)) {
+      return db.getUserCurrency(userOrId);
+    }
+    return db.getDefaultCurrency();
+  }
+
+  private fmtMoney(amountUsd: number, userOrId?: number | UserRecord | null): string {
+    return formatCurrencyAmount(amountUsd, this.getUserCurrency(userOrId));
+  }
+
   private getBuiltinButtonCustomReply(targetValue: string, user?: UserRecord): string | null {
     const btn = db
       .getBotButtons(true)
@@ -850,6 +869,7 @@ class TelegramBotBridge {
       price: 0,
       balance: user?.balance ?? 0,
       userName: user?.first_name || user?.username || 'العميل',
+      currency: this.getUserCurrency(user),
     });
   }
 
@@ -1033,6 +1053,7 @@ class TelegramBotBridge {
           price: 0,
           balance: user.balance,
           userName: user.first_name || user.username || 'العميل',
+          currency: this.getUserCurrency(user),
         }) || cmd.description;
       await this.sendMessage(chatId, rendered, [
         [{ text: '🔙 العودة للقائمة الرئيسية', callback_data: 'main_menu' }],
@@ -1090,6 +1111,9 @@ class TelegramBotBridge {
       case 'my_referral':
         await this.renderReferralScreen(chatId, undefined, user);
         return;
+      case 'currency_menu':
+        await this.renderCurrencySelectorScreen(chatId, undefined, user);
+        return;
       case 'contact_support':
         await this.renderSupportScreen(chatId, undefined);
         return;
@@ -1146,7 +1170,7 @@ class TelegramBotBridge {
     if (user.balance < unitPrice) {
       await this.sendMessage(
         chatId,
-        `⚠️ رصيدك الحالي ($${user.balance.toFixed(2)}) أقل من الحد الأدنى المطلوب للشراء ($${unitPrice.toFixed(2)}).`,
+        `⚠️ رصيدك الحالي (${this.fmtMoney(user.balance, user)}) أقل من الحد الأدنى المطلوب للشراء (${this.fmtMoney(unitPrice, user)}).`,
         [[{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu' }]]
       );
       return;
@@ -1194,10 +1218,41 @@ class TelegramBotBridge {
         '━━━━━━━━━━━━━━━━━━\n' +
         `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
         `📞 *الرقم:* \`+${execRes.phoneNumber}\`\n` +
-        `💰 *المخصوم:* \`$${unitPrice.toFixed(2)}\` (المتبقي: \`$${remBal.toFixed(2)}\`)`,
+        `💰 *المخصوم:* \`${this.fmtMoney(unitPrice, user)}\` (المتبقي: \`${this.fmtMoney(remBal, user)}\`)`,
       buildSmsOrderActionKeyboard(order.id),
       'Markdown'
     );
+  }
+
+  private async renderCurrencySelectorScreen(
+    chatId: number,
+    msgId: number | undefined,
+    user: UserRecord
+  ): Promise<void> {
+    const activeCurrencies = db.getCurrencies(false);
+    const current = this.getUserCurrency(user);
+    const navBack = db.getDefaultNavButton('back_main');
+
+    const kb: InlineKeyboard = activeCurrencies.map((c) => [
+      {
+        text: c.code === current.code ? `✅ ${c.buttonLabel}` : c.buttonLabel,
+        callback_data: `set_currency_${c.code}`,
+      },
+    ]);
+    kb.push([
+      {
+        text: navBack.is_active ? '⬅️ رجوع' : '⬅️ رجوع',
+        callback_data: 'main_menu',
+      },
+    ]);
+
+    const text =
+      '💲 *اختر عملتك:*\n' +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `💳 *العملة الحالية:* ${current.name}\n` +
+      `💵 *رصيدك الحالي:* \`${formatCurrencyAmount(user.balance, current)}\``;
+
+    await this.sendOrEdit(chatId, msgId, text, kb, 'Markdown');
   }
 
   private async renderHelpScreen(chatId: number, msgId: number | undefined): Promise<void> {
@@ -1224,6 +1279,7 @@ class TelegramBotBridge {
     user: UserRecord
   ): Promise<void> {
     const refStats = db.getReferralStats(user.telegram_id);
+    const activeCurrency = this.getUserCurrency(user);
     const customIntro = this.getBuiltinButtonCustomReply('my_profile', user);
     const text =
       (customIntro ? `${customIntro}\n━━━━━━━━━━━━━━━━━━\n` : '') +
@@ -1232,9 +1288,10 @@ class TelegramBotBridge {
       `🆔 *معرّف حسابك في البوت (ID):* \`${user.account_id}\`\n` +
       `🆔 *معرّف تيليجرام:* \`${user.telegram_id}\`\n` +
       `👤 *الاسم:* ${user.first_name}\n` +
-      `💵 *الرصيد المتاح:* \`$${user.balance.toFixed(2)}\`\n` +
+      `💵 *الرصيد المتاح:* \`${this.fmtMoney(user.balance, user)}\`\n` +
+      `💲 *العملة المختارة:* ${activeCurrency.name}\n` +
       `👥 *عدد الإحالات الناجحة:* \`${refStats.count}\` مستخدم\n` +
-      `🎁 *أرباح الإحالات:* \`$${refStats.earnings.toFixed(2)}\`\n` +
+      `🎁 *أرباح الإحالات:* \`${this.fmtMoney(refStats.earnings, user)}\`\n` +
       `📅 *تاريخ الانضمام:* \`${user.created_at.slice(0, 10)}\`\n` +
       '━━━━━━━━━━━━━━━━━━\n' +
       `💡 يمكنك مشاركة معرف حسابك \`${user.account_id}\` مع الإدارة عند شحن الرصيد يدوياً.`;
@@ -1244,7 +1301,10 @@ class TelegramBotBridge {
       msgId,
       text,
       [
-        [{ text: '💳 شحن رصيد الآن', callback_data: 'deposit_menu' }],
+        [
+          { text: '💳 شحن رصيد الآن', callback_data: 'deposit_menu' },
+          { text: '💲 تغيير العملة', callback_data: 'currency_menu' },
+        ],
         [{ text: '📦 سجل طلباتي', callback_data: 'my_orders' }],
         ...this.getBackMainButtonRow(),
       ],
@@ -1260,16 +1320,29 @@ class TelegramBotBridge {
     const refLink = `https://t.me/${this.botUsername}?start=ref_${user.telegram_id}`;
     const refStats = db.getReferralStats(user.telegram_id);
     const rewardVal = db.getReferralReward();
+    const cur = this.getUserCurrency(user);
+    const rewardFmt = formatCurrencyAmount(rewardVal, cur);
+    const earningsFmt = formatCurrencyAmount(refStats.earnings, cur);
+    const rewardNum = formatCurrencyNumericValue(rewardVal, cur);
+    const earningsNum = formatCurrencyNumericValue(refStats.earnings, cur);
     const customRef =
       this.getBuiltinButtonCustomReply('my_referral', user) ||
       db.getSetting('referral_text', '').trim();
     const text = customRef
-      ? customRef
-          .replaceAll('{reward}', rewardVal.toFixed(2))
+      ? (cur.code !== 'USD'
+          ? customRef
+              .replaceAll('${reward}', rewardFmt)
+              .replaceAll('${earnings}', earningsFmt)
+              .replaceAll('{reward}', rewardFmt)
+              .replaceAll('{earnings}', earningsFmt)
+          : customRef
+              .replaceAll('{reward}', rewardNum)
+              .replaceAll('{earnings}', earningsNum)
+        )
           .replaceAll('{link}', refLink)
           .replaceAll('{count}', String(refStats.count))
-          .replaceAll('{earnings}', refStats.earnings.toFixed(2))
-      : `👥 *نظام الإحالة ومكافآت الأصدقاء:*\n━━━━━━━━━━━━━━━━━━\nاحصل على *$${rewardVal.toFixed(2)}* رصيد مجاني عن كل صديق ينضم عبر رابطك!\n\n🔗 *رابط الدعوة:*\n\`${refLink}\`\n\n📊 المدعوون: \`${refStats.count}\` | الأرباح: \`$${refStats.earnings.toFixed(2)}\``;
+          .replaceAll('{currency}', cur.symbol)
+      : `👥 *نظام الإحالة ومكافآت الأصدقاء:*\n━━━━━━━━━━━━━━━━━━\nاحصل على *${rewardFmt}* رصيد مجاني عن كل صديق ينضم عبر رابطك!\n\n🔗 *رابط الدعوة:*\n\`${refLink}\`\n\n📊 المدعوون: \`${refStats.count}\` | الأرباح: \`${earningsFmt}\``;
 
     const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent('افضل بوت لشحن الالعاب والارقام الوهمية والسوشيال ميديا 🎁')}`;
     await this.sendOrEdit(
@@ -1306,7 +1379,7 @@ class TelegramBotBridge {
       for (const o of orders) {
         text +=
           `🔹 *طلب #${o.id}* | ${o.service_name}\n` +
-          `• الكمية: \`${o.quantity}\` | التكلفة: \`$${o.cost.toFixed(2)}\`\n` +
+          `• الكمية: \`${o.quantity}\` | التكلفة: \`${this.fmtMoney(o.cost, user)}\`\n` +
           `• الحالة: ${statusMap[o.status] || o.status}\n` +
           `• الرابط/الهدف: \`${o.target_link}\`\n\n`;
       }
@@ -1522,7 +1595,7 @@ class TelegramBotBridge {
     const services = db.getServicesByCategory(catId);
     const kb: InlineKeyboard = services.map((s) => [
       {
-        text: `${s.name}${s.provider_name ? ` [${s.provider_name}]` : ''} — $${s.price.toFixed(2)}`,
+        text: `${s.name}${s.provider_name ? ` [${s.provider_name}]` : ''} — ${this.fmtMoney(s.price, user)}`,
         callback_data: `svc_${s.id}`,
       },
     ]);
@@ -1544,6 +1617,7 @@ class TelegramBotBridge {
           price: 0,
           balance: user.balance,
           userName: user.first_name || user.username || 'العميل',
+          currency: this.getUserCurrency(user),
         })
       : null;
     const introText =
@@ -1589,6 +1663,7 @@ class TelegramBotBridge {
       matchedSubmenuChildBtn?.parent_button_id != null
         ? db.getBotButtonById(matchedSubmenuChildBtn.parent_button_id)
         : null;
+    const activeCurrency = this.getUserCurrency(user);
     const customTemplate = matchedReplyBtn?.reply_message?.trim() || svc.reply_message?.trim() || null;
     const renderedCustomReply = customTemplate
       ? renderServiceReplyMessage(customTemplate, {
@@ -1601,6 +1676,7 @@ class TelegramBotBridge {
           maxAmount: svc.max_amount,
           balance: user.balance,
           userName: user.first_name || user.username || 'العميل',
+          currency: activeCurrency,
         })
       : null;
 
@@ -1610,13 +1686,13 @@ class TelegramBotBridge {
       text =
         `${renderedCustomReply}\n` +
         '━━━━━━━━━━━━━━━━━━\n' +
-        `💰 السعر: $${svc.price.toFixed(2)} | 💵 رصيدك: $${user.balance.toFixed(2)}\n\n`;
+        `💲 السعر: ${formatCurrencyAmount(svc.price, activeCurrency)} | 💳 رصيدك: ${formatCurrencyAmount(user.balance, activeCurrency)}\n\n`;
       if (user.balance < svc.price) {
         text += '⚠️ تنبيه: رصيدك الحالي أقل من سعر هذه الخدمة. يرجى شحن الرصيد أولاً.';
         kb.push([{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu' }]);
       } else {
-        text += 'اضغط على «تأكيد وطلب الخدمة الآن» للمتابعة.';
-        kb.push([{ text: '⚡ تأكيد وطلب الخدمة الآن', callback_data: `order_start_${svc.id}` }]);
+        text += 'اضغط على «✅ تأكيد الشراء» للمتابعة.';
+        kb.push([{ text: '✅ تأكيد الشراء', callback_data: `order_start_${svc.id}` }]);
       }
       if (parentSubmenuBtn && parentSubmenuBtn.is_active) {
         kb.push([
@@ -1641,10 +1717,10 @@ class TelegramBotBridge {
       '━━━━━━━━━━━━━━━━━━\n' +
       providerLine +
       `📝 *الوصف:* ${svc.description || 'تنفيذ تلقائي وسريع'}\n` +
-      `💰 *السعر:* \`$${svc.price.toFixed(2)}\`\n` +
+      `💲 *السعر:* \`${formatCurrencyAmount(svc.price, activeCurrency)}\`\n` +
       `📊 *الحد الأدنى / الأقصى:* \`${svc.min_amount}\` — \`${svc.max_amount}\`\n` +
       '━━━━━━━━━━━━━━━━━━\n' +
-      `💵 *رصيدك الحالي:* \`$${user.balance.toFixed(2)}\`\n\n`;
+      `💳 *رصيدك:* \`${formatCurrencyAmount(user.balance, activeCurrency)}\`\n\n`;
 
     if (user.balance < svc.price) {
       text += '⚠️ *تنبيه:* رصيدك الحالي أقل من سعر هذه الخدمة. يرجى شحن الرصيد أولاً.';
@@ -1695,11 +1771,15 @@ class TelegramBotBridge {
     }
 
     const kb = this.getMainMenuKeyboard(from.id);
+    const activeCurrency = this.getUserCurrency(dbUser);
+    const balFormatted = formatCurrencyAmount(dbUser.balance, activeCurrency);
+    const balNumeric = formatCurrencyNumericValue(dbUser.balance, activeCurrency);
     const customWelcome = db.getSetting('welcome_text', '').trim();
     const defaultWelcome =
       `👋 *أهلاً بك يا ${dbUser.first_name} في بوت خدمات نمبر برو!* 🌟\n\n` +
       `🆔 *معرّف حسابك الخاص في البوت (ID):* \`${dbUser.account_id}\`\n` +
-      `💰 *رصيدك المتوفر:* \`$${dbUser.balance.toFixed(2)}\`\n\n` +
+      `💰 *رصيدك المتوفر:* \`${balFormatted}\`\n` +
+      `💲 *العملة المختارة:* ${activeCurrency.name}\n\n` +
       'المنصة الأولى المتكاملة لشراء وتفعيل:\n' +
       '• 📱 أرقام واتساب وتليجرام للتفعيل الفوري (SMS OTP)\n' +
       '• ✈️ حسابات تليجرام قديمة وجاهزة (Session / Tdata)\n' +
@@ -1710,10 +1790,14 @@ class TelegramBotBridge {
         : '⚙️ جاري إعداد أزرار وخدمات البوت من لوحة التحكم...');
 
     const welcomeText = customWelcome
-      ? customWelcome
+      ? (activeCurrency.code !== 'USD'
+          ? customWelcome.replaceAll('${balance}', balFormatted).replaceAll('{balance}', balFormatted)
+          : customWelcome.replaceAll('{balance}', balNumeric)
+        )
           .replaceAll('{name}', dbUser.first_name)
           .replaceAll('{id}', String(dbUser.account_id))
-          .replaceAll('{balance}', dbUser.balance.toFixed(2))
+          .replaceAll('{currency}', activeCurrency.symbol)
+          .replaceAll('{currency_name}', activeCurrency.name)
           .replaceAll('{tg_id}', String(dbUser.telegram_id))
       : defaultWelcome;
 
@@ -1812,6 +1896,24 @@ class TelegramBotBridge {
       return;
     }
 
+    if (data === 'currency_menu') {
+      await this.answerCallback(cq.id);
+      await this.renderCurrencySelectorScreen(chatId, msgId, user);
+      return;
+    }
+
+    if (data.startsWith('set_currency_')) {
+      const code = data.replace('set_currency_', '').trim();
+      const updated = db.setUserPreferredCurrency(from.id, code);
+      if (!updated) {
+        await this.answerCallback(cq.id, '⚠️ هذه العملة غير مفعّلة حالياً.', true);
+        return;
+      }
+      await this.answerCallback(cq.id, `✅ تم تغيير العملة إلى ${updated.currency.name}`);
+      await this.renderCurrencySelectorScreen(chatId, msgId, updated.user);
+      return;
+    }
+
     // ---- Deposit Menu & Methods ----
     if (data === 'deposit_menu') {
       await this.answerCallback(cq.id);
@@ -1902,6 +2004,7 @@ class TelegramBotBridge {
           price: 0,
           balance: user.balance,
           userName: user.first_name || user.username || 'العميل',
+          currency: this.getUserCurrency(user),
         }) || promptTemplate;
 
       const keyboard = buildTelegramSubmenuKeyboard(db.getBotButtons(false), btn, {
@@ -1937,6 +2040,7 @@ class TelegramBotBridge {
           price: 0,
           balance: user.balance,
           userName: user.first_name || user.username || 'العميل',
+          currency: this.getUserCurrency(user),
         }) || btn.target_value;
       const children = db.getBotButtonsByParent(btn.id, false);
       const keyboard =
@@ -2111,7 +2215,7 @@ class TelegramBotBridge {
         chatId,
         `👑 *طلب خدمة ${provDef.name} #${svc.id}*\n` +
           `🏷️ ${svc.name}\n` +
-          `💵 السعر لكل 1000: \`$${svc.sellPrice.toFixed(2)}\`\n` +
+          `💵 السعر لكل 1000: \`${this.fmtMoney(svc.sellPrice, user)}\`\n` +
           `📊 الحد: من \`${svc.min ?? 10}\` إلى \`${svc.max ?? 100000}\`\n\n` +
           '🎯 *أرسل الآن الرابط أو المعرف المستهدف:*\n⚠️ للإلغاء أرسل /cancel',
         undefined,
@@ -2246,7 +2350,7 @@ class TelegramBotBridge {
         chatId,
         `🚀 *طلب خدمة JAP #${svc.service}*\n` +
           `🏷️ ${svc.name}\n` +
-          `💵 السعر لكل 1000: \`$${svc.sellRate.toFixed(2)}\`\n` +
+          `💵 السعر لكل 1000: \`${this.fmtMoney(svc.sellRate, user)}\`\n` +
           `📊 الحد: من \`${svc.min}\` إلى \`${svc.max}\`\n\n` +
           '🎯 *أرسل الآن الرابط أو المعرف المستهدف:*\n⚠️ للإلغاء أرسل /cancel',
         undefined,
@@ -2402,7 +2506,7 @@ class TelegramBotBridge {
             `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
             `📞 *الرقم:* \`+${phoneNumber}\`\n` +
             `🏷️ *الخدمة:* ${svc.name}\n` +
-            `💰 *المبلغ المخصوم:* \`$${svc.price.toFixed(2)}\` (المتبقي: \`$${remBal.toFixed(2)}\`)\n` +
+            `💰 *المبلغ المخصوم:* \`${this.fmtMoney(svc.price, user)}\` (المتبقي: \`${this.fmtMoney(remBal, user)}\`)\n` +
             '⏱️ *مهلة الاستلام:* 20 دقيقة\n' +
             '━━━━━━━━━━━━━━━━━━\n' +
             '⏳ *كود التفعيل (SMS):* `بانتظار وصول الكود...`\n' +
@@ -2569,7 +2673,7 @@ class TelegramBotBridge {
         await this.editMessage(
           chatId,
           msgId,
-          `⚠️ *تم إلغاء الرقم القديم واسترداد كامل الرصيد (#${orderId})*\n━━━━━━━━━━━━━━━━━━\n${result.error || 'لا تتوفر أرقام بديلة حالياً.'}\n\n💰 *المبلغ المسترد:* \`$${(result.refundedAmount ?? 0).toFixed(2)}\`\n💵 *رصيدك الحالي:* \`$${(result.newBalance ?? 0).toFixed(2)}\``,
+          `⚠️ *تم إلغاء الرقم القديم واسترداد كامل الرصيد (#${orderId})*\n━━━━━━━━━━━━━━━━━━\n${result.error || 'لا تتوفر أرقام بديلة حالياً.'}\n\n💰 *المبلغ المسترد:* \`${this.fmtMoney(result.refundedAmount ?? 0, user)}\`\n💵 *رصيدك الحالي:* \`${this.fmtMoney(result.newBalance ?? 0, user)}\``,
           [[{ text: '📱 تصفح برمجيات الأرقام', callback_data: 'all_api_providers' }]],
           'Markdown'
         );
@@ -2599,7 +2703,7 @@ class TelegramBotBridge {
           : '';
         await this.answerCallback(
           cq.id,
-          `✅ تم الإلغاء واسترداد $${(result.refundedAmount ?? 0).toFixed(2)} إلى محفظتك فوراً!`,
+          `✅ تم الإلغاء واسترداد ${this.fmtMoney(result.refundedAmount ?? 0, user)} إلى محفظتك فوراً!`,
           true
         );
         await this.editMessage(
@@ -2607,9 +2711,9 @@ class TelegramBotBridge {
           msgId,
           `❌ *تم إلغاء شراء الرقم #${orderId} فوراً واسترداد رصيدك بالكامل!*\n` +
             '━━━━━━━━━━━━━━━━━━\n' +
-            `💰 *المبلغ المسترد للمحفظة:* \`+$${(result.refundedAmount ?? 0).toFixed(2)}\`\n` +
-            `💵 *رصيد محفظتك الحالي:* \`$${(result.newBalance ?? 0).toFixed(2)}\`\n` +
-            `🏦 *رسوم الإلغاء:* \`$0.00\`` +
+            `💰 *المبلغ المسترد للمحفظة:* \`+${this.fmtMoney(result.refundedAmount ?? 0, user)}\`\n` +
+            `💵 *رصيد محفظتك الحالي:* \`${this.fmtMoney(result.newBalance ?? 0, user)}\`\n` +
+            `🏦 *رسوم الإلغاء:* \`${this.fmtMoney(0, user)}\`` +
             bgNote,
           [[{ text: '📱 شراء رقم جديد', callback_data: 'all_api_providers' }]],
           'Markdown'
@@ -2692,7 +2796,7 @@ class TelegramBotBridge {
       });
       await this.sendMessage(
         dep.user_id,
-        `🎉 *مبروك! تم تأكيد إيداع رصيدك بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 *رقم الطلب:* \`#${depId}\`\n💰 *المبلغ المضاف:* \`$${dep.amount.toFixed(2)}\`\n💵 *رصيدك الحالي:* \`$${newBal.toFixed(2)}\``,
+        `🎉 *مبروك! تم تأكيد إيداع رصيدك بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 *رقم الطلب:* \`#${depId}\`\n💰 *المبلغ المضاف:* \`${this.fmtMoney(dep.amount, dep.user_id)}\`\n💵 *رصيدك الحالي:* \`${this.fmtMoney(newBal, dep.user_id)}\``,
         undefined,
         'Markdown'
       );
@@ -4225,7 +4329,7 @@ class TelegramBotBridge {
         this.conversations.set(from.id, { type: 'order_qty', serviceId: svc.id, targetLink: text });
         await this.sendMessage(
           chatId,
-          `🔢 *تحديد كمية الطلبية:*\n🏷️ *الخدمة:* ${svc.name}\n🎯 *الرابط:* \`${text}\`\n📊 *الحد:* \`${svc.min_amount}\` — \`${svc.max_amount}\`\n💰 *سعر كل ${svc.min_amount}:* \`$${svc.price.toFixed(2)}\`\n\nأرسل الآن الكمية المطلوبة (أو /cancel للإلغاء):`,
+          `🔢 *تحديد كمية الطلبية:*\n🏷️ *الخدمة:* ${svc.name}\n🎯 *الرابط:* \`${text}\`\n📊 *الحد:* \`${svc.min_amount}\` — \`${svc.max_amount}\`\n💰 *سعر كل ${svc.min_amount}:* \`${this.fmtMoney(svc.price, from.id)}\`\n\nأرسل الآن الكمية المطلوبة (أو /cancel للإلغاء):`,
           undefined,
           'Markdown'
         );
@@ -4261,7 +4365,7 @@ class TelegramBotBridge {
         this.conversations.delete(from.id);
         await this.sendMessage(
           chatId,
-          `⚠️ رصيدك غير كافٍ! التكلفة المطلوبة $${totalCost.toFixed(2)} ورصيدك $${(user?.balance ?? 0).toFixed(2)}.`
+          `⚠️ رصيدك غير كافٍ! التكلفة المطلوبة ${this.fmtMoney(totalCost, from.id)} ورصيدك ${this.fmtMoney(user?.balance ?? 0, from.id)}.`
         );
         return;
       }
@@ -4320,7 +4424,7 @@ class TelegramBotBridge {
       );
       await this.sendMessage(
         updated.telegram_id,
-        `🔔 قام المشرف بتعديل رصيدك بمقدار $${amount >= 0 ? '+' : ''}${amount.toFixed(2)}.\n💵 رصيدك الحالي: $${updated.balance.toFixed(2)}`
+        `🔔 قام المشرف بتعديل رصيدك بمقدار ${amount >= 0 ? '+' : ''}${this.fmtMoney(amount, updated)}.\n💵 رصيدك الحالي: ${this.fmtMoney(updated.balance, updated)}`
       );
       return;
     }
@@ -4868,7 +4972,7 @@ class TelegramBotBridge {
       }
       const kb: InlineKeyboard = matches.map((s) => [
         {
-          text: `#${s.service} | ${s.name.slice(0, 34)} — $${s.sellRate.toFixed(2)}/1K`,
+          text: `#${s.service} | ${s.name.slice(0, 34)} — ${this.fmtMoney(s.sellRate, from.id)}/1K`,
           callback_data: `jap_svc_${s.service}`,
         },
       ]);
@@ -4902,7 +5006,7 @@ class TelegramBotBridge {
         chatId,
         `📊 *أرسل الآن الكمية المطلوبة:*\n` +
           `الحد الأدنى: \`${svc.min}\` | الحد الأقصى: \`${svc.max}\`\n` +
-          `السعر لكل 1000: \`$${svc.sellRate.toFixed(2)}\`\n\n` +
+          `السعر لكل 1000: \`${this.fmtMoney(svc.sellRate, from.id)}\`\n\n` +
           '⚠️ للإلغاء أرسل /cancel',
         undefined,
         'Markdown'
@@ -4929,7 +5033,7 @@ class TelegramBotBridge {
         this.conversations.delete(from.id);
         await this.sendMessage(
           chatId,
-          `⚠️ رصيدك غير كافٍ! التكلفة المطلوبة \`$${totalCost.toFixed(2)}\` ورصيدك \`$${(user?.balance ?? 0).toFixed(2)}\`.`,
+          `⚠️ رصيدك غير كافٍ! التكلفة المطلوبة \`${this.fmtMoney(totalCost, from.id)}\` ورصيدك \`${this.fmtMoney(user?.balance ?? 0, from.id)}\`.`,
           undefined,
           'Markdown'
         );
@@ -4975,8 +5079,8 @@ class TelegramBotBridge {
           `🏷️ *الخدمة:* ${svc.name}\n` +
           `🎯 *الرابط:* \`${state.targetLink}\`\n` +
           `📊 *الكمية:* \`${qty}\`\n` +
-          `💰 *المبلغ المخصوم:* \`$${totalCost.toFixed(2)}\`\n` +
-          `💵 *الرصيد المتبقي:* \`$${remaining.toFixed(2)}\``,
+          `💰 *المبلغ المخصوم:* \`${this.fmtMoney(totalCost, from.id)}\`\n` +
+          `💵 *الرصيد المتبقي:* \`${this.fmtMoney(remaining, from.id)}\``,
         [[{ text: '🔄 فحص حالة الطلب في JAP', callback_data: `check_smm_${order.id}` }]],
         'Markdown'
       );
@@ -5027,7 +5131,7 @@ class TelegramBotBridge {
       }
       const kb: InlineKeyboard = matches.map((s) => [
         {
-          text: `#${s.id} | ${s.name.slice(0, 34)} — $${s.sellPrice.toFixed(2)}/1K`,
+          text: `#${s.id} | ${s.name.slice(0, 34)} — ${this.fmtMoney(s.sellPrice, from.id)}/1K`,
           callback_data: `mp_smm_v_${state.providerId}|${s.id}`.slice(0, 64),
         },
       ]);
@@ -5065,7 +5169,7 @@ class TelegramBotBridge {
         chatId,
         `📊 *أرسل الآن الكمية المطلوبة (${provName}):*\n` +
           `الحد الأدنى: \`${svc.min ?? 10}\` | الحد الأقصى: \`${svc.max ?? 100000}\`\n` +
-          `السعر لكل 1000: \`$${svc.sellPrice.toFixed(2)}\`\n\n` +
+          `السعر لكل 1000: \`${this.fmtMoney(svc.sellPrice, from.id)}\`\n\n` +
           '⚠️ للإلغاء أرسل /cancel',
         undefined,
         'Markdown'
@@ -5099,7 +5203,7 @@ class TelegramBotBridge {
         this.conversations.delete(from.id);
         await this.sendMessage(
           chatId,
-          `⚠️ رصيدك غير كافٍ! التكلفة المطلوبة \`$${totalCost.toFixed(2)}\` ورصيدك \`$${(user?.balance ?? 0).toFixed(2)}\`.`,
+          `⚠️ رصيدك غير كافٍ! التكلفة المطلوبة \`${this.fmtMoney(totalCost, from.id)}\` ورصيدك \`${this.fmtMoney(user?.balance ?? 0, from.id)}\`.`,
           undefined,
           'Markdown'
         );
@@ -5151,8 +5255,8 @@ class TelegramBotBridge {
           `🏷️ *الخدمة:* ${svc.name}\n` +
           `🎯 *الرابط:* \`${state.targetLink}\`\n` +
           `📊 *الكمية:* \`${qty}\`\n` +
-          `💰 *المبلغ المخصوم:* \`$${totalCost.toFixed(2)}\`\n` +
-          `💵 *الرصيد المتبقي:* \`$${remaining.toFixed(2)}\``,
+          `💰 *المبلغ المخصوم:* \`${this.fmtMoney(totalCost, from.id)}\`\n` +
+          `💵 *الرصيد المتبقي:* \`${this.fmtMoney(remaining, from.id)}\``,
         [[{ text: `🔄 فحص حالة الطلب في ${provName}`, callback_data: `check_smm_${order.id}` }]],
         'Markdown'
       );
@@ -5260,7 +5364,7 @@ class TelegramBotBridge {
 
     const kb: InlineKeyboard = slice.map((c) => [
       {
-        text: `${c.arabicCountryName} — $${c.sellPrice.toFixed(2)} (متاح: ${c.count})`,
+        text: `${c.arabicCountryName} — ${this.fmtMoney(c.sellPrice, chatId)} (متاح: ${c.count})`,
         callback_data: `herosms_buy_${code}_${c.countryId}`,
       },
     ]);
@@ -5311,7 +5415,7 @@ class TelegramBotBridge {
     if (user.balance < sellPrice) {
       await this.sendMessage(
         chatId,
-        `⚠️ رصيدك غير كافٍ! سعر الرقم \`$${sellPrice.toFixed(2)}\` ورصيدك \`$${user.balance.toFixed(2)}\`.`,
+        `⚠️ رصيدك غير كافٍ! سعر الرقم \`${this.fmtMoney(sellPrice, user)}\` ورصيدك \`${this.fmtMoney(user.balance, user)}\`.`,
         undefined,
         'Markdown'
       );
@@ -5366,7 +5470,7 @@ class TelegramBotBridge {
         `📞 *الرقم:* \`+${liveRes.data.phone}\`\n` +
         `🏷️ *البرنامج:* ${appLabel}\n` +
         `🌍 *الدولة:* ${countryLabel}\n` +
-        `💰 *المبلغ المخصوم:* \`$${sellPrice.toFixed(2)}\` (المتبقي: \`$${remBal.toFixed(2)}\`)\n` +
+        `💰 *المبلغ المخصوم:* \`${this.fmtMoney(sellPrice, user)}\` (المتبقي: \`${this.fmtMoney(remBal, user)}\`)\n` +
         '━━━━━━━━━━━━━━━━━━\n' +
         '⏳ *كود التفعيل (SMS):* `بانتظار وصول الكود...`\n' +
         '💡 الاستبدال يتم فقط عند اختيارك عبر الضغط على «تغيير الرقم».',
@@ -5444,7 +5548,7 @@ class TelegramBotBridge {
 
     const kb: InlineKeyboard = slice.map((s) => [
       {
-        text: `#${s.service} | ${s.name.slice(0, 32)} — $${s.sellRate.toFixed(2)}/1K`,
+        text: `#${s.service} | ${s.name.slice(0, 32)} — ${this.fmtMoney(s.sellRate, chatId)}/1K`,
         callback_data: `jap_svc_${s.service}`,
       },
     ]);
@@ -5488,7 +5592,7 @@ class TelegramBotBridge {
       `🆔 *رقم الخدمة (ID):* \`#${svc.service}\`\n` +
       `🏷️ *الاسم:* ${svc.name}\n` +
       `📂 *القسم:* ${svc.category}\n` +
-      `💰 *السعر لكل 1000:* \`$${svc.sellRate.toFixed(2)}\`\n` +
+      `💰 *السعر لكل 1000:* \`${this.fmtMoney(svc.sellRate, chatId)}\`\n` +
       `📊 *الحد الأدنى / الأقصى:* \`${svc.min}\` — \`${svc.max}\`\n` +
       `🛡️ *الضمان (Refill):* ${svc.refill ? 'نعم' : 'لا'} | *الإلغاء:* ${svc.cancel ? 'متاح' : 'غير متاح'}`;
 
@@ -5568,8 +5672,8 @@ class TelegramBotBridge {
       (providerName ? `🔌 *المزود:* ${providerName}\n` : '') +
       `🎯 *الرابط / المعرف:* \`${targetLink}\`\n` +
       `📊 *الكمية:* \`${quantity}\`\n` +
-      `💰 *المبلغ المخصوم:* \`$${cost.toFixed(2)}\`\n` +
-      `💵 *الرصيد المتبقي:* \`$${remaining.toFixed(2)}\`\n`;
+      `💰 *المبلغ المخصوم:* \`${this.fmtMoney(cost, from.id)}\`\n` +
+      `💵 *الرصيد المتبقي:* \`${this.fmtMoney(remaining, from.id)}\`\n`;
     if (externalOrderId) {
       successText += `🌐 *${providerName || 'API'} Order ID:* \`#${externalOrderId}\`\n`;
     }
@@ -5883,7 +5987,7 @@ class TelegramBotBridge {
       const stockTxt = c.count > 0 ? ` (${c.count.toLocaleString()})` : '';
       kb.push([
         {
-          text: `${c.countryName.slice(0, 26)}${stockTxt} — $${c.sellPrice.toFixed(2)}`,
+          text: `${c.countryName.slice(0, 26)}${stockTxt} — ${this.fmtMoney(c.sellPrice, chatId)}`,
           callback_data: cb,
         },
       ]);
@@ -5952,7 +6056,7 @@ class TelegramBotBridge {
     if (user.balance < sellPrice) {
       await this.sendMessage(
         chatId,
-        `⚠️ *رصيدك غير كافٍ!*\nالسعر المطلوب: \`$${sellPrice.toFixed(2)}\`\nرصيدك الحالي: \`$${user.balance.toFixed(2)}\``,
+        `⚠️ *رصيدك غير كافٍ!*\nالسعر المطلوب: \`${this.fmtMoney(sellPrice, user)}\`\nرصيدك الحالي: \`${this.fmtMoney(user.balance, user)}\``,
         [[{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu' }]],
         'Markdown'
       );
@@ -6007,8 +6111,8 @@ class TelegramBotBridge {
         `📱 *التطبيق:* ${appLabel}\n` +
         `🌍 *الدولة:* ${countryLabel}\n` +
         `📞 *الرقم:* \`+${buyRes.phoneNumber.replace(/^\+/, '')}\`\n` +
-        `💰 *المبلغ المخصوم:* \`$${sellPrice.toFixed(2)}\`\n` +
-        `💵 *الرصيد المتبقي:* \`$${remaining.toFixed(2)}\`\n\n` +
+        `💰 *المبلغ المخصوم:* \`${this.fmtMoney(sellPrice, user)}\`\n` +
+        `💵 *الرصيد المتبقي:* \`${this.fmtMoney(remaining, user)}\`\n\n` +
         '💡 الاستبدال يتم فقط عند اختيارك عبر زر «تغيير الرقم». تحكم بالرقم من الأزرار أدناه:',
       buildSmsOrderActionKeyboard(order.id),
       'Markdown'
@@ -6131,7 +6235,7 @@ class TelegramBotBridge {
 
     const kb: InlineKeyboard = slice.map((s) => [
       {
-        text: `#${s.id} | ${s.name.slice(0, 32)} — $${s.sellPrice.toFixed(2)}/1K`,
+        text: `#${s.id} | ${s.name.slice(0, 32)} — ${this.fmtMoney(s.sellPrice, chatId)}/1K`,
         callback_data: `mp_smm_v_${providerId}|${s.id}`.slice(0, 64),
       },
     ]);
@@ -6193,7 +6297,7 @@ class TelegramBotBridge {
       `🆔 *رقم الخدمة (ID):* \`#${svc.id}\`\n` +
       `🏷️ *الاسم:* ${svc.name}\n` +
       `📂 *القسم:* ${svc.category}\n` +
-      `💰 *السعر لكل 1000:* \`$${svc.sellPrice.toFixed(2)}\`\n` +
+      `💰 *السعر لكل 1000:* \`${this.fmtMoney(svc.sellPrice, chatId)}\`\n` +
       `📊 *الحد الأدنى / الأقصى:* \`${svc.min ?? 10}\` — \`${svc.max ?? 100000}\`\n` +
       `🛡️ *الضمان (Refill):* ${svc.refill ? 'نعم' : 'لا'} | *الإلغاء:* ${svc.cancel ? 'متاح' : 'غير متاح'}`;
 
@@ -6257,8 +6361,8 @@ class TelegramBotBridge {
           `💰 *تم إلغاء الرقم واسترداد 100% من الرصيد (#${event.order.id})*\n` +
             '━━━━━━━━━━━━━━━━━━\n' +
             `${event.error || `لا تتوفر أرقام بديلة حالياً في ${event.providerName}.`}\n` +
-            `💵 *المبلغ المسترد:* \`$${(event.refundedAmount ?? 0).toFixed(2)}\`\n` +
-            `💳 *رصيدك الحالي:* \`$${(event.newBalance ?? 0).toFixed(2)}\``,
+            `💵 *المبلغ المسترد:* \`${this.fmtMoney(event.refundedAmount ?? 0, chatId)}\`\n` +
+            `💳 *رصيدك الحالي:* \`${this.fmtMoney(event.newBalance ?? 0, chatId)}\``,
           [[{ text: '📱 تصفح برمجيات الأرقام', callback_data: 'all_api_providers' }]],
           'Markdown'
         );

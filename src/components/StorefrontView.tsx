@@ -819,17 +819,17 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                   </div>
 
                   {order.sms_code && (
-                    <div className="flex items-center justify-between rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm">
-                      <span className="flex items-center gap-2 text-emerald-300 font-semibold">
-                        <CheckCircle2 className="h-4 w-4" /> كود التفعيل (OTP):
-                        <span className="font-mono text-base font-bold text-white">{order.sms_code}</span>
+                    <div className="sms-code-arrival flex items-center justify-between rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2.5 text-sm shadow-lg shadow-emerald-500/10">
+                      <span className="flex items-center gap-2.5 text-emerald-200 font-bold">
+                        <CheckCircle2 className="h-4 w-4 text-emerald-400 animate-pulse" /> كود التفعيل (OTP):
+                        <span className="font-mono text-base font-extrabold tracking-wider text-white">{order.sms_code}</span>
                       </span>
                       <button
                         type="button"
                         onClick={() => copyText(order.sms_code!)}
-                        className="flex items-center gap-1 rounded-md bg-emerald-500/20 px-2.5 py-1 text-xs text-emerald-200 hover:bg-emerald-500/30"
+                        className="flex items-center gap-1 rounded-md bg-emerald-500 px-3 py-1 text-xs font-bold text-slate-950 hover:bg-emerald-400 transition"
                       >
-                        <Copy className="h-3.5 w-3.5" /> نسخ
+                        <Copy className="h-3.5 w-3.5" /> نسخ الكود
                       </button>
                     </div>
                   )}

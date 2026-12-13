@@ -416,7 +416,11 @@ class TelegramBotBridge {
           },
         });
         const startFrame = captured[captured.length - 1];
-        const targetCallback = opts.categoryId ? `cat_${opts.categoryId}` : undefined;
+        const targetCallback = opts.categoryId
+          ? `cat_${opts.categoryId}`
+          : opts.serviceId
+            ? `svc_${opts.serviceId}`
+            : undefined;
         startMenuHasButton = Boolean(
           startFrame &&
             (!targetCallback ||
@@ -431,7 +435,9 @@ class TelegramBotBridge {
           buttons: startFrame?.keyboard ?? [],
         });
 
-        // Step 2: Simulate pressing main button (cat_<id>)
+        let discoveredSvcId: number | undefined = opts.serviceId;
+
+        // Step 2: Simulate pressing category button if supplied (admin testing)
         if (opts.categoryId) {
           captured.length = 0;
           await this.handleUpdate({
@@ -463,49 +469,50 @@ class TelegramBotBridge {
             buttons: catFrame?.keyboard ?? [],
           });
 
-          const targetSvcId =
-            opts.serviceId ??
-            (svcButtons[0]?.callback_data
-              ? Number.parseInt(svcButtons[0].callback_data.replace('svc_', ''), 10)
-              : undefined);
-
-          // Step 3: Simulate selecting a service inside that button
-          if (targetSvcId && Number.isFinite(targetSvcId)) {
-            captured.length = 0;
-            await this.handleUpdate({
-              update_id: Date.now() + 2,
-              callback_query: {
-                id: 'test_cq_svc',
-                from: {
-                  id: testUser.telegram_id,
-                  username: testUser.username,
-                  first_name: testUser.first_name,
-                },
-                data: `svc_${targetSvcId}`,
-                message: {
-                  message_id: 9001,
-                  chat: { id: testUser.telegram_id },
-                },
-              },
-            });
-            const svcFrame = captured[captured.length - 1];
-            const hasOrderOrDepositBtn = Boolean(
-              svcFrame?.keyboard
-                .flat()
-                .some(
-                  (b) =>
-                    b.callback_data === `order_start_${targetSvcId}` ||
-                    b.callback_data === 'deposit_menu'
-                )
-            );
-            serviceOpensWithProvider = Boolean(svcFrame && hasOrderOrDepositBtn);
-            steps.push({
-              stepName: '3. فتح تفاصيل الخدمة والمزود المرتبط بها',
-              ok: serviceOpensWithProvider,
-              screenText: svcFrame?.text ?? '',
-              buttons: svcFrame?.keyboard ?? [],
-            });
+          if (!discoveredSvcId && svcButtons[0]?.callback_data) {
+            discoveredSvcId = Number.parseInt(svcButtons[0].callback_data.replace('svc_', ''), 10);
           }
+        }
+
+        // Step 3: Simulate selecting a service (inside category or standalone)
+        if (discoveredSvcId && Number.isFinite(discoveredSvcId)) {
+          if (!opts.categoryId) {
+            servicesFoundInButton = 1;
+          }
+          captured.length = 0;
+          await this.handleUpdate({
+            update_id: Date.now() + 2,
+            callback_query: {
+              id: 'test_cq_svc',
+              from: {
+                id: testUser.telegram_id,
+                username: testUser.username,
+                first_name: testUser.first_name,
+              },
+              data: `svc_${discoveredSvcId}`,
+              message: {
+                message_id: 9001,
+                chat: { id: testUser.telegram_id },
+              },
+            },
+          });
+          const svcFrame = captured[captured.length - 1];
+          const hasOrderOrDepositBtn = Boolean(
+            svcFrame?.keyboard
+              .flat()
+              .some(
+                (b) =>
+                  b.callback_data === `order_start_${discoveredSvcId}` ||
+                  b.callback_data === 'deposit_menu'
+              )
+          );
+          serviceOpensWithProvider = Boolean(svcFrame && hasOrderOrDepositBtn);
+          steps.push({
+            stepName: '3. فتح تفاصيل الخدمة والمزود المرتبط بها',
+            ok: serviceOpensWithProvider,
+            screenText: svcFrame?.text ?? '',
+            buttons: svcFrame?.keyboard ?? [],
+          });
         }
 
         // Step 4: Simulate slash command execution if requested
@@ -535,19 +542,26 @@ class TelegramBotBridge {
         }
 
         const allOk = opts.commandText
-          ? commandExecuted && (!opts.categoryId || (startMenuHasButton && buttonOpensCategory))
+          ? commandExecuted &&
+            (!opts.categoryId || (startMenuHasButton && buttonOpensCategory)) &&
+            (!opts.serviceId || serviceOpensWithProvider)
           : Boolean(
               startMenuHasButton &&
-                (!opts.categoryId || (buttonOpensCategory && (servicesFoundInButton === 0 || serviceOpensWithProvider)))
+                (!opts.categoryId || (buttonOpensCategory && (servicesFoundInButton === 0 || serviceOpensWithProvider))) &&
+                (!opts.serviceId || serviceOpensWithProvider)
             );
 
         const summary = opts.categoryId
           ? allOk
             ? `تم التحقق بنجاح: الزر ظاهر في /start ويعرض ${servicesFoundInButton} خدمة مرتبطة وجاهزة للطلب.`
             : 'تم تشغيل الاختبار — تحقق من ربط الزر أو إضافة خدمات مفعلة داخله.'
-          : commandExecuted
-            ? `تم تنفيذ الأمر ${opts.commandText} داخل البوت بنجاح.`
-            : 'تعذر تنفيذ الأمر داخل البوت.';
+          : opts.serviceId
+            ? serviceOpensWithProvider
+              ? 'تم التحقق بنجاح: الخدمة المباشرة جاهزة وتعمل مع المزود المرتبط بدون ربطها بأي قسم.'
+              : 'تعذر التحقق من فتح الخدمة داخل البوت.'
+            : commandExecuted
+              ? `تم تنفيذ الأمر ${opts.commandText} داخل البوت بنجاح.`
+              : 'تعذر تنفيذ الأمر داخل البوت.';
 
         return {
           ok: allOk,
@@ -1006,7 +1020,7 @@ class TelegramBotBridge {
 
     if (cmd.action_type === 'category') {
       const catId = Number.parseInt(cmd.action_value, 10);
-      await this.renderCategoryView(chatId, undefined, user, catId);
+      await this.renderCategoryView(chatId, undefined, user, catId, undefined, from.id === ADMIN_ID);
       return;
     }
 
@@ -1037,7 +1051,7 @@ class TelegramBotBridge {
     // Builtin routes
     switch (cmd.action_value) {
       case 'categories_menu':
-        await this.renderCategoriesMenuScreen(chatId, undefined);
+        await this.renderCategoriesMenuScreen(chatId, undefined, from.id === ADMIN_ID);
         return;
       case 'my_orders':
         await this.renderOrdersScreen(chatId, undefined, user);
@@ -1085,11 +1099,8 @@ class TelegramBotBridge {
           '• `/buy wa 53 herosms` (واتساب السعودية — Hero-SMS)\n' +
           '• `/buy wa 187 grizzlysms` (واتساب أمريكا — GrizzlySMS)\n' +
           '• `/buy tg 16 fivesim` (تليجرام بريطانيا — 5sim)\n\n' +
-          'أو اختر من الأقسام والأزرار أدناه:',
-        [
-          [{ text: '🛍️ تصفح جميع الأقسام والخدمات', callback_data: 'categories_menu' }],
-          [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu' }],
-        ],
+          'أو اختر من أزرار القائمة الرئيسية أدناه:',
+        [[{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu' }]],
         'Markdown'
       );
       return;
@@ -1282,10 +1293,7 @@ class TelegramBotBridge {
       chatId,
       msgId,
       text,
-      [
-        [{ text: '🛍️ طلب خدمة جديدة', callback_data: 'categories_menu' }],
-        ...this.getBackMainButtonRow(),
-      ],
+      this.getBackMainButtonRow(),
       'Markdown'
     );
   }
@@ -1325,7 +1333,22 @@ class TelegramBotBridge {
     await this.sendOrEdit(chatId, msgId, text, kb, 'Markdown');
   }
 
-  private async renderCategoriesMenuScreen(chatId: number, msgId: number | undefined): Promise<void> {
+  private async renderCategoriesMenuScreen(
+    chatId: number,
+    msgId: number | undefined,
+    isAdmin = false
+  ): Promise<void> {
+    if (!isAdmin) {
+      await this.sendOrEdit(
+        chatId,
+        msgId,
+        'ℹ️ *الأقسام مخفية عن المستخدمين*\n━━━━━━━━━━━━━━━━━━\nتظهر الأقسام في لوحة الإدارة للاختبار والتجربة فقط.\nيمكنك الطلب مباشرة عبر أزرار الخدمات في القائمة الرئيسية للبوت.',
+        this.getBackMainButtonRow(),
+        'Markdown'
+      );
+      return;
+    }
+
     const categories = db.getCategories();
     const allButtons = db.getBotButtons(true);
     const findSystemBtn = (targetVal: string) =>
@@ -1350,7 +1373,7 @@ class TelegramBotBridge {
       this.getBuiltinButtonCustomReply('categories_menu') ||
       db.getSetting(
         'categories_menu_text',
-        '🛍️ *الأقسام والخدمات المتوفرة:*\n━━━━━━━━━━━━━━━━━━\nاختر القسم أو المزود المباشر أدناه لاستعراض الخدمات والأسعار:'
+        '🧪 *أقسام الاختبار والتجربة (وضع المشرف فقط):*\n━━━━━━━━━━━━━━━━━━\nاختر القسم لاختبار خدماته قبل إضافتها لأزرار البوت:'
       );
 
     const kb: InlineKeyboard = [];
@@ -1390,7 +1413,7 @@ class TelegramBotBridge {
 
     const emptyNote =
       categories.length === 0 && !showHero && !showJap
-        ? '\n\n⚠️ لا توجد أقسام ظاهرة حالياً.'
+        ? '\n\n⚠️ لا توجد أقسام اختبار نشطة حالياً.'
         : '';
     await this.sendOrEdit(chatId, msgId, `${menuHeader}${emptyNote}`, kb, 'Markdown');
   }
@@ -1432,7 +1455,6 @@ class TelegramBotBridge {
           { text: '📱 برمجيات Hero-SMS', callback_data: 'herosms_apps_p_0' },
           { text: '🚀 خدمات JAP', callback_data: 'jap_cats_p_0' },
         ],
-        [{ text: '🛍️ تصفح أقسام البوت', callback_data: 'categories_menu' }],
         ...this.getBackMainButtonRow(),
       ],
       'Markdown'
@@ -1444,8 +1466,27 @@ class TelegramBotBridge {
     msgId: number | undefined,
     user: UserRecord,
     catId: number,
-    callbackId?: string
+    callbackId?: string,
+    isAdmin = user.telegram_id === ADMIN_ID
   ): Promise<void> {
+    if (!isAdmin) {
+      if (callbackId) {
+        await this.answerCallback(
+          callbackId,
+          '⚠️ الأقسام مخفية عن المستخدمين — يرجى الاختيار من أزرار القائمة الرئيسية.',
+          true
+        );
+      } else {
+        await this.sendOrEdit(
+          chatId,
+          msgId,
+          '⚠️ الأقسام مخفية عن المستخدمين وتظهر في لوحة الإدارة فقط للاختبار. يرجى الطلب عبر أزرار القائمة الرئيسية.',
+          this.getBackMainButtonRow()
+        );
+      }
+      return;
+    }
+
     const cat = db.getCategoryById(catId);
     if (!cat || !cat.is_active) {
       if (callbackId) {
@@ -1506,8 +1547,8 @@ class TelegramBotBridge {
     callbackId?: string
   ): Promise<void> {
     const svc = db.getServiceById(svcId);
-    const parentCat = svc ? db.getCategoryById(svc.category_id) : null;
-    if (!svc || !svc.is_active || !parentCat || !parentCat.is_active) {
+    const parentCat = svc && svc.category_id > 0 ? db.getCategoryById(svc.category_id) : null;
+    if (!svc || !svc.is_active) {
       if (callbackId) {
         await this.answerCallback(callbackId, '⚠️ هذه الخدمة مخفية أو غير متوفرة حالياً.', true);
       } else {
@@ -1530,7 +1571,7 @@ class TelegramBotBridge {
     const renderedCustomReply = customTemplate
       ? renderServiceReplyMessage(customTemplate, {
           serviceName: svc.name,
-          categoryName: parentCat.name,
+          categoryName: parentCat?.name || 'خدمة مباشرة',
           providerName: linkedProvider?.name ?? svc.provider_name ?? 'تنفيذ مباشر',
           description: svc.description,
           price: svc.price,
@@ -1563,7 +1604,7 @@ class TelegramBotBridge {
           },
         ]);
       }
-      kb.push([{ text: '🔙 العودة للخدمات', callback_data: `cat_${svc.category_id}` }]);
+      kb.push(...this.getBackMainButtonRow());
       await this.sendOrEdit(chatId, msgId, text, kb);
       return;
     }
@@ -1598,7 +1639,7 @@ class TelegramBotBridge {
         },
       ]);
     }
-    kb.push([{ text: '🔙 العودة للخدمات', callback_data: `cat_${svc.category_id}` }]);
+    kb.push(...this.getBackMainButtonRow());
     await this.sendOrEdit(chatId, msgId, text, kb, 'Markdown');
   }
 
@@ -1805,7 +1846,7 @@ class TelegramBotBridge {
     // ---- Categories & Services ----
     if (data === 'categories_menu') {
       await this.answerCallback(cq.id);
-      await this.renderCategoriesMenuScreen(chatId, msgId);
+      await this.renderCategoriesMenuScreen(chatId, msgId, from.id === ADMIN_ID);
       return;
     }
 
@@ -1842,6 +1883,7 @@ class TelegramBotBridge {
         }) || promptTemplate;
 
       const keyboard = buildTelegramSubmenuKeyboard(db.getBotButtons(false), btn, {
+        isAdmin: from.id === ADMIN_ID,
         showHero,
         showJap,
         heroLabel,
@@ -1878,6 +1920,7 @@ class TelegramBotBridge {
       const keyboard =
         children.length > 0
           ? buildTelegramSubmenuKeyboard(db.getBotButtons(false), btn, {
+              isAdmin: from.id === ADMIN_ID,
               showHero: db.getSetting('show_herosms_section', '1') === '1',
               showJap: db.getSetting('show_jap_section', '1') === '1',
               heroLabel: db.getSetting('herosms_section_label', '📱 جميع برمجيات Hero-SMS'),
@@ -2226,7 +2269,7 @@ class TelegramBotBridge {
 
     if (data.startsWith('cat_')) {
       const catId = Number.parseInt(data.replace('cat_', ''), 10);
-      await this.renderCategoryView(chatId, msgId, user, catId, cq.id);
+      await this.renderCategoryView(chatId, msgId, user, catId, cq.id, from.id === ADMIN_ID);
       return;
     }
 
@@ -2240,8 +2283,7 @@ class TelegramBotBridge {
       await this.answerCallback(cq.id);
       const svcId = Number.parseInt(data.replace('order_start_', ''), 10);
       const svc = db.getServiceById(svcId);
-      const parentCat = svc ? db.getCategoryById(svc.category_id) : null;
-      if (!svc || !svc.is_active || !parentCat || !parentCat.is_active) {
+      if (!svc || !svc.is_active) {
         await this.sendMessage(chatId, '⚠️ هذه الخدمة مخفية أو غير موجودة حالياً.');
         return;
       }
@@ -5149,7 +5191,7 @@ class TelegramBotBridge {
       }
       kb.push(navRow);
     }
-    kb.push([{ text: '🔙 العودة للأقسام', callback_data: 'categories_menu' }]);
+    kb.push(...this.getBackMainButtonRow());
 
     const customHeroHeader = db.getSetting(
       'herosms_section_text',
@@ -5344,7 +5386,7 @@ class TelegramBotBridge {
       if (safePage < totalPages - 1) navRow.push({ text: 'التالي ⬅️', callback_data: `jap_cats_p_${safePage + 1}` });
       kb.push(navRow);
     }
-    kb.push([{ text: '🔙 العودة للأقسام', callback_data: 'categories_menu' }]);
+    kb.push(...this.getBackMainButtonRow());
 
     const customJapHeader = db.getSetting(
       'jap_section_text',

@@ -66,7 +66,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     parent_button_id: null,
     row_width: 'full',
     sort_order: 10,
-    is_active: true,
+    is_active: false,
     is_system: true,
   },
   {
@@ -499,16 +499,24 @@ export function resolveTelegramInlineButton(
  */
 export function packBotButtonRows(
   buttons: BotMenuButtonRecord[],
-  opts?: { showHero?: boolean; showJap?: boolean; parentButtonId?: number | null }
+  opts?: { showHero?: boolean; showJap?: boolean; parentButtonId?: number | null; isAdmin?: boolean }
 ): BotMenuButtonRecord[][] {
   const showHero = opts?.showHero ?? true;
   const showJap = opts?.showJap ?? true;
   const targetParent = opts?.parentButtonId ?? null;
+  const isAdmin = opts?.isAdmin ?? false;
 
   const visible = [...buttons]
     .filter((b) => {
       if (!b.is_active) return false;
       if ((b.parent_button_id ?? null) !== targetParent) return false;
+      // Hide categories and category-menu buttons from non-admin Telegram users
+      if (!isAdmin) {
+        if (b.target_type === 'category') return false;
+        if (b.target_type === 'builtin' && b.target_value.trim() === 'categories_menu') {
+          return false;
+        }
+      }
       if (b.is_system && b.target_type === 'builtin') {
         if (b.target_value === 'herosms_apps_p_0' && !showHero) return false;
         if (b.target_value === 'jap_cats_p_0' && !showJap) return false;
@@ -561,6 +569,7 @@ export function buildTelegramMainMenuKeyboard(
     showHero: opts.showHero,
     showJap: opts.showJap,
     parentButtonId: null,
+    isAdmin: opts.isAdmin,
   });
 
   const kb: TelegramInlineButton[][] = [];
@@ -597,6 +606,7 @@ export function buildTelegramSubmenuKeyboard(
   buttons: BotMenuButtonRecord[],
   parentButton: Pick<BotMenuButtonRecord, 'id' | 'parent_button_id'>,
   opts?: {
+    isAdmin?: boolean;
     showHero?: boolean;
     showJap?: boolean;
     heroLabel?: string;
@@ -606,6 +616,7 @@ export function buildTelegramSubmenuKeyboard(
   }
 ): TelegramInlineButton[][] {
   const packed = packBotButtonRows(buttons, {
+    isAdmin: opts?.isAdmin ?? false,
     showHero: opts?.showHero,
     showJap: opts?.showJap,
     parentButtonId: parentButton.id,

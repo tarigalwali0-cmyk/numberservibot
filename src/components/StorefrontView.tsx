@@ -295,7 +295,7 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
   const showJapSection = data.settings.show_jap_section !== '0';
 
   const navItems: Array<{ id: UserSection; label: string; icon: typeof ShoppingBag }> = [
-    { id: 'catalog', label: 'الأقسام والخدمات', icon: ShoppingBag },
+    { id: 'catalog', label: data.isAdmin ? 'الأقسام والخدمات' : 'الخدمات المتاحة', icon: ShoppingBag },
     { id: 'grizzlysms', label: 'برمجيات Grizzly SMS', icon: Smartphone },
     { id: 'smspool', label: 'برمجيات SMSPool', icon: Shield },
     { id: 'smmkings', label: 'خدمات SMMKings', icon: Crown },
@@ -380,7 +380,11 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
       {/* Custom Admin Bot Buttons Quick-Access Bar */}
       {(() => {
         const customButtons = (data.botButtons ?? []).filter(
-          (b) => !b.is_system && b.is_active && (b.parent_button_id ?? null) === null
+          (b) =>
+            !b.is_system &&
+            b.is_active &&
+            (b.parent_button_id ?? null) === null &&
+            (data.isAdmin || b.target_type !== 'category')
         );
         if (customButtons.length === 0) return null;
         return (
@@ -493,33 +497,35 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => setSelectedCategoryId('all')}
-              className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
-                selectedCategoryId === 'all'
-                  ? 'bg-slate-100 text-slate-950'
-                  : 'bg-slate-900 text-slate-300 border border-slate-800 hover:border-slate-700'
-              }`}
-            >
-              الكل ({data.services.length})
-            </button>
-            {data.categories.map((cat) => (
+          {data.categories.length > 0 && (
+            <div className="flex flex-wrap gap-2">
               <button
-                key={cat.id}
                 type="button"
-                onClick={() => setSelectedCategoryId(cat.id)}
+                onClick={() => setSelectedCategoryId('all')}
                 className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
-                  selectedCategoryId === cat.id
+                  selectedCategoryId === 'all'
                     ? 'bg-slate-100 text-slate-950'
                     : 'bg-slate-900 text-slate-300 border border-slate-800 hover:border-slate-700'
                 }`}
               >
-                {cat.icon} {cat.name}
+                الكل ({data.services.length})
               </button>
-            ))}
-          </div>
+              {data.categories.map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setSelectedCategoryId(cat.id)}
+                  className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+                    selectedCategoryId === cat.id
+                      ? 'bg-slate-100 text-slate-950'
+                      : 'bg-slate-900 text-slate-300 border border-slate-800 hover:border-slate-700'
+                  }`}
+                >
+                  {cat.icon} {cat.name}
+                </button>
+              ))}
+            </div>
+          )}
 
           {activeCategory?.description && (
             <div className="rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-3 text-sm text-slate-300">
@@ -562,7 +568,7 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                     <div className="space-y-3">
                       <div className="flex items-start justify-between gap-2">
                         <span className="text-xs text-slate-400">
-                          {svc.category_icon} {svc.category_name}
+                          {data.isAdmin ? `${svc.category_icon} ${svc.category_name}` : '🏷️ خدمة متوفرة'}
                         </span>
                         <span className={`shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${badge.cls}`}>
                           {badge.label}

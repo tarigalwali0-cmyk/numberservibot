@@ -889,31 +889,43 @@ export function importProviderServicesToBot(
     return { ok: false, addedCount: 0, skippedCount: 0, error: 'لم يتم تحديد أي خدمات للاستيراد.' };
   }
 
-  let category =
-    opts?.categoryId && Number.isFinite(opts.categoryId)
-      ? db.getCategoryById(opts.categoryId) ?? undefined
+  const explicitCategoryId =
+    opts?.categoryId !== undefined && Number.isFinite(opts.categoryId)
+      ? Math.trunc(opts.categoryId)
       : undefined;
 
-  if (!category) {
+  let resolvedCategoryId = 0;
+  if (explicitCategoryId === 0) {
+    resolvedCategoryId = 0;
+  } else if (explicitCategoryId && explicitCategoryId > 0) {
+    const existingCat = db.getCategoryById(explicitCategoryId);
+    if (!existingCat) {
+      return { ok: false, addedCount: 0, skippedCount: 0, error: 'تعذر تحديد القسم المستهدف.' };
+    }
+    resolvedCategoryId = existingCat.id;
+  } else if (opts?.addToMainMenu) {
+    // Publishing directly as a bot button: keep standalone without linking to any category
+    resolvedCategoryId = 0;
+  } else {
     const targetCatName =
       def.category === 'sms' ? `خدمات أرقام ${def.name} (API)` : `خدمات سوشيال ${def.name} (API)`;
     const targetIcon = def.category === 'sms' ? '📲' : '🚀';
 
-    category = db
+    let category = db
       .getAllCategoriesAdmin()
       .find((c) => c.name.trim().toLowerCase() === targetCatName.toLowerCase());
     if (!category) {
       const newCatId = db.addCategory(
         targetCatName,
         targetIcon,
-        `جميع الخدمات المستوردة مباشرة عبر API من موقع ${def.name}.`
+        `جميع الخدمات المستوردة مباشرة عبر API من موقع ${def.name} للاختبار والتجربة.`
       );
       category = db.getCategoryById(newCatId) ?? undefined;
     }
-  }
-
-  if (!category) {
-    return { ok: false, addedCount: 0, skippedCount: 0, error: 'تعذر إنشاء أو تحديد القسم المستهدف.' };
+    if (!category) {
+      return { ok: false, addedCount: 0, skippedCount: 0, error: 'تعذر إنشاء أو تحديد القسم المستهدف.' };
+    }
+    resolvedCategoryId = category.id;
   }
 
   // Deduplicate within the target category (or globally across that provider if not attaching to a custom button section)
@@ -922,7 +934,12 @@ export function importProviderServicesToBot(
   for (const svc of db.getAllServicesAdmin(true)) {
     const pName = normalizeProviderKey(svc.provider_name ?? '');
     if (pName !== targetProviderKey || !svc.api_service_id) continue;
-    if (opts?.categoryId && svc.category_id !== category.id && opts.allowDuplicateAcrossCategories !== false) {
+    if (
+      explicitCategoryId &&
+      explicitCategoryId > 0 &&
+      svc.category_id !== resolvedCategoryId &&
+      opts?.allowDuplicateAcrossCategories !== false
+    ) {
       continue;
     }
     existingKeys.add(svc.api_service_id.trim().toLowerCase());
@@ -981,7 +998,7 @@ export function importProviderServicesToBot(
     const replyMsg = (item.replyMessage ?? opts?.replyMessage ?? '').trim() || null;
 
     const createdId = db.addService(
-      category.id,
+      resolvedCategoryId,
       displayName,
       desc,
       safePrice,
@@ -1014,7 +1031,7 @@ export function importProviderServicesToBot(
     ok: true,
     addedCount,
     skippedCount,
-    categoryId: category.id,
+    categoryId: resolvedCategoryId,
     addedServiceIds,
     addedButtons,
   };
@@ -1066,28 +1083,39 @@ export function importSmsCountryServiceToBot(
     return { ok: true, serviceId: existingId, alreadyExists: true };
   }
 
-  let category =
-    opts.categoryId && Number.isFinite(opts.categoryId)
-      ? db.getCategoryById(opts.categoryId) ?? undefined
+  const explicitCatId =
+    opts.categoryId !== undefined && Number.isFinite(opts.categoryId)
+      ? Math.trunc(opts.categoryId)
       : undefined;
 
-  if (!category) {
+  let resolvedCategoryId = 0;
+  if (explicitCatId === 0) {
+    resolvedCategoryId = 0;
+  } else if (explicitCatId && explicitCatId > 0) {
+    const existingCat = db.getCategoryById(explicitCatId);
+    if (!existingCat) {
+      return { ok: false, error: 'تعذر تحديد القسم المناسب لإضافة الخدمة.' };
+    }
+    resolvedCategoryId = existingCat.id;
+  } else if (opts.addToMainMenu) {
+    resolvedCategoryId = 0;
+  } else {
     const targetCatName = `خدمات أرقام ${def.name} (API)`;
-    category = db
+    let category = db
       .getAllCategoriesAdmin()
       .find((c) => c.name.trim().toLowerCase() === targetCatName.toLowerCase());
     if (!category) {
       const newCatId = db.addCategory(
         targetCatName,
         '📲',
-        `خدمات الأرقام المخصصة المستوردة عبر API من موقع ${def.name}.`
+        `خدمات الأرقام المخصصة المستوردة عبر API من موقع ${def.name} للاختبار والتجربة.`
       );
       category = db.getCategoryById(newCatId) ?? undefined;
     }
-  }
-
-  if (!category) {
-    return { ok: false, error: 'تعذر تحديد القسم المناسب لإضافة الخدمة.' };
+    if (!category) {
+      return { ok: false, error: 'تعذر تحديد القسم المناسب لإضافة الخدمة.' };
+    }
+    resolvedCategoryId = category.id;
   }
 
   const safePrice =
@@ -1101,7 +1129,7 @@ export function importSmsCountryServiceToBot(
   const replyMsg = (opts.replyMessage ?? '').trim() || null;
 
   const createdId = db.addService(
-    category.id,
+    resolvedCategoryId,
     displayName,
     description,
     safePrice,
@@ -1129,7 +1157,7 @@ export function importSmsCountryServiceToBot(
   return {
     ok: true,
     serviceId: createdId,
-    categoryId: category.id,
+    categoryId: resolvedCategoryId,
     botButtonId,
     alreadyExists: false,
   };

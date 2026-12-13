@@ -263,14 +263,8 @@ export function validateAndActivateButtonTarget(norm: {
     if (!targetSvc) {
       return { ok: false, error: 'الخدمة المحددة غير موجودة في قاعدة البيانات.' };
     }
-    if (norm.is_active !== false) {
-      if (!targetSvc.is_active) {
-        db.updateService(targetSvc.id, { is_active: true });
-      }
-      const targetCat = db.getCategoryById(targetSvc.category_id);
-      if (targetCat && !targetCat.is_active) {
-        db.updateCategory(targetCat.id, { is_active: true });
-      }
+    if (norm.is_active !== false && !targetSvc.is_active) {
+      db.updateService(targetSvc.id, { is_active: true });
     }
   }
   if (norm.target_type === 'category') {

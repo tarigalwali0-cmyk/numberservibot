@@ -169,6 +169,20 @@ test('generateTelegramReplyMarkupConfig packs full/half rows and maps services/c
   assert.equal(cfg.reply_markup.inline_keyboard[2][0].url, 'https://t.me/numberservicbot');
   assert.equal(cfg.reply_markup.inline_keyboard[3][0].callback_data, 'admin_panel');
 
+  const userOnlyCfg = generateTelegramReplyMarkupConfig({
+    buttons: sampleButtons,
+    services: sampleServices,
+    categories: sampleCategories,
+    providers: sampleProviders,
+    includeAdminButton: false,
+    asAdmin: false,
+    botUsername: 'numberservicbot',
+  });
+  assert.equal(
+    userOnlyCfg.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === 'categories_menu'),
+    false
+  );
+
   assert.equal(cfg.catalog_summary.countries_count, 2);
   assert.equal(cfg.services_matrix[0].app_code, 'wa');
   assert.equal(cfg.services_matrix[0].country_code, '53');
@@ -177,16 +191,49 @@ test('generateTelegramReplyMarkupConfig packs full/half rows and maps services/c
   assert.ok(cfg.metrics.maxCallbackBytes <= 64);
 });
 
-test('validateBotButtonStructure detects healthy, missing targets, invalid URLs, and 64-byte overflow', () => {
-  const healthy = validateBotButtonStructure({
-    buttons: sampleButtons,
-    services: sampleServices,
+test('validateBotButtonStructure detects healthy standalone services, admin-only category warnings, missing targets, invalid URLs, and 64-byte overflow', () => {
+  const standaloneServices: ServiceRecord[] = [
+    ...sampleServices,
+    {
+      id: 12,
+      category_id: 0,
+      category_name: 'بدون قسم (مربوطة مباشرة بالبوت)',
+      category_icon: '🏷️',
+      name: 'خدمة مستقلة بدون قسم',
+      description: 'مربوطة مباشرة بالزر',
+      price: 2.0,
+      min_amount: 1,
+      max_amount: 1,
+      api_type: 'sms',
+      api_service_id: 'wa:53',
+      provider_name: 'GrizzlySMS',
+      is_active: true,
+    },
+  ];
+
+  const standaloneOnlyButtons = sampleButtons.slice(1);
+  const cleanHealthy = validateBotButtonStructure({
+    buttons: standaloneOnlyButtons,
+    services: standaloneServices,
     categories: sampleCategories,
     providers: sampleProviders,
   });
-  assert.equal(healthy.status, 'healthy');
-  assert.equal(healthy.errorCount, 0);
-  assert.equal(healthy.passedCount, 4);
+  assert.equal(cleanHealthy.status, 'healthy');
+  assert.equal(cleanHealthy.errorCount, 0);
+  assert.equal(cleanHealthy.passedCount, 3);
+
+  const withAdminCatMenu = validateBotButtonStructure({
+    buttons: sampleButtons,
+    services: standaloneServices,
+    categories: sampleCategories,
+    providers: sampleProviders,
+  });
+  assert.equal(withAdminCatMenu.status, 'warnings');
+  assert.ok(
+    withAdminCatMenu.checks
+      .find((c) => c.buttonId === 1)
+      ?.issues.some((i) => i.code === 'ADMIN_ONLY_CATEGORY_BUTTON')
+  );
 
   const brokenButtons: BotMenuButtonRecord[] = [
     ...sampleButtons,
@@ -288,6 +335,17 @@ test('simulateTelegramBotStep navigates main menu -> categories -> category -> s
   assert.equal(svc10.routeType, 'service');
   assert.ok(svc10.messageLines.some((l) => l.includes('wa')));
   assert.ok(svc10.messageLines.some((l) => l.includes('53')));
+  assert.equal(
+    svc10.keyboard.flat().some((b) => b.callback_data?.startsWith('cat_')),
+    false,
+    'Simulated service view must not expose category back buttons'
+  );
+
+  const blockedUserCats = simulateTelegramBotStep('categories_menu', {
+    ...state,
+    asAdmin: false,
+  });
+  assert.equal(blockedUserCats.routeType, 'error');
 
   const orderPreview = simulateTelegramBotStep('order_sim_10', state);
   assert.equal(orderPreview.routeType, 'order_preview');

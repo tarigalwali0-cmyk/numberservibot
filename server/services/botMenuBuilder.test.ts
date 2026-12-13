@@ -97,14 +97,30 @@ test('buildTelegramMainMenuKeyboard packs full/half rows, maps service/category/
   const userKb = buildTelegramMainMenuKeyboard(buttons, { isAdmin: false });
   assert.equal(userKb.length, 2);
   assert.deepEqual(userKb[0], [{ text: 'زر عريض', callback_data: 'svc_1' }]);
-  assert.deepEqual(userKb[1], [
-    { text: 'نصف 1', callback_data: 'cat_2' },
-    { text: 'نصف 2', url: 'https://t.me/numberservicbot' },
-  ]);
+  assert.deepEqual(userKb[1], [{ text: 'نصف 2', url: 'https://t.me/numberservicbot' }]);
 
   const adminKb = buildTelegramMainMenuKeyboard(buttons, { isAdmin: true });
   assert.equal(adminKb.length, 3);
+  assert.deepEqual(adminKb[1], [
+    { text: 'نصف 1', callback_data: 'cat_2' },
+    { text: 'نصف 2', url: 'https://t.me/numberservicbot' },
+  ]);
   assert.equal(adminKb[2][0].callback_data, 'admin_dashboard');
+
+  const defaultUserKb = buildTelegramMainMenuKeyboard(
+    DEFAULT_BOT_MENU_BUTTONS.map((b, idx) => ({
+      ...b,
+      id: idx + 1,
+      is_system: true,
+      created_at: '',
+    })),
+    { isAdmin: false }
+  );
+  assert.equal(
+    defaultUserKb.flat().some((b) => b.callback_data === 'categories_menu'),
+    false,
+    'Default user keyboard must not include categories_menu'
+  );
 });
 
 test('Telegram /admin can manually add a named button linked to a specific service, see it in /start, rename it, and delete it', async () => {

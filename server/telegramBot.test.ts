@@ -70,7 +70,11 @@ test('Telegram /start registers referred user cleanly with cleared menu and rend
     const kb = (sent.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> })
       .inline_keyboard;
     const callbacks = kb.flat().map((b) => b.callback_data);
-    assert.ok(callbacks.includes('categories_menu'));
+    assert.equal(
+      callbacks.includes('categories_menu'),
+      false,
+      'Regular Telegram users must not see categories_menu'
+    );
     assert.ok(callbacks.includes('deposit_menu'));
     assert.ok(callbacks.includes('my_profile'));
     assert.ok(callbacks.includes('my_orders'));
@@ -239,109 +243,135 @@ test('config normalizes 100... Telegram channel IDs and detects placeholder URLs
 test('Telegram /admin can hide/show categories and edit category custom text manually', async () => {
   const calls = setupMockTransport();
   const originalCat = db.getCategoryById(1)!;
+  const originalActive = originalCat.is_active;
   const originalDesc = originalCat.description;
 
-  // 1. Open manage categories
-  await telegramBot.handleUpdate({
-    update_id: 100,
-    callback_query: {
-      id: 'cq_m_cats',
-      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
-      data: 'adm_manage_cats',
-      message: { message_id: 50, chat: { id: ADMIN_ID } },
-    },
-  });
-  const manageEdit = [...calls].reverse().find((c) => c.method === 'editMessageText');
-  assert.ok(manageEdit);
-  const manageCallbacks = (
-    manageEdit.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> }
-  ).inline_keyboard
-    .flat()
-    .map((b) => b.callback_data);
-  assert.ok(manageCallbacks.includes('adm_cat_opts_1'));
-  assert.ok(manageCallbacks.includes('adm_psec_herosms'));
-  assert.ok(manageCallbacks.includes('adm_psec_jap'));
+  try {
+    // 1. Open manage categories
+    await telegramBot.handleUpdate({
+      update_id: 100,
+      callback_query: {
+        id: 'cq_m_cats',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: 'adm_manage_cats',
+        message: { message_id: 50, chat: { id: ADMIN_ID } },
+      },
+    });
+    const manageEdit = [...calls].reverse().find((c) => c.method === 'editMessageText');
+    assert.ok(manageEdit);
+    const manageCallbacks = (
+      manageEdit.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> }
+    ).inline_keyboard
+      .flat()
+      .map((b) => b.callback_data);
+    assert.ok(manageCallbacks.includes('adm_cat_opts_1'));
+    assert.ok(manageCallbacks.includes('adm_psec_herosms'));
+    assert.ok(manageCallbacks.includes('adm_psec_jap'));
 
-  // 2. Toggle hide category #1
-  await telegramBot.handleUpdate({
-    update_id: 101,
-    callback_query: {
-      id: 'cq_hide_cat',
-      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
-      data: 'adm_toggle_cat_1',
-      message: { message_id: 50, chat: { id: ADMIN_ID } },
-    },
-  });
-  assert.equal(db.getCategoryById(1)!.is_active, false);
+    // 2. Toggle hide category #1
+    await telegramBot.handleUpdate({
+      update_id: 101,
+      callback_query: {
+        id: 'cq_hide_cat',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: 'adm_toggle_cat_1',
+        message: { message_id: 50, chat: { id: ADMIN_ID } },
+      },
+    });
+    assert.equal(db.getCategoryById(1)!.is_active, false);
 
-  // Customer viewing categories_menu should NOT see cat_1
-  await telegramBot.handleUpdate({
-    update_id: 102,
-    callback_query: {
-      id: 'cq_cust_cats',
-      from: { id: 500100200, first_name: 'أحمد' },
-      data: 'categories_menu',
-      message: { message_id: 51, chat: { id: 500100200 } },
-    },
-  });
-  const custCatsEdit = [...calls].reverse().find((c) => c.method === 'editMessageText');
-  const custCallbacks = (
-    custCatsEdit!.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> }
-  ).inline_keyboard
-    .flat()
-    .map((b) => b.callback_data);
-  assert.equal(custCallbacks.includes('cat_1'), false);
+    // Admin testing categories_menu should NOT see hidden cat_1, and regular customer is blocked from categories
+    await telegramBot.handleUpdate({
+      update_id: 102,
+      callback_query: {
+        id: 'cq_adm_cats',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: 'categories_menu',
+        message: { message_id: 51, chat: { id: ADMIN_ID } },
+      },
+    });
+    const admCatsEdit = [...calls].reverse().find((c) => c.method === 'editMessageText');
+    const admCallbacks = (
+      admCatsEdit!.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> }
+    ).inline_keyboard
+      .flat()
+      .map((b) => b.callback_data);
+    assert.equal(admCallbacks.includes('cat_1'), false);
 
-  // 3. Re-show category #1
-  await telegramBot.handleUpdate({
-    update_id: 103,
-    callback_query: {
-      id: 'cq_show_cat',
-      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
-      data: 'adm_toggle_cat_1',
-      message: { message_id: 50, chat: { id: ADMIN_ID } },
-    },
-  });
-  assert.equal(db.getCategoryById(1)!.is_active, true);
+    await telegramBot.handleUpdate({
+      update_id: 1021,
+      callback_query: {
+        id: 'cq_cust_cats_blocked',
+        from: { id: 500100200, first_name: 'أحمد' },
+        data: 'categories_menu',
+        message: { message_id: 51, chat: { id: 500100200 } },
+      },
+    });
+    const custBlockedEdit = [...calls].reverse().find((c) => c.method === 'editMessageText');
+    assert.ok(String(custBlockedEdit?.payload.text ?? '').includes('الأقسام مخفية عن المستخدمين'));
 
-  // 4. Edit custom text inside category #1
-  await telegramBot.handleUpdate({
-    update_id: 104,
-    callback_query: {
-      id: 'cq_edit_desc',
-      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
-      data: 'adm_edit_cat_desc_1',
-      message: { message_id: 50, chat: { id: ADMIN_ID } },
-    },
-  });
-  const customCategoryText = 'عروض حصرية لأرقام واتساب بضمان وصول الكود خلال ثوانٍ!';
-  await telegramBot.handleUpdate({
-    update_id: 105,
-    message: {
-      message_id: 52,
-      chat: { id: ADMIN_ID },
-      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
-      text: customCategoryText,
-    },
-  });
-  assert.equal(db.getCategoryById(1)!.description, customCategoryText);
+    // 3. Re-show category #1
+    await telegramBot.handleUpdate({
+      update_id: 103,
+      callback_query: {
+        id: 'cq_show_cat',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: 'adm_toggle_cat_1',
+        message: { message_id: 50, chat: { id: ADMIN_ID } },
+      },
+    });
+    assert.equal(db.getCategoryById(1)!.is_active, true);
 
-  // Customer opening cat_1 should see the new custom text
-  await telegramBot.handleUpdate({
-    update_id: 106,
-    callback_query: {
-      id: 'cq_open_cat_1',
-      from: { id: 500100200, first_name: 'أحمد' },
-      data: 'cat_1',
-      message: { message_id: 53, chat: { id: 500100200 } },
-    },
-  });
-  const custCatView = [...calls].reverse().find((c) => c.method === 'editMessageText');
-  assert.ok(String(custCatView!.payload.text).includes(customCategoryText));
+    // 4. Edit custom text inside category #1
+    await telegramBot.handleUpdate({
+      update_id: 104,
+      callback_query: {
+        id: 'cq_edit_desc',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: 'adm_edit_cat_desc_1',
+        message: { message_id: 50, chat: { id: ADMIN_ID } },
+      },
+    });
+    const customCategoryText = 'عروض حصرية لأرقام واتساب بضمان وصول الكود خلال ثوانٍ!';
+    await telegramBot.handleUpdate({
+      update_id: 105,
+      message: {
+        message_id: 52,
+        chat: { id: ADMIN_ID },
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        text: customCategoryText,
+      },
+    });
+    assert.equal(db.getCategoryById(1)!.description, customCategoryText);
 
-  // Restore original description
-  db.updateCategory(1, { description: originalDesc });
-  telegramBot.setApiTransport(null);
+    // Admin opening cat_1 for testing sees custom text; regular customer opening cat_1 is blocked
+    await telegramBot.handleUpdate({
+      update_id: 106,
+      callback_query: {
+        id: 'cq_adm_open_cat_1',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: 'cat_1',
+        message: { message_id: 53, chat: { id: ADMIN_ID } },
+      },
+    });
+    const admCatView = [...calls].reverse().find((c) => c.method === 'editMessageText');
+    assert.ok(String(admCatView!.payload.text).includes(customCategoryText));
+
+    await telegramBot.handleUpdate({
+      update_id: 1061,
+      callback_query: {
+        id: 'cq_cust_open_cat_1',
+        from: { id: 500100200, first_name: 'أحمد' },
+        data: 'cat_1',
+        message: { message_id: 54, chat: { id: 500100200 } },
+      },
+    });
+    const custCatBlocked = [...calls].reverse().find((c) => c.method === 'answerCallbackQuery');
+    assert.ok(String(custCatBlocked?.payload.text ?? '').includes('مخفية'));
+  } finally {
+    db.updateCategory(1, { is_active: originalActive, description: originalDesc });
+    telegramBot.setApiTransport(null);
+  }
 });
 
 test('Telegram /admin can hide/show individual services and live Hero-SMS/JAP sections and edit their texts', async () => {
@@ -413,9 +443,9 @@ test('Telegram /admin can hide/show individual services and live Hero-SMS/JAP se
     update_id: 115,
     callback_query: {
       id: 'cq_cats_check',
-      from: { id: 500100200, first_name: 'أحمد' },
+      from: { id: ADMIN_ID, first_name: 'المشرف العام' },
       data: 'categories_menu',
-      message: { message_id: 63, chat: { id: 500100200 } },
+      message: { message_id: 63, chat: { id: ADMIN_ID } },
     },
   });
   const menuCall = [...calls].reverse().find((c) => c.method === 'editMessageText');
@@ -1059,6 +1089,64 @@ test('Step-by-step WhatsApp button setup imports provider services and passes li
   db.deleteService(createdSvcId);
   db.deleteBotButton(btn.id);
   db.deleteCategory(catId);
+});
+
+test('Standalone service linked to a bot button requires no category and omits cat_ back buttons for Telegram users', async () => {
+  const calls = setupMockTransport();
+  const standaloneSvcId = db.addService(
+    0,
+    'رقم واتساب مستقل بدون قسم',
+    'خدمة مستقلة مباشرة من الزر',
+    1.95,
+    1,
+    1,
+    'sms',
+    'wa:53',
+    'GrizzlySMS'
+  );
+  const directBtn = db.addBotButton({
+    label: '📲 واتساب مباشر مستقل',
+    target_type: 'service',
+    target_value: String(standaloneSvcId),
+    row_width: 'full',
+    is_active: true,
+  });
+
+  try {
+    const report = await telegramBot.testBotButtonAndServicesFlow({
+      serviceId: standaloneSvcId,
+    });
+    assert.equal(report.ok, true);
+    assert.equal(report.checks.startMenuHasButton, true);
+    assert.equal(report.checks.serviceOpensWithProvider, true);
+
+    await telegramBot.handleUpdate({
+      update_id: 1099,
+      callback_query: {
+        id: 'cq_standalone_svc',
+        from: { id: 500100200, first_name: 'أحمد' },
+        data: `svc_${standaloneSvcId}`,
+        message: { message_id: 77, chat: { id: 500100200 } },
+      },
+    });
+    const svcMsg = [...calls].reverse().find((c) => c.method === 'editMessageText');
+    assert.ok(svcMsg);
+    const kbFlat = (
+      svcMsg.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(kbFlat.some((b) => b.callback_data === `order_start_${standaloneSvcId}`));
+    assert.equal(
+      kbFlat.some((b) => b.callback_data?.startsWith('cat_')),
+      false,
+      'Customer service view must never show a category back button'
+    );
+  } finally {
+    db.deleteBotButton(directBtn.id);
+    db.deleteService(standaloneSvcId);
+    telegramBot.setApiTransport(null);
+  }
 });
 
 test('Dashboard controls default bot main menu, SMS order, navigation, and admin buttons in real-time', async () => {

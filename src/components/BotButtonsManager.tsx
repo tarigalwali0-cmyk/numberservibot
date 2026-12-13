@@ -56,8 +56,8 @@ interface Props {
 
 const TARGET_TYPE_LABELS: Record<BotButtonTargetType, string> = {
   submenu: 'قائمة فرعية (تحتوي أزرار بالداخل)',
-  service: 'ربط بخدمة محددة',
-  category: 'ربط بقسم خدمات',
+  service: 'ربط بخدمة محددة (مباشرة بدون قسم)',
+  category: 'ربط بقسم اختبار (للإدارة فقط — مخفي عن المستخدمين)',
   provider: 'ربط بمزود API مباشر',
   text: 'رسالة نصية مخصصة',
   url: 'رابط خارجي (URL)',
@@ -88,7 +88,6 @@ export const BotButtonsManager: React.FC<Props> = ({
   const [rowWidth, setRowWidth] = useState<BotButtonRowWidth>('full');
   const [serviceLinkMode, setServiceLinkMode] = useState<'existing' | 'create_new'>('existing');
   const [newSvcName, setNewSvcName] = useState('');
-  const [newSvcCategoryId, setNewSvcCategoryId] = useState<string>(() => String(categories[0]?.id ?? ''));
   const [newSvcProviderId, setNewSvcProviderId] = useState<string>(
     () => providers[0]?.id ?? 'manual'
   );
@@ -265,12 +264,11 @@ export const BotButtonsManager: React.FC<Props> = ({
     const template = targetType === 'text' ? targetValue : replyMessage;
     if (!template.trim()) return null;
     if (targetType === 'service' && serviceLinkMode === 'create_new') {
-      const cat = categories.find((c) => String(c.id) === newSvcCategoryId);
       const prov = providers.find((p) => p.id === newSvcProviderId);
       const parsedPrice = Number.parseFloat(newSvcPrice);
       return renderClientServiceReply(template, {
         serviceName: newSvcName.trim() || label.trim() || 'الخدمة الجديدة',
-        categoryName: cat?.name || 'عام',
+        categoryName: 'خدمة مباشرة',
         providerName: prov?.name || 'تنفيذ مباشر',
         description: newSvcDescription.trim() || 'تنفيذ تلقائي فوري',
         price: Number.isFinite(parsedPrice) ? parsedPrice : 1,
@@ -281,10 +279,13 @@ export const BotButtonsManager: React.FC<Props> = ({
       });
     }
     if (targetType === 'service' && selectedServicePreview) {
-      const cat = categories.find((c) => c.id === selectedServicePreview.category_id);
+      const cat =
+        selectedServicePreview.category_id > 0
+          ? categories.find((c) => c.id === selectedServicePreview.category_id)
+          : undefined;
       return renderClientServiceReply(template, {
         serviceName: selectedServicePreview.name,
-        categoryName: cat?.name || selectedServicePreview.category_name || 'عام',
+        categoryName: cat?.name || 'خدمة مباشرة',
         providerName: selectedServicePreview.provider_name || 'تنفيذ مباشر',
         description: selectedServicePreview.description,
         price: selectedServicePreview.price,
@@ -316,7 +317,6 @@ export const BotButtonsManager: React.FC<Props> = ({
     replyMessage,
     serviceLinkMode,
     newSvcName,
-    newSvcCategoryId,
     newSvcProviderId,
     newSvcPrice,
     newSvcMin,
@@ -335,9 +335,6 @@ export const BotButtonsManager: React.FC<Props> = ({
       const firstSvc = filteredServices[0] || services[0];
       setTargetValue(String(firstSvc?.id ?? ''));
       setReplyMessage(firstSvc?.reply_message || '');
-      if (!newSvcCategoryId && categories[0]) {
-        setNewSvcCategoryId(String(categories[0].id));
-      }
       if (!firstSvc) {
         setServiceLinkMode('create_new');
       }
@@ -348,7 +345,7 @@ export const BotButtonsManager: React.FC<Props> = ({
       setTargetValue(providers[0]?.id ?? 'herosms');
       setReplyMessage('');
     } else if (nextType === 'builtin') {
-      setTargetValue('categories_menu');
+      setTargetValue('herosms_apps_p_0');
       setReplyMessage('');
     } else {
       setTargetValue('');
@@ -387,8 +384,7 @@ export const BotButtonsManager: React.FC<Props> = ({
     if (btn.target_type === 'service') {
       const svc = services.find((s) => String(s.id) === btn.target_value);
       if (!svc) return `خدمة محذوفة (#${btn.target_value})`;
-      const cat = categories.find((c) => c.id === svc.category_id);
-      return `${cat ? `${cat.icon} ${cat.name} ← ` : ''}${svc.name} ($${svc.price.toFixed(2)}${svc.provider_name ? ` • ${svc.provider_name}` : ''})`;
+      return `${svc.name} ($${svc.price.toFixed(2)}${svc.provider_name ? ` • ${svc.provider_name}` : ''})`;
     }
     if (btn.target_type === 'category') {
       const cat = categories.find((c) => String(c.id) === btn.target_value);
@@ -477,12 +473,7 @@ export const BotButtonsManager: React.FC<Props> = ({
     }
 
     if (isInlineCreateService) {
-      const catIdNum = Number.parseInt(newSvcCategoryId || String(categories[0]?.id ?? ''), 10);
       const parsedPrice = Number.parseFloat(newSvcPrice);
-      if (!Number.isFinite(catIdNum) || catIdNum <= 0) {
-        onNotify('يرجى اختيار قسم للخدمة الجديدة أولاً.', 'warning');
-        return;
-      }
       if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
         onNotify('يرجى إدخال سعر صحيح للخدمة الجديدة.', 'warning');
         return;
@@ -496,7 +487,6 @@ export const BotButtonsManager: React.FC<Props> = ({
       if (targetType === 'submenu') {
         resolvedTargetValue = resolvedTargetValue || DEFAULT_SUBMENU_PROMPT_TEXT;
       } else if (isInlineCreateService) {
-        const catIdNum = Number.parseInt(newSvcCategoryId || String(categories[0]?.id ?? ''), 10);
         const parsedPrice = Number.parseFloat(newSvcPrice);
         const selectedProv = providers.find((p) => p.id === newSvcProviderId);
         const resolvedApiType = selectedProv ? selectedProv.category : 'manual';
@@ -512,7 +502,7 @@ export const BotButtonsManager: React.FC<Props> = ({
         const cleanReplyForSvc = replyMessage.trim() || null;
 
         const svcRes = await api.addService({
-          categoryId: catIdNum,
+          categoryId: 0,
           name: newSvcName.trim() || label.trim(),
           description: newSvcDescription.trim() || 'تنفيذ تلقائي فوري',
           price: parsedPrice,
@@ -897,7 +887,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                   اختر الخدمات المضافة لربطها كأزرار فرعية داخل «{activeParentButton.label}» وحفظها فوراً
                 </div>
                 <div className="text-[11px] text-slate-400">
-                  سيتم تفعيل الخدمات المختارة وقسمها تلقائياً لضمان عملها فوراً داخل بوت التلجرام.
+                  سيتم ربط وتفعيل الخدمات المختارة مباشرة على هذا الزر دون ربطها بأي قسم في بوت التلجرام.
                 </div>
               </div>
               <span className="text-xs font-bold text-sky-300">
@@ -921,10 +911,11 @@ export const BotButtonsManager: React.FC<Props> = ({
                 onChange={(e) => setBatchCategoryFilter(e.target.value)}
                 className="sm:col-span-4 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
               >
-                <option value="all">كل الأقسام ({categories.length})</option>
+                <option value="all">كل الخدمات ({services.length})</option>
+                <option value="0">🏷️ خدمات مستقلة بدون قسم</option>
                 {categories.map((c) => (
                   <option key={c.id} value={String(c.id)}>
-                    {c.icon} {c.name}
+                    🧪 اختبار: {c.name}
                   </option>
                 ))}
               </select>
@@ -974,8 +965,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                           className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-emerald-500"
                         />
                         <span className="truncate font-semibold">
-                          {svc.category_icon ? `${svc.category_icon} ` : ''}
-                          {svc.name}
+                          🏷️ {svc.name}
                         </span>
                       </span>
                       <span className="shrink-0 font-mono text-[11px] text-slate-400">
@@ -1031,12 +1021,7 @@ export const BotButtonsManager: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={() =>
-                  setLabel(
-                    `${selectedServicePreview.category_icon ? `${selectedServicePreview.category_icon} ` : '🏷️ '}${selectedServicePreview.name}`.slice(
-                      0,
-                      64
-                    )
-                  )
+                  setLabel(`🏷️ ${selectedServicePreview.name}`.slice(0, 64))
                 }
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-[11px] font-semibold text-sky-300 hover:bg-slate-800 whitespace-nowrap"
               >
@@ -1077,8 +1062,8 @@ export const BotButtonsManager: React.FC<Props> = ({
                   className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
                 >
                   <option value="submenu">📂 قائمة فرعية (يفتح خيارات وأزرار بداخله)</option>
-                  <option value="service">🏷️ ربط بخدمة محددة (بدقة القسم ← الخدمة)</option>
-                  <option value="category">📂 ربط بقسم خدمات كامل</option>
+                  <option value="service">🏷️ ربط بخدمة محددة (مباشرة بدون ربط بأي قسم)</option>
+                  <option value="category">🧪 ربط بقسم اختبار (للإدارة فقط — مخفي عن المستخدمين)</option>
                   <option value="provider">🌐 ربط بمزود API مباشر</option>
                   <option value="text">📝 رسالة نصية مخصصة</option>
                   <option value="url">🔗 رابط خارجي (URL)</option>
@@ -1141,9 +1126,6 @@ export const BotButtonsManager: React.FC<Props> = ({
                       type="button"
                       onClick={() => {
                         setServiceLinkMode('create_new');
-                        if (!newSvcCategoryId && categories[0]) {
-                          setNewSvcCategoryId(String(categories[0].id));
-                        }
                       }}
                       className={`rounded-md px-3 py-1.5 transition ${
                         serviceLinkMode === 'create_new'
@@ -1164,12 +1146,13 @@ export const BotButtonsManager: React.FC<Props> = ({
                         onChange={(e) => handleCategoryFilterChange(e.target.value)}
                         className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
                       >
-                        <option value="all">📂 كل الأقسام ({categories.length})</option>
+                        <option value="all">كل الخدمات ({services.length})</option>
+                        <option value="0">🏷️ خدمات مستقلة بدون قسم</option>
                         {categories.map((c) => {
                           const cnt = services.filter((s) => s.category_id === c.id).length;
                           return (
                             <option key={c.id} value={String(c.id)}>
-                              {c.icon} {c.name} ({cnt})
+                              🧪 اختبار: {c.name} ({cnt})
                             </option>
                           );
                         })}
@@ -1199,12 +1182,11 @@ export const BotButtonsManager: React.FC<Props> = ({
                       className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
                     >
                       {filteredServices.length === 0 && (
-                        <option value="">لا توجد خدمات مطابقة لهذا القسم أو البحث</option>
+                        <option value="">لا توجد خدمات مطابقة للبحث الحالي</option>
                       )}
                       {filteredServices.map((s) => (
                         <option key={s.id} value={String(s.id)}>
-                          {s.category_icon ? `${s.category_icon} ` : ''}
-                          {s.name} — ${s.price.toFixed(2)}
+                          🏷️ {s.name} — ${s.price.toFixed(2)}
                           {s.provider_name ? ` (${s.provider_name})` : ''}
                           {s.reply_message ? ' • [له رد مخصص]' : ''}
                         </option>
@@ -1231,37 +1213,19 @@ export const BotButtonsManager: React.FC<Props> = ({
                 ) : (
                   <div className="space-y-2.5 rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3">
                     <div className="text-[11px] font-bold text-emerald-300">
-                      أنشئ الخدمة الجديدة وحدد المزود والسعر لترتبط تلقائياً بهذا الزر:
+                      ✅ تُنشأ الخدمة مباشرة وترتبط بهذا الزر فقط — دون ربطها بأي قسم في البوت:
                     </div>
-                    <div className="grid gap-2.5 sm:grid-cols-2">
-                      <div>
-                        <label className="mb-1 block text-[11px] font-semibold text-slate-300">
-                          اسم الخدمة بالكتالوج (يأخذ اسم الزر إن تُرك فارغاً)
-                        </label>
-                        <input
-                          type="text"
-                          value={newSvcName}
-                          onChange={(e) => setNewSvcName(e.target.value)}
-                          placeholder={label.trim() || 'مثال: متابعين إنستقرام ثابت'}
-                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white placeholder:text-slate-500"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] font-semibold text-slate-300">
-                          القسم التابع له
-                        </label>
-                        <select
-                          value={newSvcCategoryId}
-                          onChange={(e) => setNewSvcCategoryId(e.target.value)}
-                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
-                        >
-                          {categories.map((c) => (
-                            <option key={c.id} value={String(c.id)}>
-                              {c.icon} {c.name}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-semibold text-slate-300">
+                        اسم الخدمة المرتبطة بالزر (يأخذ اسم الزر إن تُرك فارغاً)
+                      </label>
+                      <input
+                        type="text"
+                        value={newSvcName}
+                        onChange={(e) => setNewSvcName(e.target.value)}
+                        placeholder={label.trim() || 'مثال: متابعين إنستقرام ثابت'}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white placeholder:text-slate-500"
+                      />
                     </div>
 
                     <div className="grid gap-2.5 sm:grid-cols-3">
@@ -1355,9 +1319,12 @@ export const BotButtonsManager: React.FC<Props> = ({
             )}
 
             {targetType === 'category' && (
-              <div>
+              <div className="space-y-2">
+                <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                  ⚠️ تنبيه: الأقسام مخفية عن مستخدمي تليجرام وتظهر في لوحة الإدارة فقط للاختبار والتجربة. لربط خدمة للعملاء اختر «ربط بخدمة محددة».
+                </div>
                 <label className="mb-1.5 block text-xs font-semibold text-slate-300">
-                  اختر القسم المرتبط بالزر
+                  اختر قسم الاختبار المرتبط بالزر
                 </label>
                 <select
                   value={targetValue}
@@ -1490,7 +1457,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                       onChange={(e) => setSyncReplyToService(e.target.checked)}
                       className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-emerald-500"
                     />
-                    حفظ نفس رسالة الرد على الخدمة نفسها أيضاً (لتظهر حتى عند فتحها من داخل الأقسام)
+                    حفظ نفس رسالة الرد على الخدمة نفسها أيضاً
                   </label>
                 )}
 
@@ -2020,14 +1987,14 @@ export const BotButtonsManager: React.FC<Props> = ({
                           else if (nt === 'service') nv = String(services[0]?.id ?? '');
                           else if (nt === 'category') nv = String(categories[0]?.id ?? '');
                           else if (nt === 'provider') nv = providers[0]?.id ?? 'herosms';
-                          else if (nt === 'builtin') nv = 'categories_menu';
+                          else if (nt === 'builtin') nv = 'herosms_apps_p_0';
                           setEditDraft((p) => ({ ...p, target_type: nt, target_value: nv }));
                         }}
                         className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
                       >
                         <option value="submenu">قائمة فرعية (أزرار بالداخل)</option>
-                        <option value="service">ربط بخدمة محددة</option>
-                        <option value="category">ربط بقسم خدمات</option>
+                        <option value="service">ربط بخدمة محددة (مباشرة بدون قسم)</option>
+                        <option value="category">ربط بقسم اختبار (للإدارة فقط)</option>
                         <option value="provider">ربط بمزود API</option>
                         <option value="text">رسالة نصية مخصصة</option>
                         <option value="url">رابط خارجي (URL)</option>
@@ -2093,10 +2060,11 @@ export const BotButtonsManager: React.FC<Props> = ({
                           }}
                           className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
                         >
-                          <option value="all">كل الأقسام</option>
+                          <option value="all">كل الخدمات</option>
+                          <option value="0">🏷️ خدمات مستقلة بدون قسم</option>
                           {categories.map((c) => (
                             <option key={c.id} value={String(c.id)}>
-                              {c.icon} {c.name}
+                              🧪 {c.name}
                             </option>
                           ))}
                         </select>
@@ -2109,8 +2077,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                         >
                           {editFilteredServices.map((s) => (
                             <option key={s.id} value={String(s.id)}>
-                              {s.category_icon ? `${s.category_icon} ` : ''}
-                              {s.name} — ${s.price.toFixed(2)}
+                              🏷️ {s.name} — ${s.price.toFixed(2)}
                               {s.provider_name ? ` (${s.provider_name})` : ''}
                             </option>
                           ))}

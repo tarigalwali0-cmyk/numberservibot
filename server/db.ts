@@ -302,10 +302,7 @@ class InMemoryDatabase {
     const childButtons = allButtons.filter((b) => (b.parent_button_id ?? null) !== null).length;
     const submenus = allButtons.filter((b) => b.target_type === 'submenu').length;
     const linkedServiceButtons = allButtons.filter((b) => b.target_type === 'service').length;
-    const activeServices = Array.from(this.services.values()).filter((s) => {
-      const cat = this.categories.get(s.category_id);
-      return Boolean(s.is_active && cat?.is_active);
-    }).length;
+    const activeServices = this.getActiveServices().length;
 
     return {
       persistent: this.persistence.isPersistent(),
@@ -328,16 +325,14 @@ class InMemoryDatabase {
   }
 
   saveAllToDatabase() {
-    // Ensure active service-linked buttons never silently break because parent category/service was inactive
+    // Ensure active service-linked buttons keep their target service active without force-activating hidden/staging categories
     for (const btn of this.botButtons.values()) {
       if (!btn.is_active || btn.target_type !== 'service') continue;
       const svcId = Number.parseInt(btn.target_value, 10);
       if (!Number.isFinite(svcId)) continue;
       const svc = this.services.get(svcId);
-      if (svc) {
-        if (!svc.is_active) svc.is_active = true;
-        const cat = this.categories.get(svc.category_id);
-        if (cat && !cat.is_active) cat.is_active = true;
+      if (svc && !svc.is_active) {
+        svc.is_active = true;
       }
     }
     const savedAt = this.persistence.saveSnapshot(this.buildSnapshot());
@@ -836,18 +831,26 @@ class InMemoryDatabase {
   getActiveServices(): Array<
     ServiceRecord & { category_name: string; category_icon: string; category_is_active: boolean }
   > {
+    const linkedServiceIds = new Set<string>();
+    for (const btn of this.botButtons.values()) {
+      if (btn.is_active && btn.target_type === 'service') {
+        linkedServiceIds.add(btn.target_value.trim());
+      }
+    }
     const result: Array<
       ServiceRecord & { category_name: string; category_icon: string; category_is_active: boolean }
     > = [];
     for (const svc of this.services.values()) {
       if (!svc.is_active) continue;
-      const cat = this.categories.get(svc.category_id);
-      if (!cat || !cat.is_active) continue;
+      const cat = svc.category_id > 0 ? this.categories.get(svc.category_id) : undefined;
+      const isStandaloneOrLinked =
+        svc.category_id <= 0 || !cat || cat.is_active || linkedServiceIds.has(String(svc.id));
+      if (!isStandaloneOrLinked) continue;
       result.push({
         ...svc,
-        category_name: cat.name,
-        category_icon: cat.icon,
-        category_is_active: cat.is_active,
+        category_name: cat ? cat.name : 'بدون قسم (مربوطة مباشرة بالبوت)',
+        category_icon: cat ? cat.icon : '🏷️',
+        category_is_active: cat ? cat.is_active : true,
       });
     }
     return result.sort((a, b) => a.category_id - b.category_id || a.id - b.id);
@@ -862,14 +865,13 @@ class InMemoryDatabase {
       ServiceRecord & { category_name: string; category_icon: string; category_is_active: boolean }
     > = [];
     for (const svc of this.services.values()) {
-      const cat = this.categories.get(svc.category_id);
-      if (!cat) continue;
-      if (!includeHidden && (!svc.is_active || !cat.is_active)) continue;
+      const cat = svc.category_id > 0 ? this.categories.get(svc.category_id) : undefined;
+      if (!includeHidden && (!svc.is_active || (cat && !cat.is_active))) continue;
       result.push({
         ...svc,
-        category_name: cat.name,
-        category_icon: cat.icon,
-        category_is_active: cat.is_active,
+        category_name: cat ? cat.name : 'بدون قسم (خدمة مستقلة)',
+        category_icon: cat ? cat.icon : '🏷️',
+        category_is_active: cat ? cat.is_active : true,
       });
     }
     return result.sort((a, b) => a.category_id - b.category_id || a.id - b.id);
@@ -930,7 +932,10 @@ class InMemoryDatabase {
   ): ServiceRecord | null {
     const svc = this.services.get(serviceId);
     if (!svc) return null;
-    if (updates.category_id !== undefined && this.categories.has(updates.category_id)) {
+    if (
+      updates.category_id !== undefined &&
+      (updates.category_id === 0 || this.categories.has(updates.category_id))
+    ) {
       svc.category_id = updates.category_id;
     }
     if (updates.name !== undefined && updates.name.trim()) {
@@ -1708,22 +1713,17 @@ class InMemoryDatabase {
           skippedServiceIds.push(svcId);
           continue;
         }
-        const cat = this.categories.get(svc.category_id);
         if (activateHidden) {
           if (!svc.is_active) {
             svc.is_active = true;
             activatedServiceIds.push(svc.id);
-          }
-          if (cat && !cat.is_active) {
-            cat.is_active = true;
           }
         }
         if (existingLinkedIds.has(String(svc.id))) {
           skippedServiceIds.push(svc.id);
           continue;
         }
-        const iconPrefix = cat?.icon ? `${cat.icon} ` : '🏷️ ';
-        const btnLabel = `${iconPrefix}${svc.name}`.trim().slice(0, 64);
+        const btnLabel = `🏷️ ${svc.name}`.trim().slice(0, 64);
         const created = this.addBotButton({
           label: btnLabel,
           target_type: 'service',

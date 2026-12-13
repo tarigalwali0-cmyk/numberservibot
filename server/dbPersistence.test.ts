@@ -122,7 +122,12 @@ test('SQLite persistence preserves root submenus, nested child buttons, newly cr
       const reloadedHiddenSvc = db2.getServiceById(hiddenSvcId);
       const reloadedHiddenCat = db2.getCategoryById(hiddenCatId);
       assert.equal(reloadedHiddenSvc?.is_active, true);
-      assert.equal(reloadedHiddenCat?.is_active, true);
+      assert.equal(reloadedHiddenCat?.is_active, false);
+      assert.equal(
+        db2.getActiveServices().some((s) => s.id === hiddenSvcId),
+        true,
+        'Linked active service stays available even when its staging category is inactive'
+      );
 
       assert.equal(db2.getSetting('welcome_text'), 'أهلاً بك في بوت الاختبار المحفوظ!');
       assert.equal(db2.getDefaultNavButton('back_main').label, '🏠 الرئيسية');
@@ -174,6 +179,61 @@ test('SQLite persistence remembers intentionally cleared zero bot buttons withou
     const db2 = createDatabaseInstance(tmp.file);
     try {
       assert.equal(db2.getBotButtons(true).length, 0);
+    } finally {
+      db2.closePersistence();
+    }
+  } finally {
+    fs.rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});
+
+test('SQLite persistence supports standalone services (category_id = 0) linked directly to bot buttons without categories', () => {
+  const tmp = makeTempDbPath('standalone-service');
+  try {
+    const db1 = createDatabaseInstance(tmp.file);
+    const standaloneSvcId = db1.addService(
+      0,
+      'خدمة رشق مستقلة بدون قسم',
+      'تفعيل مباشر بدون أي قسم',
+      2.5,
+      10,
+      5000,
+      'smm',
+      '1234',
+      'Peakerr'
+    );
+    const svcBtn = db1.addBotButton({
+      label: '⚡ خدمة رشق مستقلة',
+      target_type: 'service',
+      target_value: String(standaloneSvcId),
+      row_width: 'full',
+      is_active: true,
+    });
+    assert.equal(db1.getServiceById(standaloneSvcId)?.category_id, 0);
+    db1.saveAllToDatabase();
+    db1.closePersistence();
+
+    const db2 = createDatabaseInstance(tmp.file);
+    try {
+      const reloaded = db2.getServiceById(standaloneSvcId);
+      assert.ok(reloaded);
+      assert.equal(reloaded.category_id, 0);
+      assert.ok(db2.getActiveServices().some((s) => s.id === standaloneSvcId));
+      assert.ok(db2.getBotButtonById(svcBtn.id));
+
+      const svcScreen = simulateTelegramBotStep(`svc_${standaloneSvcId}`, {
+        buttons: db2.getBotButtons(true),
+        services: db2.getAllServicesAdmin(true),
+        categories: db2.getAllCategoriesAdmin(),
+        providers: [],
+        asAdmin: false,
+      });
+      assert.equal(svcScreen.routeType, 'service');
+      assert.equal(
+        svcScreen.keyboard.flat().some((b) => b.callback_data?.startsWith('cat_')),
+        false,
+        'Standalone service view must not show a category back button'
+      );
     } finally {
       db2.closePersistence();
     }

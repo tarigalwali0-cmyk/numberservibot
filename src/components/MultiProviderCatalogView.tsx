@@ -170,7 +170,7 @@ export default function MultiProviderCatalogView({
 
   // Publish-to-Bot Form inside the Tester Modal
   const [publishCustomName, setPublishCustomName] = useState('');
-  const [publishCategoryId, setPublishCategoryId] = useState('');
+  const [publishCategoryId, setPublishCategoryId] = useState('0');
   const [publishPrice, setPublishPrice] = useState('');
   const [publishReplyMessage, setPublishReplyMessage] = useState('');
   const [publishAddButton, setPublishAddButton] = useState(true);
@@ -348,7 +348,7 @@ export default function MultiProviderCatalogView({
     const defaultTitle =
       item.categoryType === 'sms' ? `رقم ${item.name} (${item.providerName})` : item.name;
     setPublishCustomName(defaultTitle);
-    setPublishCategoryId(importTargetCategoryId);
+    setPublishCategoryId(importTargetCategoryId || '0');
     setPublishPrice(item.sellPrice > 0 ? item.sellPrice.toFixed(2) : '0.75');
     setPublishReplyMessage('');
     setPublishAddButton(true);
@@ -477,7 +477,12 @@ export default function MultiProviderCatalogView({
     if (!testItem) return;
     setPublishingService(true);
     try {
-      const catId = publishCategoryId ? Number.parseInt(publishCategoryId, 10) : undefined;
+      const catId =
+        publishCategoryId === '0'
+          ? 0
+          : publishCategoryId
+            ? Number.parseInt(publishCategoryId, 10)
+            : 0;
       const finalPrice = Math.max(
         0.01,
         Number.parseFloat(publishPrice) ||
@@ -1097,10 +1102,11 @@ export default function MultiProviderCatalogView({
                 onChange={(e) => setImportTargetCategoryId(e.target.value)}
                 className="w-full rounded-xl border border-emerald-500/35 bg-slate-950 px-3 py-2 text-xs text-emerald-200 focus:border-emerald-400 focus:outline-none"
               >
-                <option value="">القسم التلقائي لكل موقع</option>
+                <option value="0">🏷️ بدون قسم — خدمة مستقلة للبوت (موصى به)</option>
+                <option value="">تصنيف الإدارة التلقائي (للاختبار فقط)</option>
                 {botCategories.map((cat) => (
                   <option key={cat.id} value={String(cat.id)}>
-                    أضف إلى: {cat.icon} {cat.name}
+                    تصنيف الإدارة: {cat.icon} {cat.name}
                   </option>
                 ))}
               </select>
@@ -1621,17 +1627,18 @@ export default function MultiProviderCatalogView({
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
                     <label className="mb-1 block text-xs font-semibold text-slate-300">
-                      القسم في البوت
+                      التصنيف (اختياري — للإدارة فقط)
                     </label>
                     <select
                       value={publishCategoryId}
                       onChange={(e) => setPublishCategoryId(e.target.value)}
                       className="w-full rounded-xl border border-slate-700 bg-slate-900 px-2.5 py-2 text-xs text-white focus:border-emerald-400 focus:outline-none"
                     >
-                      <option value="">إنشاء / استخدام قسم {testItem.providerName}</option>
+                      <option value="0">🏷️ بدون قسم — ربط مباشر بالبوت (موصى به)</option>
+                      <option value="">تصنيف الإدارة التلقائي ({testItem.providerName})</option>
                       {botCategories.map((cat) => (
                         <option key={cat.id} value={String(cat.id)}>
-                          {cat.icon} {cat.name}
+                          {cat.icon} {cat.name} (إدارة فقط)
                         </option>
                       ))}
                     </select>
@@ -1798,7 +1805,7 @@ export default function MultiProviderCatalogView({
                 <div className="grid gap-2 sm:grid-cols-2">
                   <div>
                     <label className="mb-1 block text-[11px] text-slate-400">
-                      القسم عند إضافة دولة كخدمة مستقلة بالبوت:
+                      التصنيف عند الإضافة للبوت (الأقسام مخفية عن عملاء تيليجرام):
                     </label>
                     <select
                       aria-label="القسم المستهدف لإضافة الدولة"
@@ -1806,7 +1813,8 @@ export default function MultiProviderCatalogView({
                       onChange={(e) => setTargetCategoryId(e.target.value)}
                       className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
                     >
-                      <option value="">القسم التلقائي (خدمات أرقام {activeSmsItem.providerName})</option>
+                      <option value="0">🏷️ بدون قسم — خدمة مستقلة للبوت</option>
+                      <option value="">تصنيف الإدارة التلقائي ({activeSmsItem.providerName})</option>
                       {botCategories.map((cat) => (
                         <option key={cat.id} value={String(cat.id)}>
                           {cat.icon} {cat.name}

@@ -85,11 +85,11 @@ const TAB_META: Record<AdminTab, { title: string; subtitle: string }> = {
   },
   buttons: {
     title: 'هيكلة أزرار البوت والردود المخصصة',
-    subtitle: 'تنظيم القائمة الرئيسية بدقة: اختيار القسم ثم الخدمة وتخصيص رسالة الرد التلقائي لكل زر.',
+    subtitle: 'تنظيم القائمة الرئيسية والأزرار الفرعية بدقة: ربط كل زر بخدمته مباشرة بدون أقسام وتخصيص رسالة الرد التلقائي.',
   },
   catalog: {
-    title: 'الأقسام والخدمات ورسائل الرد',
-    subtitle: 'إدارة الأقسام، تسعير الخدمات، ربط مزودي API، وتخصيص رسالة الرد التلقائي لكل خدمة.',
+    title: 'مختبر الأقسام والخدمات ورسائل الرد',
+    subtitle: 'الأقسام متاحة هنا في صفحة الإدارة للاختبار وتجربة الخدمات فقط (مخفية عن عملاء بوت تيليجرام)، مع إدارة تسعير الخدمات المستقلة ورسائل ردها.',
   },
   studio: {
     title: 'المحاكي وتصدير إعدادات البوت',
@@ -160,7 +160,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
     api_service_id: '',
     reply_message: '',
   });
-  const [svcCatId, setSvcCatId] = useState<string>('');
+  const [svcCatId, setSvcCatId] = useState<string>('0');
   const [svcName, setSvcName] = useState('');
   const [svcDesc, setSvcDesc] = useState('');
   const [svcReplyMsg, setSvcReplyMsg] = useState('');
@@ -206,9 +206,6 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
         pmMap[k] = v.details;
       }
       setPaymentDrafts(pmMap);
-      if (!svcCatId && data.categories[0]) {
-        setSvcCatId(String(data.categories[0].id));
-      }
       const pDrafts: Record<number, string> = {};
       for (const s of data.services) {
         pDrafts[s.id] = s.price.toFixed(2);
@@ -330,7 +327,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
         },
         {
           id: 'catalog',
-          label: 'الأقسام والخدمات',
+          label: 'مختبر الأقسام والخدمات',
           icon: FolderPlus,
           badge: overview.services.length,
         },
@@ -826,11 +823,16 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
               </div>
             </div>
 
-            {/* Categories Management */}
+            {/* Categories Management (Admin Testing & Staging Only) */}
             <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
-              <h3 className="text-base font-bold text-white">
-                إدارة الأقسام ({overview.categories.length})
-              </h3>
+              <div className="space-y-2">
+                <h3 className="text-base font-bold text-white">
+                  أقسام الاختبار والتجربة ({overview.categories.length})
+                </h3>
+                <div className="rounded-xl border border-amber-500/35 bg-amber-950/20 px-3 py-2 text-[11px] leading-relaxed text-amber-200">
+                  🧪 <strong className="font-bold">خاص بصفحة الإدارة فقط:</strong> الأقسام لا تظهر إطلاقاً لعملاء بوت تيليجرام أو المتجر، وتُستخدم هنا لتنظيم وتجربة الخدمات قبل ربطها كأزرار في البوت.
+                </div>
+              </div>
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
@@ -1062,13 +1064,15 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
               >
                 <div className="grid gap-3 sm:grid-cols-2">
                   <select
+                    aria-label="التصنيف أو قسم الاختبار"
                     value={svcCatId}
                     onChange={(e) => setSvcCatId(e.target.value)}
                     className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                   >
+                    <option value="0">🏷️ بدون قسم (خدمة مستقلة مربوطة بالبوت)</option>
                     {overview.categories.map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.icon} {c.name}
+                        {c.icon} {c.name} (للاختبار فقط)
                       </option>
                     ))}
                   </select>
@@ -1218,7 +1222,8 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                     onChange={(e) => setCatalogCategoryFilter(e.target.value)}
                     className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
                   >
-                    <option value="all">كل الأقسام</option>
+                    <option value="all">كل الخدمات (مستقلة + أقسام)</option>
+                    <option value="0">🏷️ خدمات مستقلة بدون قسم</option>
                     {overview.categories.map((c) => (
                       <option key={c.id} value={String(c.id)}>
                         {c.icon} {c.name}
@@ -1262,7 +1267,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                         <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-white">
                             <span>
-                              {s.category_icon} {s.name}
+                              {s.category_id > 0 ? s.category_icon || '📁' : '🏷️'} {s.name}
                             </span>
                             <span
                               className={`text-[11px] font-bold ${
@@ -1288,7 +1293,10 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                             )}
                           </div>
                           <div className="text-xs text-slate-400">
-                            {s.category_name} • النوع:{' '}
+                            {s.category_id > 0
+                              ? `${s.category_name || 'قسم اختباري'} (إدارة فقط)`
+                              : '🏷️ خدمة مستقلة بدون قسم'}{' '}
+                            • النوع:{' '}
                             <span className="font-mono text-sky-400">{s.api_type}</span>
                             {s.provider_name ? (
                               <>

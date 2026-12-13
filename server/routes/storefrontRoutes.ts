@@ -84,7 +84,7 @@ export function registerStorefrontRoutes(app: Express): void {
       referralStats,
       referralReward: db.getReferralReward(),
       users: visibleUsers,
-      categories: db.getCategories(),
+      categories: isAdmin ? db.getCategories() : [],
       services: db.getActiveServices(),
       paymentMethods: db.getPaymentMethods(),
       requiredChannels: db.getRequiredChannels(),
@@ -155,8 +155,7 @@ export function registerStorefrontRoutes(app: Express): void {
 
     const svcId = parsePositiveInt(serviceId);
     const svc = svcId !== null ? db.getServiceById(svcId) : null;
-    const parentCat = svc ? db.getCategoryById(svc.category_id) : null;
-    if (!svc || !svc.is_active || !parentCat || !parentCat.is_active) {
+    if (!svc || !svc.is_active) {
       res.status(404).json({ error: 'الخدمة غير متوفرة حالياً.' });
       return;
     }

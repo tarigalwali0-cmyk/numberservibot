@@ -125,7 +125,7 @@ export default function BotBuilderStudio({
   const [savingCountries, setSavingCountries] = useState(false);
 
   // --- Structured Service + Country Quick Builder ---
-  const [svcCatId, setSvcCatId] = useState<string>(() => String(categories[0]?.id ?? ''));
+  const [svcCatId, setSvcCatId] = useState<string>('0');
   const [svcType, setSvcType] = useState<ServiceApiType>('sms');
   const [svcProvider, setSvcProvider] = useState('GrizzlySMS');
   const [svcAppCode, setSvcAppCode] = useState('wa');
@@ -184,11 +184,7 @@ export default function BotBuilderStudio({
     ranAt: string;
   } | null>(null);
 
-  useEffect(() => {
-    if (!svcCatId && categories[0]) {
-      setSvcCatId(String(categories[0].id));
-    }
-  }, [categories, svcCatId]);
+  // No auto-assignment to a category: services default to standalone (0) unless admin selects an admin-staging category.
 
   // Derived: live validation report & JSON config
   const validationReport = useMemo(
@@ -211,6 +207,7 @@ export default function BotBuilderStudio({
         providers,
         countries,
         includeAdminButton: jsonIncludeAdmin,
+        asAdmin: jsonIncludeAdmin,
         botUsername,
       }),
     [botButtons, services, categories, providers, countries, jsonIncludeAdmin, botUsername]
@@ -344,10 +341,10 @@ export default function BotBuilderStudio({
 
   const handleCreateStructuredService = async (e: React.FormEvent) => {
     e.preventDefault();
-    const catId = Number.parseInt(svcCatId, 10);
+    const catId = svcCatId ? Number.parseInt(svcCatId, 10) : 0;
     const price = Number.parseFloat(svcPrice);
-    if (!catId || !svcName.trim() || !Number.isFinite(price) || price < 0) {
-      onNotify('يرجى التحقق من اسم الخدمة، القسم، والسعر بالدولار.', 'warning');
+    if (!Number.isFinite(catId) || catId < 0 || !svcName.trim() || !Number.isFinite(price) || price < 0) {
+      onNotify('يرجى التحقق من اسم الخدمة والسعر بالدولار.', 'warning');
       return;
     }
     const apiServiceId =
@@ -760,15 +757,18 @@ export default function BotBuilderStudio({
 
               <div className="grid gap-3 sm:grid-cols-3">
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-300">القسم</label>
+                  <label className="mb-1 block text-xs font-semibold text-slate-300">
+                    التصنيف (اختياري)
+                  </label>
                   <select
                     value={svcCatId}
                     onChange={(e) => setSvcCatId(e.target.value)}
                     className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                   >
+                    <option value="0">🏷️ بدون قسم (خدمة مستقلة للبوت)</option>
                     {categories.map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.icon} {c.name}
+                        {c.icon} {c.name} (إدارة فقط)
                       </option>
                     ))}
                   </select>
@@ -1089,7 +1089,8 @@ export default function BotBuilderStudio({
                   onChange={(e) => setSvcCatFilter(e.target.value)}
                   className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                 >
-                  <option value="all">جميع الأقسام</option>
+                  <option value="all">جميع الخدمات</option>
+                  <option value="0">🏷️ خدمات مستقلة بدون قسم</option>
                   {categories.map((c) => (
                     <option key={c.id} value={String(c.id)}>
                       {c.icon} {c.name}
@@ -1146,8 +1147,10 @@ export default function BotBuilderStudio({
                             <td className="px-3.5 py-3">
                               <div className="font-bold text-white">{s.name}</div>
                               <div className="mt-0.5 text-[11px] text-slate-400">
-                                {s.category_icon} {s.category_name} •{' '}
-                                <span className="font-mono text-sky-400">#{s.id}</span>
+                                {s.category_id > 0
+                                  ? `${s.category_icon || '📁'} ${s.category_name} (إدارة فقط)`
+                                  : '🏷️ خدمة مستقلة بدون قسم'}{' '}
+                                • <span className="font-mono text-sky-400">#{s.id}</span>
                               </div>
                             </td>
                             <td className="px-3 py-3 font-mono text-sky-300" dir="ltr">
@@ -1305,7 +1308,9 @@ export default function BotBuilderStudio({
                                       />
                                     </div>
                                     <div>
-                                      <label className="mb-1 block text-[11px] text-slate-400">القسم</label>
+                                      <label className="mb-1 block text-[11px] text-slate-400">
+                                        التصنيف
+                                      </label>
                                       <select
                                         value={editSvcDraft.category_id}
                                         onChange={(e) =>
@@ -1316,6 +1321,7 @@ export default function BotBuilderStudio({
                                         }
                                         className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
                                       >
+                                        <option value="0">🏷️ بدون قسم (خدمة مستقلة)</option>
                                         {categories.map((c) => (
                                           <option key={c.id} value={String(c.id)}>
                                             {c.icon} {c.name}
@@ -1531,6 +1537,12 @@ export default function BotBuilderStudio({
                 <option value="full">عرض كامل (زر واحد في كل صف)</option>
               </select>
             </div>
+
+            {genSource === 'categories' && (
+              <div className="rounded-xl border border-amber-500/35 bg-amber-950/20 px-3 py-2 text-[11px] text-amber-200">
+                ⚠️ تنبيه: أزرار الأقسام مخفية تلقائياً عن المستخدمين في بوت تيليجرام وتظهر للمشرف فقط للاختبار. يُفضّل التوليد من <strong className="font-bold">الخدمات</strong> مباشرة.
+              </div>
+            )}
 
             {genSource === 'services' && (
               <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">

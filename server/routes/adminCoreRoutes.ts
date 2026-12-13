@@ -153,19 +153,22 @@ export function registerAdminCoreRoutes(app: Express): void {
       providerName?: string | null;
       apiServiceId?: string | null;
     };
-    const catId = parsePositiveInt(body.categoryId);
+    const rawCatId = body.categoryId;
+    const hasExplicitPositiveCat =
+      rawCatId !== undefined && rawCatId !== null && Number(rawCatId) > 0;
+    const catId = hasExplicitPositiveCat ? parsePositiveInt(rawCatId) : 0;
     const parsedPrice = Number.parseFloat(String(body.price));
     const cleanName = String(body.name ?? '').trim();
     if (
       catId === null ||
-      !db.getCategoryById(catId) ||
+      (catId > 0 && !db.getCategoryById(catId)) ||
       !cleanName ||
       cleanName.length > 140 ||
       !Number.isFinite(parsedPrice) ||
       parsedPrice < 0 ||
       parsedPrice > 100_000
     ) {
-      res.status(400).json({ error: 'يرجى التحقق من القسم واسم الخدمة والسعر.' });
+      res.status(400).json({ error: 'يرجى التحقق من بيانات الخدمة واسمها والسعر.' });
       return;
     }
     const allowedType: ServiceApiType =
@@ -234,8 +237,14 @@ export function registerAdminCoreRoutes(app: Express): void {
       res.status(400).json({ error: 'يرجى إدخال سعر صالح.' });
       return;
     }
+    const nextCatId =
+      body.category_id === 0
+        ? 0
+        : body.category_id !== undefined
+          ? parsePositiveInt(body.category_id) ?? undefined
+          : undefined;
     const updated = db.updateService(id, {
-      category_id: body.category_id !== undefined ? parsePositiveInt(body.category_id) ?? undefined : undefined,
+      category_id: nextCatId,
       name: body.name !== undefined ? String(body.name).trim().slice(0, 140) : undefined,
       description:
         body.description !== undefined ? String(body.description).trim().slice(0, 600) : undefined,

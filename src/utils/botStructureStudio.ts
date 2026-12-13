@@ -286,10 +286,19 @@ export function packInlineKeyboardRows(
   buttons: ReadonlyArray<BotMenuButtonRecord>,
   providers: ReadonlyArray<ProviderDirectoryItem> = [],
   includeHidden = false,
-  parentButtonId: number | null = null
+  parentButtonId: number | null = null,
+  asAdmin = false
 ): TelegramInlineButton[][] {
   const filtered = [...buttons]
-    .filter((b) => (includeHidden || b.is_active) && (b.parent_button_id ?? null) === parentButtonId)
+    .filter((b) => {
+      if (!includeHidden && !b.is_active) return false;
+      if ((b.parent_button_id ?? null) !== parentButtonId) return false;
+      if (!includeHidden && !asAdmin) {
+        if (b.target_type === 'category') return false;
+        if (b.target_type === 'builtin' && b.target_value.trim() === 'categories_menu') return false;
+      }
+      return true;
+    })
     .sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
 
   const rows: TelegramInlineButton[][] = [];
@@ -327,9 +336,16 @@ export function generateTelegramReplyMarkupConfig(params: {
   countries?: ReadonlyArray<CountryCatalogEntry>;
   includeAdminButton?: boolean;
   includeHidden?: boolean;
+  asAdmin?: boolean;
   botUsername?: string;
 }): GeneratedTelegramConfig {
-  const rows = packInlineKeyboardRows(params.buttons, params.providers, Boolean(params.includeHidden));
+  const rows = packInlineKeyboardRows(
+    params.buttons,
+    params.providers,
+    Boolean(params.includeHidden),
+    null,
+    Boolean(params.asAdmin ?? params.includeAdminButton)
+  );
   if (params.includeAdminButton) {
     rows.push([{ text: '⚙️ لوحة تحكم الإدارة', callback_data: 'admin_panel' }]);
   }
@@ -357,7 +373,7 @@ export function generateTelegramReplyMarkupConfig(params: {
       id: s.id,
       name: s.name,
       category_id: s.category_id,
-      category_name: cat?.name || s.category_name || `قسم #${s.category_id}`,
+      category_name: s.category_id > 0 ? cat?.name || s.category_name || `قسم #${s.category_id}` : 'بدون قسم (مباشر)',
       api_type: s.api_type,
       provider_name: s.provider_name || 'تنفيذ مباشر',
       app_code: appCode,
@@ -508,6 +524,11 @@ export function validateBotButtonStructure(params: {
         });
       }
     } else if (btn.target_type === 'category') {
+      issues.push({
+        level: 'warning',
+        code: 'ADMIN_ONLY_CATEGORY_BUTTON',
+        message: 'الأقسام مخفية عن مستخدمي تليجرام وتظهر في لوحة الإدارة فقط للاختبار والتجربة.',
+      });
       const cat = categoryMap.get(btn.target_value.trim());
       if (!cat) {
         issues.push({
@@ -516,13 +537,6 @@ export function validateBotButtonStructure(params: {
           message: `القسم المرتبط (#${btn.target_value}) غير موجود أو تم حذفه.`,
         });
       } else {
-        if (!cat.is_active) {
-          issues.push({
-            level: 'warning',
-            code: 'INACTIVE_CATEGORY',
-            message: `القسم المرتبط "${cat.name}" مخفي حالياً عن المستخدمين.`,
-          });
-        }
         const activeInCat = params.services.filter(
           (s) => s.category_id === cat.id && s.is_active
         ).length;
@@ -555,6 +569,12 @@ export function validateBotButtonStructure(params: {
           level: 'error',
           code: 'UNKNOWN_BUILTIN',
           message: `الإجراء الافتراضي "${btn.target_value}" غير معروف.`,
+        });
+      } else if (btn.target_value.trim() === 'categories_menu') {
+        issues.push({
+          level: 'warning',
+          code: 'ADMIN_ONLY_CATEGORY_BUTTON',
+          message: 'قائمة الأقسام مخفية عن مستخدمي تليجرام وتظهر للمشرف فقط للاختبار.',
         });
       }
     } else if (btn.target_type === 'text' && !btn.target_value.trim()) {
@@ -643,7 +663,7 @@ export function planButtonsFromCatalog(params: {
     for (const svc of params.services) {
       if (!idSet.has(svc.id)) continue;
       const priceSuffix = params.includePriceInLabel ? ` ($${svc.price.toFixed(2)})` : '';
-      const rawLabel = `${svc.category_icon ? `${svc.category_icon} ` : '🏷️ '}${svc.name}${priceSuffix}`;
+      const rawLabel = `🏷️ ${svc.name}${priceSuffix}`;
       const label = rawLabel.length > 64 ? `${rawLabel.slice(0, 61)}...` : rawLabel;
       const targetValue = String(svc.id);
       const key = `service:${targetValue}`;
@@ -699,7 +719,13 @@ export function simulateTelegramBotStep(
   const backRow: TelegramInlineButton[] = [{ text: '🏠 العودة للقائمة الرئيسية', callback_data: 'main_menu' }];
 
   if (cb === 'main_menu' || cb === '/start') {
-    const keyboard = packInlineKeyboardRows(state.buttons, state.providers, false);
+    const keyboard = packInlineKeyboardRows(
+      state.buttons,
+      state.providers,
+      false,
+      null,
+      Boolean(state.asAdmin)
+    );
     if (state.asAdmin) {
       keyboard.push([{ text: '⚙️ لوحة تحكم الإدارة', callback_data: 'admin_panel' }]);
     }
@@ -713,7 +739,7 @@ export function simulateTelegramBotStep(
         `👋 أهلاً بك في بوت @${state.botUsername || 'numberservicbot'}!`,
         isBlankSlate
           ? 'القائمة الرئيسية فارغة حالياً — ابدأ بإضافة الزر الأول من النموذج لبناء البوت خطوة بخطوة.'
-          : 'اختر القسم أو الخدمة المطلوبة من الأزرار التفاعلية أدناه:',
+          : 'اختر الخدمة أو الخيار المطلوب من الأزرار التفاعلية أدناه:',
       ],
       keyboard,
       routeType: 'menu',
@@ -725,6 +751,21 @@ export function simulateTelegramBotStep(
   }
 
   if (cb === 'categories_menu') {
+    if (!state.asAdmin) {
+      return {
+        screenId: 'categories_menu',
+        callbackData: cb,
+        callbackBytes,
+        title: 'الأقسام مخفية عن المستخدمين',
+        messageLines: [
+          '🔒 الأقسام متاحة في لوحة الإدارة فقط للاختبار وتجربة الخدمات قبل إضافتها للبوت.',
+          'يرجى اختيار الخدمة المطلوبة مباشرة من أزرار القائمة الرئيسية.',
+        ],
+        keyboard: [backRow],
+        routeType: 'error',
+        warnings: ['الأقسام مخفية عن مستخدمي تليجرام وتظهر للمشرف فقط للتجربة.'],
+      };
+    }
     const activeCats = state.categories.filter((c) => c.is_active);
     const keyboard: TelegramInlineButton[][] = activeCats.map((c) => {
       const count = state.services.filter((s) => s.category_id === c.id && s.is_active).length;
@@ -735,10 +776,10 @@ export function simulateTelegramBotStep(
       screenId: 'categories_menu',
       callbackData: cb,
       callbackBytes,
-      title: 'قائمة الأقسام والخدمات',
+      title: 'قائمة الأقسام (للاختبار - وضع المشرف)',
       messageLines: [
-        '🛍️ اختر أحد الأقسام التالية لعرض الخدمات والأسعار المتوفرة:',
-        `إجمالي الأقسام الظاهرة: ${activeCats.length}`,
+        '🧪 هذه القائمة تظهر للإدارة فقط لاختبار الخدمات قبل ربطها بأزرار البوت:',
+        `إجمالي الأقسام: ${activeCats.length}`,
       ],
       keyboard,
       routeType: 'category',
@@ -747,6 +788,20 @@ export function simulateTelegramBotStep(
   }
 
   if (cb.startsWith('cat_')) {
+    if (!state.asAdmin) {
+      return {
+        screenId: cb,
+        callbackData: cb,
+        callbackBytes,
+        title: 'الأقسام مخفية عن المستخدمين',
+        messageLines: [
+          '🔒 الأقسام مخفية عن مستخدمي تليجرام — يرجى الاختيار من أزرار القائمة الرئيسية.',
+        ],
+        keyboard: [backRow],
+        routeType: 'error',
+        warnings: ['مسار القسم مخصص لاختبار المشرف فقط ولا يظهر للمستخدمين.'],
+      };
+    }
     const catId = Number.parseInt(cb.slice(4), 10);
     const cat = state.categories.find((c) => c.id === catId);
     if (!cat) {
@@ -771,7 +826,7 @@ export function simulateTelegramBotStep(
     keyboard.push([{ text: '🔙 جميع الأقسام', callback_data: 'categories_menu' }, ...backRow]);
 
     const warnings: string[] = [];
-    if (!cat.is_active) warnings.push('هذا القسم مخفي حالياً عن العملاء.');
+    if (!cat.is_active) warnings.push('هذا القسم مخفي حالياً.');
     if (catServices.length === 0) warnings.push('لا توجد خدمات نشطة داخل هذا القسم.');
 
     const matchedCatBtn = state.buttons.find(
@@ -824,7 +879,8 @@ export function simulateTelegramBotStep(
         warnings: [`الزر يشير إلى خدمة محذوفة (#${svcId}).`],
       };
     }
-    const parentCat = state.categories.find((c) => c.id === svc.category_id);
+    const parentCat =
+      svc.category_id > 0 ? state.categories.find((c) => c.id === svc.category_id) : undefined;
     const { appCode, countryCode } = parseServiceCodeAndCountry(svc.api_service_id);
     const countryLabel = countryCode
       ? `${resolveCountryNameByCode(countryCode, countriesList)} (${countryCode})`
@@ -845,7 +901,7 @@ export function simulateTelegramBotStep(
     const customRendered = customTemplate
       ? renderClientServiceReply(customTemplate, {
           serviceName: svc.name,
-          categoryName: parentCat?.name || svc.category_name || 'عام',
+          categoryName: parentCat?.name || (svc.category_id > 0 ? svc.category_name : '') || 'خدمة مباشرة',
           providerName: svc.provider_name || 'تنفيذ مباشر',
           description: svc.description,
           price: svc.price,
@@ -887,10 +943,7 @@ export function simulateTelegramBotStep(
               ],
             ]
           : []),
-        [
-          { text: '🔙 العودة للقسم', callback_data: `cat_${svc.category_id}` },
-          { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu' },
-        ],
+        [{ text: '🏠 القائمة الرئيسية', callback_data: 'main_menu' }],
       ],
       routeType: 'service',
       warnings,
@@ -937,7 +990,13 @@ export function simulateTelegramBotStep(
         warnings: [`القائمة الفرعية #${btnId} غير موجودة.`],
       };
     }
-    const childRows = packInlineKeyboardRows(state.buttons, state.providers, false, btn.id);
+    const childRows = packInlineKeyboardRows(
+      state.buttons,
+      state.providers,
+      false,
+      btn.id,
+      Boolean(state.asAdmin)
+    );
     const promptTemplate =
       btn.reply_message?.trim() ||
       btn.target_value?.trim() ||
@@ -999,7 +1058,13 @@ export function simulateTelegramBotStep(
       }) ||
       btn.target_value ||
       'رسالة مخصصة';
-    const childRows = packInlineKeyboardRows(state.buttons, state.providers, false, btn.id);
+    const childRows = packInlineKeyboardRows(
+      state.buttons,
+      state.providers,
+      false,
+      btn.id,
+      Boolean(state.asAdmin)
+    );
     const keyboard =
       childRows.length > 0
         ? [

@@ -85,7 +85,14 @@ test('db syncs default main menu button updates with section settings and suppor
     assert.equal(db.getSetting('show_herosms_section'), '1');
     assert.equal(
       db.getBotButtons(true).filter((b) => b.is_system && b.is_active).length,
-      12
+      11
+    );
+    assert.equal(
+      db
+        .getBotButtons(true)
+        .find((b) => b.target_type === 'builtin' && b.target_value === 'categories_menu')
+        ?.is_active,
+      false
     );
     assert.equal(
       db.getDefaultSystemButtonsConfig().smsOrderButtons[1].label,

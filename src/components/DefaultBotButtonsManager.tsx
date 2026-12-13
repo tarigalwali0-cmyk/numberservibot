@@ -94,7 +94,7 @@ const DEFAULT_FALLBACK_SYSTEM_BUTTONS: DefaultSystemButtonsConfig = {
 };
 
 const SYSTEM_BUTTON_HINTS: Record<string, string> = {
-  categories_menu: 'يفتح قائمة الأقسام والخدمات المصنفة',
+  categories_menu: 'يفتح قائمة الأقسام والخدمات المصنفة (خاص بالإدارة للاختبار فقط — مخفي عن العملاء)',
   herosms_apps_p_0: 'يعرض جميع تطبيقات أرقام Hero-SMS',
   jap_cats_p_0: 'يعرض أقسام خدمات السوشيال ميديا JAP',
   mp_sms_grizzlysms_p_0: 'يعرض جميع تطبيقات Grizzly SMS',

@@ -255,6 +255,7 @@ test('Admin catalog test-service supports SMM sandbox + Check Status and 1-click
     const createdServiceId = publishData.addedServiceIds[0];
     const svc = db.getServiceById(createdServiceId);
     assert.ok(svc);
+    assert.equal(svc.category_id, 0);
     assert.equal(svc.name, 'مشاهدات تيك توك المختبرة للعملاء');
     assert.equal(svc.reply_message, 'تم إرسال طلب المشاهدات التجريبية بنجاح!');
 
@@ -293,6 +294,7 @@ test('Admin catalog test-service supports SMM sandbox + Check Status and 1-click
     assert.equal(countryData.ok, true);
     const smsSvc = db.getServiceById(countryData.serviceId);
     assert.ok(smsSvc);
+    assert.equal(smsSvc.category_id, 0);
     assert.equal(smsSvc.name, 'رقم واتساب أمريكي Vak-SMS للعملاء');
     assert.equal(smsSvc.api_service_id, 'wa:us');
     assert.equal(smsSvc.reply_message, 'يرجى نسخ الرقم وتفعيله فوراً في واتساب.');

@@ -640,6 +640,31 @@ export const api = {
       body: JSON.stringify({ message }),
     }),
 
+  sendTestChannelTemplate: (payload: {
+    channelId?: string;
+    template?: string;
+    orderButtonEnabled?: boolean;
+    orderButtonLabel?: string;
+    botButtonEnabled?: boolean;
+    botButtonLabel?: string;
+    buttonLayout?: 'row' | 'stacked';
+    serviceId?: number;
+    serviceName?: string;
+    priceUsd?: number;
+    quantity?: number;
+    status?: 'pending' | 'processing' | 'completed' | 'cancelled';
+  }) =>
+    request<{
+      sent: boolean;
+      channelId: string;
+      message: string;
+      keyboard: Array<Array<{ text: string; url?: string }>>;
+      error?: string;
+    }>('/api/admin/channel-template/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   checkHeroSmsBalance: () =>
     request<{ ok: boolean; balance?: number; error?: string }>('/api/admin/providers/herosms/balance', {
       method: 'POST',

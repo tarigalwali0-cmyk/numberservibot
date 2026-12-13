@@ -1404,6 +1404,64 @@ test('Telegram /currency switches customer currency and formats service confirma
   }
 });
 
+test('Telegram channel broadcast uses custom template variables and inline button settings', async () => {
+  const calls = setupMockTransport();
+  const prevSettings = db.getAllSettings();
+  try {
+    db.setSetting('public_channel_id', '-1006030566028');
+    db.setSetting('channel_broadcast_enabled', '1');
+    db.setSetting(
+      'channel_broadcast_template',
+      '⚡ *{{service_name}}*\n💵 السعر: {{price}}\n🔗 {{button_link}}'
+    );
+    db.setSetting('channel_order_button_enabled', '1');
+    db.setSetting('channel_order_button_label', '🛒 اطلب {{service_name}}');
+    db.setSetting('channel_bot_button_enabled', '1');
+    db.setSetting('channel_bot_button_label', '🤖 فتح البوت');
+    db.setSetting('channel_button_layout', 'stacked');
 
+    const testRes = await telegramBot.sendTestChannelTemplateMessage({
+      serviceId: 1,
+      serviceName: 'واتساب الذهبي',
+      priceUsd: 2.25,
+      quantity: 1,
+      status: 'completed',
+    });
 
+    assert.equal(testRes.sent, true);
+    const channelPost = [...calls]
+      .reverse()
+      .find((c) => c.method === 'sendMessage' && c.payload.chat_id === -1006030566028);
+    assert.ok(channelPost);
+    const text = String(channelPost.payload.text);
+    assert.match(text, /⚡ \*واتساب الذهبي\*/);
+    assert.match(text, /💵 السعر: \$2\.25/);
+    assert.match(text, /https:\/\/t\.me\/.+\?start=svc_1/);
 
+    const kb = (
+      channelPost.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; url?: string }>>;
+      }
+    ).inline_keyboard;
+    assert.equal(kb.length, 2);
+    assert.equal(kb[0][0].text, '🛒 اطلب واتساب الذهبي');
+    assert.match(String(kb[0][0].url), /\?start=svc_1$/);
+    assert.equal(kb[1][0].text, '🤖 فتح البوت');
+  } finally {
+    for (const key of [
+      'public_channel_id',
+      'channel_broadcast_enabled',
+      'channel_broadcast_template',
+      'channel_order_button_enabled',
+      'channel_order_button_label',
+      'channel_bot_button_enabled',
+      'channel_bot_button_label',
+      'channel_button_layout',
+    ]) {
+      if (prevSettings[key] !== undefined) {
+        db.setSetting(key, prevSettings[key]);
+      }
+    }
+    telegramBot.setApiTransport(null);
+  }
+});

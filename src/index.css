@@ -113,8 +113,60 @@
   animation: sms-arrival 0.45s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+@keyframes order-row-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.order-tracking-row {
+  animation: order-row-fade-in 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
+  transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.25s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.25s ease;
+}
+
+.order-tracking-row:hover {
+  transform: translateY(-2px) scale(1.012);
+  box-shadow: 0 12px 30px -10px rgba(0, 0, 0, 0.4), 0 4px 6px -4px rgba(56, 189, 248, 0.1);
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+@keyframes glowing-border {
+  0%, 100% {
+    border-color: rgba(56, 189, 248, 0.4);
+    box-shadow: 0 0 15px rgba(56, 189, 248, 0.1), inset 0 0 15px rgba(56, 189, 248, 0.03);
+  }
+  50% {
+    border-color: rgba(168, 85, 247, 0.6);
+    box-shadow: 0 0 25px rgba(168, 85, 247, 0.2), inset 0 0 20px rgba(56, 189, 248, 0.08);
+  }
+}
+
+.storefront-service-card {
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.88) 0%, rgba(30, 41, 59, 0.78) 100%);
+  border: 1px solid rgba(51, 65, 85, 0.75);
+  transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.3s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.3s ease;
+}
+
+.storefront-service-card:hover {
+  transform: translateY(-4px) scale(1.015);
+  border-color: rgba(56, 189, 248, 0.65);
+  box-shadow: 0 20px 40px -12px rgba(56, 189, 248, 0.25), 0 0 25px -5px rgba(168, 85, 247, 0.22);
+  animation: glowing-border 3s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .sms-code-arrival {
+  .sms-code-arrival,
+  .order-tracking-row,
+  .storefront-service-card {
     animation: none;
   }
 }
+
+

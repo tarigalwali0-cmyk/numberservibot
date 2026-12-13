@@ -15,6 +15,7 @@ import {
   Pencil,
   Plug,
   Plus,
+  Radio,
   RefreshCw,
   Rocket,
   Save,
@@ -36,6 +37,7 @@ import BotBuilderStudio from './BotBuilderStudio';
 import { BotButtonsManager } from './BotButtonsManager';
 import BotCommandsManager from './BotCommandsManager';
 import BotStepByStepBuilder from './BotStepByStepBuilder';
+import ChannelTemplateEditor from './ChannelTemplateEditor';
 import CurrencyManager from './CurrencyManager';
 import DefaultBotButtonsManager from './DefaultBotButtonsManager';
 import MultiProviderCatalogView from './MultiProviderCatalogView';
@@ -56,6 +58,7 @@ export type AdminTab =
   | 'users'
   | 'texts'
   | 'currencies'
+  | 'channel_template'
   | 'channels'
   | 'providers';
 
@@ -117,6 +120,10 @@ const TAB_META: Record<AdminTab, { title: string; subtitle: string }> = {
   currencies: {
     title: 'العملات وأسعار الصرف',
     subtitle: 'إضافة وتعديل عملات البوت (دولار، سعودي، يمني شمال/جنوب...) وأسعار الصرف للعملاء.',
+  },
+  channel_template: {
+    title: 'قالب إشعارات القناة التلقائية',
+    subtitle: 'تخصيص رسالة النشر التلقائي لقناة تيليجرام بالمتغيرات الحية {{service_name}} و {{price}} و {{button_link}} مع معاينة الموبايل وسطح المكتب.',
   },
   channels: {
     title: 'القنوات الإجبارية والإذاعة',
@@ -352,6 +359,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
           icon: Coins,
           badge: (overview.currencies ?? []).filter((c) => c.isActive).length,
         },
+        { id: 'channel_template', label: 'قالب إشعارات القناة', icon: Radio },
         { id: 'channels', label: 'القنوات والإذاعة', icon: Megaphone },
         { id: 'providers', label: 'مزودو الـ API', icon: Plug },
       ],
@@ -619,6 +627,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
             publicChannelId={overview.publicChannelId}
             onRefresh={syncAll}
             onNotify={onNotify}
+            onOpenChannelTemplate={() => setTab('channel_template')}
             onSavePublicChannelId={async (channelId) => {
               await api.updateSettings({ public_channel_id: channelId });
               await syncAll();
@@ -1762,11 +1771,44 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
           />
         )}
 
+        {/* TAB: CHANNEL BROADCAST TEMPLATE EDITOR & LIVE PREVIEW */}
+        {tab === 'channel_template' && (
+          <ChannelTemplateEditor
+            settings={overview.settings}
+            publicChannelId={overview.publicChannelId}
+            botUsername={overview.bot?.username || 'numberservicbot'}
+            services={overview.services}
+            onRefresh={syncAll}
+            onNotify={onNotify}
+          />
+        )}
+
         {/* TAB: CHANNELS & BROADCAST */}
         {tab === 'channels' && (
-          <div className="grid gap-6 lg:grid-cols-2">
-            <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
-              <h3 className="text-base font-bold text-white">قنوات ومجموعات الاشتراك الإجباري</h3>
+          <div className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900 px-5 py-4">
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  تخصيص رسالة النشر التلقائي للقناة والأزرار المضمنة
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  عدّل نص رسالة القناة التلقائية بالمتغيرات الحية مثل {'{{service_name}}'} و{' '}
+                  {'{{price}}'} و {'{{button_link}}'} مع معاينة الموبايل وسطح المكتب.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTab('channel_template')}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl bg-amber-400 px-4 py-2 text-xs font-extrabold text-slate-950 hover:bg-amber-300"
+              >
+                <Radio className="h-3.5 w-3.5" />
+                <span>فتح محرر قالب القناة</span>
+              </button>
+            </div>
+
+            <div className="grid gap-6 lg:grid-cols-2">
+              <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+                <h3 className="text-base font-bold text-white">قنوات ومجموعات الاشتراك الإجباري</h3>
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
@@ -1887,6 +1929,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                   ))}
                 </div>
               )}
+            </div>
             </div>
           </div>
         )}

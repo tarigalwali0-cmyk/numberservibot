@@ -34,6 +34,7 @@ interface Props {
   publicChannelId: string;
   onRefresh: () => Promise<void>;
   onSavePublicChannelId: (channelId: string) => Promise<void>;
+  onOpenChannelTemplate?: () => void;
   onNotify?: NotifyFn;
 }
 
@@ -55,6 +56,7 @@ export default function TransactionHistoryTable({
   publicChannelId,
   onRefresh,
   onSavePublicChannelId,
+  onOpenChannelTemplate,
   onNotify,
 }: Props) {
   const [filters, setFilters] = useState<OrderFilterCriteria>(DEFAULT_ORDER_FILTERS);
@@ -160,6 +162,15 @@ export default function TransactionHistoryTable({
             >
               {savingChannel ? 'جاري الحفظ...' : 'حفظ القناة'}
             </button>
+            {onOpenChannelTemplate && (
+              <button
+                type="button"
+                onClick={onOpenChannelTemplate}
+                className="whitespace-nowrap shrink-0 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-xs font-bold text-amber-300 hover:bg-amber-500/20"
+              >
+                تخصيص قالب الرسالة والأزرار
+              </button>
+            )}
           </div>
         </form>
       </div>

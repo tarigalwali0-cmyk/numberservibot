@@ -631,7 +631,7 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                 return (
                   <div
                     key={svc.id}
-                    className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/90 p-5 transition hover:border-sky-500/40"
+                    className="storefront-service-card flex flex-col justify-between rounded-2xl p-5"
                   >
                     <div className="space-y-3">
                       <div className="flex items-start justify-between gap-2">
@@ -849,7 +849,7 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
               {data.userOrders.map((order) => (
                 <div
                   key={order.id}
-                  className="rounded-xl border border-slate-800 bg-slate-950/80 p-4 space-y-3"
+                  className="order-tracking-row rounded-xl border border-slate-800 bg-slate-950/80 p-4 space-y-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">

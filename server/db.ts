@@ -9,6 +9,12 @@ import {
 } from './config.ts';
 import { formatPublicChannelPurchaseMessage } from './purchaseNotification.ts';
 import {
+  CHANNEL_TEMPLATE_SETTING_KEYS,
+  DEFAULT_CHANNEL_BOT_BUTTON_LABEL,
+  DEFAULT_CHANNEL_BROADCAST_TEMPLATE,
+  DEFAULT_CHANNEL_ORDER_BUTTON_LABEL,
+} from '../shared/channelBroadcastTemplate.ts';
+import {
   buildDailyPerformanceSeries,
   type DailyPerformancePoint,
 } from '../src/utils/dailyMetrics.ts';
@@ -474,6 +480,22 @@ class InMemoryDatabase {
     );
     this.settings.set('referral_reward', String(REFERRAL_REWARD));
     this.settings.set('public_channel_id', CHANNEL_ID);
+    this.settings.set(CHANNEL_TEMPLATE_SETTING_KEYS.enabled, '1');
+    this.settings.set(
+      CHANNEL_TEMPLATE_SETTING_KEYS.template,
+      DEFAULT_CHANNEL_BROADCAST_TEMPLATE
+    );
+    this.settings.set(CHANNEL_TEMPLATE_SETTING_KEYS.orderButtonEnabled, '1');
+    this.settings.set(
+      CHANNEL_TEMPLATE_SETTING_KEYS.orderButtonLabel,
+      DEFAULT_CHANNEL_ORDER_BUTTON_LABEL
+    );
+    this.settings.set(CHANNEL_TEMPLATE_SETTING_KEYS.botButtonEnabled, '1');
+    this.settings.set(
+      CHANNEL_TEMPLATE_SETTING_KEYS.botButtonLabel,
+      DEFAULT_CHANNEL_BOT_BUTTON_LABEL
+    );
+    this.settings.set(CHANNEL_TEMPLATE_SETTING_KEYS.buttonLayout, 'row');
     this.settings.set('provider_profit_margin', '20');
     this.settings.set(
       'categories_menu_text',

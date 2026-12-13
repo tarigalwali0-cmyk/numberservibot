@@ -7,6 +7,12 @@ import { smmClient } from '../services/smmService.ts';
 import { smsClient } from '../services/smsService.ts';
 import { telegramBot } from '../telegramBot.ts';
 import { parsePositiveInt } from './sharedHelpers.ts';
+import {
+  CHANNEL_TEMPLATE_SETTING_KEYS,
+  DEFAULT_CHANNEL_BOT_BUTTON_LABEL,
+  DEFAULT_CHANNEL_BROADCAST_TEMPLATE,
+  DEFAULT_CHANNEL_ORDER_BUTTON_LABEL,
+} from '../../shared/channelBroadcastTemplate.ts';
 
 export function registerAdminCoreRoutes(app: Express): void {
   app.get('/api/admin/overview', requireAdminAuth, (_req, res) => {
@@ -338,6 +344,13 @@ export function registerAdminCoreRoutes(app: Express): void {
       'jap_section_text',
       'provider_profit_margin',
       'studio_countries_json',
+      CHANNEL_TEMPLATE_SETTING_KEYS.enabled,
+      CHANNEL_TEMPLATE_SETTING_KEYS.template,
+      CHANNEL_TEMPLATE_SETTING_KEYS.orderButtonEnabled,
+      CHANNEL_TEMPLATE_SETTING_KEYS.orderButtonLabel,
+      CHANNEL_TEMPLATE_SETTING_KEYS.botButtonEnabled,
+      CHANNEL_TEMPLATE_SETTING_KEYS.botButtonLabel,
+      CHANNEL_TEMPLATE_SETTING_KEYS.buttonLayout,
     ]);
     const updates = (req.body ?? {}) as Record<string, unknown>;
     for (const [k, rawVal] of Object.entries(updates)) {
@@ -347,9 +360,33 @@ export function registerAdminCoreRoutes(app: Express): void {
         const parsed = Number.parseFloat(v);
         if (!Number.isFinite(parsed) || parsed < 0 || parsed > 500) continue;
         db.setSetting(k, String(parsed));
-      } else if (k === 'show_herosms_section' || k === 'show_jap_section') {
+      } else if (
+        k === 'show_herosms_section' ||
+        k === 'show_jap_section' ||
+        k === CHANNEL_TEMPLATE_SETTING_KEYS.enabled ||
+        k === CHANNEL_TEMPLATE_SETTING_KEYS.orderButtonEnabled ||
+        k === CHANNEL_TEMPLATE_SETTING_KEYS.botButtonEnabled
+      ) {
         db.setSetting(k, v === '0' ? '0' : '1');
-        db.syncSystemSectionSettingToBotButton(k, db.getSetting(k));
+        if (k === 'show_herosms_section' || k === 'show_jap_section') {
+          db.syncSystemSectionSettingToBotButton(k, db.getSetting(k));
+        }
+      } else if (k === CHANNEL_TEMPLATE_SETTING_KEYS.buttonLayout) {
+        db.setSetting(k, v === 'stacked' ? 'stacked' : 'row');
+      } else if (
+        k === CHANNEL_TEMPLATE_SETTING_KEYS.orderButtonLabel ||
+        k === CHANNEL_TEMPLATE_SETTING_KEYS.botButtonLabel
+      ) {
+        const fallbackLabel =
+          k === CHANNEL_TEMPLATE_SETTING_KEYS.orderButtonLabel
+            ? DEFAULT_CHANNEL_ORDER_BUTTON_LABEL
+            : DEFAULT_CHANNEL_BOT_BUTTON_LABEL;
+        db.setSetting(k, (v || fallbackLabel).slice(0, 64));
+      } else if (k === CHANNEL_TEMPLATE_SETTING_KEYS.template) {
+        const nextTemplate = rawVal.replace(/\r\n/g, '\n').trim();
+        if (nextTemplate.length <= 3000) {
+          db.setSetting(k, nextTemplate || DEFAULT_CHANNEL_BROADCAST_TEMPLATE);
+        }
       } else if (k === 'studio_countries_json') {
         try {
           const parsed = JSON.parse(v);
@@ -367,6 +404,35 @@ export function registerAdminCoreRoutes(app: Express): void {
       }
     }
     res.json({ settings: db.getAllSettings() });
+  });
+
+  app.post('/api/admin/channel-template/test', requireAdminAuth, async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const result = await telegramBot.sendTestChannelTemplateMessage({
+      channelId: typeof body.channelId === 'string' ? body.channelId : undefined,
+      template: typeof body.template === 'string' ? body.template : undefined,
+      orderButtonEnabled:
+        typeof body.orderButtonEnabled === 'boolean' ? body.orderButtonEnabled : undefined,
+      orderButtonLabel:
+        typeof body.orderButtonLabel === 'string' ? body.orderButtonLabel : undefined,
+      botButtonEnabled:
+        typeof body.botButtonEnabled === 'boolean' ? body.botButtonEnabled : undefined,
+      botButtonLabel:
+        typeof body.botButtonLabel === 'string' ? body.botButtonLabel : undefined,
+      buttonLayout: body.buttonLayout === 'stacked' ? 'stacked' : 'row',
+      serviceId: body.serviceId !== undefined ? Number(body.serviceId) : undefined,
+      serviceName: typeof body.serviceName === 'string' ? body.serviceName : undefined,
+      priceUsd: body.priceUsd !== undefined ? Number(body.priceUsd) : undefined,
+      quantity: body.quantity !== undefined ? Number(body.quantity) : undefined,
+      status:
+        body.status === 'pending' ||
+        body.status === 'processing' ||
+        body.status === 'completed' ||
+        body.status === 'cancelled'
+          ? body.status
+          : undefined,
+    });
+    res.json(result);
   });
 
   // ---- Users & Balances ----

@@ -7,6 +7,10 @@ import {
   type UserRecord,
 } from './db.ts';
 import { formatPublicChannelPurchaseMessage } from './purchaseNotification.ts';
+import {
+  buildChannelBroadcastKeyboard,
+  resolveChannelBroadcastConfig,
+} from '../shared/channelBroadcastTemplate.ts';
 import { smsClient } from './services/smsService.ts';
 import { smmClient } from './services/smmService.ts';
 import {
@@ -626,14 +630,30 @@ class TelegramBotBridge {
     error?: string;
   }> {
     const channelId = this.getPublicChannelId();
-    const message = formatPublicChannelPurchaseMessage({
-      orderId: order.id,
-      serviceName: order.service_name || `خدمة #${order.service_id}`,
-      apiType: order.api_type,
-      cost: order.cost,
-      quantity: order.quantity,
-      status: order.status,
-    });
+    const config = resolveChannelBroadcastConfig(db.getAllSettings());
+    const serviceName = order.service_name || `خدمة #${order.service_id}`;
+    const message = formatPublicChannelPurchaseMessage(
+      {
+        orderId: order.id,
+        serviceId: order.service_id,
+        serviceName,
+        apiType: order.api_type,
+        providerName: order.provider_name,
+        cost: order.cost,
+        quantity: order.quantity,
+        status: order.status,
+        customerName: order.user_name,
+        botUsername: this.botUsername,
+        createdAt: order.created_at,
+      },
+      config.template
+    );
+
+    if (!config.enabled) {
+      const error = 'تم إيقاف النشر التلقائي للقناة العامة من إعدادات القالب.';
+      db.setOrderChannelNotification(order.id, false, message, error);
+      return { sent: false, channelId, message, error };
+    }
 
     if (!channelId || isPlaceholderValue(channelId)) {
       const error = 'لم يتم تحديد معرف القناة العامة (CHANNEL_ID) بعد.';
@@ -649,15 +669,21 @@ class TelegramBotBridge {
 
     try {
       const chatId = /^-?\d+$/.test(channelId) ? Number.parseInt(channelId, 10) : channelId;
-      const botUrl = `https://t.me/${this.botUsername}`;
-      const directServiceUrl = `https://t.me/${this.botUsername}?start=svc_${order.service_id}`;
-      const kb: InlineKeyboard = [
-        [
-          { text: '🛒 اطلب الخدمة الآن', url: directServiceUrl },
-          { text: '🤖 الانتقال للبوت', url: botUrl },
-        ],
-      ];
-      const res = await this.sendMessage(chatId, message, kb, 'Markdown');
+      const previewRows = buildChannelBroadcastKeyboard(config, {
+        botUsername: this.botUsername,
+        serviceId: order.service_id,
+        serviceName,
+        priceUsd: order.cost,
+      });
+      const kb: InlineKeyboard = previewRows.map((row) =>
+        row.map((btn) => ({ text: btn.text, url: btn.url }))
+      );
+      const res = await this.sendMessage(
+        chatId,
+        message,
+        kb.length > 0 ? kb : undefined,
+        'Markdown'
+      );
       if (res?.ok) {
         db.setOrderChannelNotification(order.id, true, message, null);
         return { sent: true, channelId, message };
@@ -669,6 +695,117 @@ class TelegramBotBridge {
       const errMsg = err instanceof Error ? err.message : 'خطأ في الاتصال بتيليجرام.';
       db.setOrderChannelNotification(order.id, false, message, errMsg);
       return { sent: false, channelId, message, error: errMsg };
+    }
+  }
+
+  async sendTestChannelTemplateMessage(params: {
+    channelId?: string;
+    template?: string;
+    orderButtonEnabled?: boolean;
+    orderButtonLabel?: string;
+    botButtonEnabled?: boolean;
+    botButtonLabel?: string;
+    buttonLayout?: 'row' | 'stacked';
+    serviceId?: number;
+    serviceName?: string;
+    priceUsd?: number;
+    quantity?: number;
+    status?: OrderRecord['status'];
+  }): Promise<{
+    sent: boolean;
+    channelId: string;
+    message: string;
+    keyboard: InlineKeyboard;
+    error?: string;
+  }> {
+    const storedConfig = resolveChannelBroadcastConfig(db.getAllSettings());
+    const effectiveConfig = {
+      ...storedConfig,
+      template: params.template ?? storedConfig.template,
+      orderButtonEnabled: params.orderButtonEnabled ?? storedConfig.orderButtonEnabled,
+      orderButtonLabel: params.orderButtonLabel?.trim() || storedConfig.orderButtonLabel,
+      botButtonEnabled: params.botButtonEnabled ?? storedConfig.botButtonEnabled,
+      botButtonLabel: params.botButtonLabel?.trim() || storedConfig.botButtonLabel,
+      buttonLayout: params.buttonLayout ?? storedConfig.buttonLayout,
+    };
+
+    const targetChannel = (params.channelId ?? '').trim() || this.getPublicChannelId();
+    const svc = params.serviceId ? db.getServiceById(params.serviceId) : db.getAllServicesAdmin(false)[0];
+    const resolvedServiceId = svc?.id ?? params.serviceId ?? 1;
+    const resolvedServiceName = params.serviceName?.trim() || svc?.name || 'رقم واتساب أمريكي (+1)';
+    const resolvedCost = params.priceUsd ?? svc?.price ?? 0.5;
+
+    const message = formatPublicChannelPurchaseMessage(
+      {
+        orderId: 999,
+        serviceId: resolvedServiceId,
+        serviceName: resolvedServiceName,
+        apiType: svc?.api_type ?? 'sms',
+        providerName: svc?.provider_name ?? 'Hero-SMS',
+        cost: resolvedCost,
+        quantity: params.quantity ?? 1,
+        status: params.status ?? 'completed',
+        customerName: 'عميل تجريبي',
+        botUsername: this.botUsername,
+      },
+      effectiveConfig.template
+    );
+
+    const keyboard: InlineKeyboard = buildChannelBroadcastKeyboard(effectiveConfig, {
+      botUsername: this.botUsername,
+      serviceId: resolvedServiceId,
+      serviceName: resolvedServiceName,
+      priceUsd: resolvedCost,
+    }).map((row) => row.map((b) => ({ text: b.text, url: b.url })));
+
+    if (!targetChannel || isPlaceholderValue(targetChannel)) {
+      return {
+        sent: false,
+        channelId: targetChannel,
+        message,
+        keyboard,
+        error: 'يرجى تحديد معرّف القناة العامة أولاً (مثل @channel أو -100...).',
+      };
+    }
+
+    if (!this.isTokenConfigured() && !this.customTransport) {
+      return {
+        sent: false,
+        channelId: targetChannel,
+        message,
+        keyboard,
+        error: 'BOT_TOKEN غير مضبوط في البيئة الحالية — تم التحقق من القالب ومعاينته محلياً بنجاح.',
+      };
+    }
+
+    try {
+      const chatId = /^-?\d+$/.test(targetChannel)
+        ? Number.parseInt(targetChannel, 10)
+        : targetChannel;
+      const res = await this.sendMessage(
+        chatId,
+        message,
+        keyboard.length > 0 ? keyboard : undefined,
+        'Markdown'
+      );
+      if (res?.ok) {
+        return { sent: true, channelId: targetChannel, message, keyboard };
+      }
+      return {
+        sent: false,
+        channelId: targetChannel,
+        message,
+        keyboard,
+        error: res?.description || 'تعذر الإرسال إلى القناة المحددة.',
+      };
+    } catch (err) {
+      return {
+        sent: false,
+        channelId: targetChannel,
+        message,
+        keyboard,
+        error: err instanceof Error ? err.message : 'تعذر الاتصال بتيليجرام.',
+      };
     }
   }
 

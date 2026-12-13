@@ -644,7 +644,15 @@ class TelegramBotBridge {
 
     try {
       const chatId = /^-?\d+$/.test(channelId) ? Number.parseInt(channelId, 10) : channelId;
-      const res = await this.sendMessage(chatId, message);
+      const botUrl = `https://t.me/${this.botUsername}`;
+      const directServiceUrl = `https://t.me/${this.botUsername}?start=svc_${order.service_id}`;
+      const kb: InlineKeyboard = [
+        [
+          { text: '🛒 اطلب الخدمة الآن', url: directServiceUrl },
+          { text: '🤖 الانتقال للبوت', url: botUrl },
+        ],
+      ];
+      const res = await this.sendMessage(chatId, message, kb, 'Markdown');
       if (res?.ok) {
         db.setOrderChannelNotification(order.id, true, message, null);
         return { sent: true, channelId, message };
@@ -919,7 +927,21 @@ class TelegramBotBridge {
         }
         if (resolved.commandName === 'start') {
           this.conversations.delete(from.id);
-          await this.showMainMenu(from, chatId, undefined, null);
+          const args = resolved.argsText.trim();
+          if (args.startsWith('svc_')) {
+            const svcId = Number.parseInt(args.replace('svc_', ''), 10);
+            if (Number.isFinite(svcId) && svcId > 0) {
+              const user = db.getOrCreateUser(from.id, from.username || '', from.first_name || 'مستخدم');
+              await this.renderServiceView(chatId, undefined, user, svcId);
+              return;
+            }
+          }
+          let refId: number | null = null;
+          if (args) {
+            const clean = args.split(/\s+/)[0].replace(/^ref_/, '').replace(/^PLUS-/, '');
+            if (/^\d+$/.test(clean)) refId = Number.parseInt(clean, 10);
+          }
+          await this.showMainMenu(from, chatId, undefined, refId);
           return;
         }
 

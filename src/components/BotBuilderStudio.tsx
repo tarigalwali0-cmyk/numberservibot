@@ -41,6 +41,7 @@ import {
   composeStructuredServiceCode,
   DEFAULT_COUNTRIES_CATALOG,
   generateTelegramReplyMarkupConfig,
+  getTelegramButtonColorClasses,
   getUtf8ByteLength,
   parseServiceCodeAndCountry,
   planButtonsFromCatalog,
@@ -1836,46 +1837,54 @@ export default function BotBuilderStudio({
                 </div>
               </div>
 
-              {/* Bot Message Bubble */}
-              <div className="rounded-2xl rounded-tr-sm border border-slate-700/70 bg-slate-900/95 p-3.5 space-y-1.5 text-xs text-slate-100 leading-relaxed">
-                {currentScreen.messageLines.map((line, i) => (
-                  <p key={i}>{line}</p>
-                ))}
-                {currentScreen.warnings.length > 0 && (
-                  <div className="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
-                    {currentScreen.warnings.map((w, idx) => (
-                      <div key={idx}>⚠️ {w}</div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Interactive Telegram Inline Keyboard */}
-              <div className="space-y-1.5">
-                {currentScreen.keyboard.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-slate-700 py-6 text-center text-xs text-slate-500">
-                    لا توجد أزرار في هذه الشاشة.
-                  </div>
-                ) : (
-                  currentScreen.keyboard.map((row, rowIdx) => (
-                    <div
-                      key={rowIdx}
-                      className={`grid gap-1.5 ${row.length === 2 ? 'grid-cols-2' : 'grid-cols-1'}`}
-                    >
-                      {row.map((btn, btnIdx) => (
-                        <button
-                          key={`${rowIdx}-${btnIdx}-${btn.text}`}
-                          type="button"
-                          onClick={() => handleSimulatorClick(btn)}
-                          className="flex items-center justify-center gap-1.5 rounded-xl border border-sky-500/25 bg-[#1a2c42] px-3 py-2.5 text-center text-xs font-bold text-slate-100 transition hover:border-sky-400/60 hover:bg-[#223956] active:scale-[0.99]"
-                        >
-                          <span className="truncate">{btn.text}</span>
-                          {btn.url && <ExternalLink className="h-3 w-3 shrink-0 text-sky-400" />}
-                        </button>
+              {/* Animated Dialog Bubble + Keyboard Container */}
+              <div
+                key={currentScreen.screenId}
+                className="space-y-3 telegram-dialog-transition"
+              >
+                {/* Bot Message Bubble */}
+                <div className="rounded-2xl rounded-tr-sm border border-slate-700/70 bg-slate-900/95 p-3.5 space-y-1.5 text-xs text-slate-100 leading-relaxed">
+                  {currentScreen.messageLines.map((line, i) => (
+                    <p key={i}>{line}</p>
+                  ))}
+                  {currentScreen.warnings.length > 0 && (
+                    <div className="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                      {currentScreen.warnings.map((w, idx) => (
+                        <div key={idx}>⚠️ {w}</div>
                       ))}
                     </div>
-                  ))
-                )}
+                  )}
+                </div>
+
+                {/* Interactive Telegram Inline Keyboard */}
+                <div className="space-y-1.5">
+                  {currentScreen.keyboard.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-slate-700 py-6 text-center text-xs text-slate-500">
+                      لا توجد أزرار في هذه الشاشة.
+                    </div>
+                  ) : (
+                    currentScreen.keyboard.map((row, rowIdx) => (
+                      <div
+                        key={rowIdx}
+                        className={`grid gap-1.5 ${row.length === 2 ? 'grid-cols-2' : 'grid-cols-1'}`}
+                      >
+                        {row.map((btn, btnIdx) => (
+                          <button
+                            key={`${rowIdx}-${btnIdx}-${btn.text}`}
+                            type="button"
+                            onClick={() => handleSimulatorClick(btn)}
+                            className={`telegram-inline-btn flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-center text-xs font-bold active:scale-[0.99] ${getTelegramButtonColorClasses(
+                              btn.style
+                            )}`}
+                          >
+                            <span className="truncate">{btn.text}</span>
+                            {btn.url && <ExternalLink className="h-3 w-3 shrink-0 opacity-90" />}
+                          </button>
+                        ))}
+                      </div>
+                    ))
+                  )}
+                </div>
               </div>
             </div>
 

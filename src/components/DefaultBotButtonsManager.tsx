@@ -17,10 +17,15 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type {
+  BotButtonStyle,
   BotMenuButtonRecord,
   DefaultSystemButtonsConfig,
 } from '../types';
-import { REPLY_TEMPLATE_VARIABLES } from '../utils/botStructureStudio';
+import {
+  getTelegramButtonColorClasses,
+  inferPreviewButtonStyle,
+  REPLY_TEMPLATE_VARIABLES,
+} from '../utils/botStructureStudio';
 import type { NotifyFn } from '../utils/toastQueue';
 
 interface Props {
@@ -129,32 +134,51 @@ export default function DefaultBotButtonsManager({
   // Draft states for inline editing
   const [mainLabelDrafts, setMainLabelDrafts] = useState<Record<number, string>>({});
   const [mainReplyDrafts, setMainReplyDrafts] = useState<Record<number, string>>({});
+  const [mainStyleDrafts, setMainStyleDrafts] = useState<Record<number, BotButtonStyle>>({});
   const [smsLabelDrafts, setSmsLabelDrafts] = useState<Record<string, string>>({});
+  const [smsStyleDrafts, setSmsStyleDrafts] = useState<Record<string, BotButtonStyle>>({});
   const [navLabelDrafts, setNavLabelDrafts] = useState<Record<string, string>>({});
+  const [navStyleDrafts, setNavStyleDrafts] = useState<Record<string, BotButtonStyle>>({});
 
   useEffect(() => {
     const labels: Record<number, string> = {};
     const replies: Record<number, string> = {};
+    const styles: Record<number, BotButtonStyle> = {};
     for (const btn of defaultMainButtons) {
       labels[btn.id] = btn.label;
       replies[btn.id] = btn.reply_message ?? '';
+      styles[btn.id] = btn.button_style ?? inferPreviewButtonStyle(btn) ?? 'default';
     }
     setMainLabelDrafts(labels);
     setMainReplyDrafts(replies);
+    setMainStyleDrafts(styles);
   }, [defaultMainButtons]);
 
   useEffect(() => {
     const smsMap: Record<string, string> = {};
+    const smsStyles: Record<string, BotButtonStyle> = {};
     for (const item of systemConfig.smsOrderButtons) {
       smsMap[item.key] = item.label;
+      smsStyles[item.key] =
+        item.button_style ??
+        (item.key === 'cancel_order' || item.key === 'back_home'
+          ? 'danger'
+          : item.key === 'swap_number'
+            ? 'primary'
+            : 'success');
     }
     setSmsLabelDrafts(smsMap);
+    setSmsStyleDrafts(smsStyles);
 
     const navMap: Record<string, string> = {};
+    const navStyles: Record<string, BotButtonStyle> = {};
     for (const item of systemConfig.navButtons) {
       navMap[item.key] = item.label;
+      navStyles[item.key] =
+        item.button_style ?? (item.key === 'admin_panel' ? 'primary' : 'danger');
     }
     setNavLabelDrafts(navMap);
+    setNavStyleDrafts(navStyles);
   }, [systemConfig]);
 
   const filteredMainButtons = useMemo(() => {
@@ -245,11 +269,14 @@ export default function DefaultBotButtonsManager({
       return;
     }
     const nextReply = (mainReplyDrafts[btn.id] ?? '').trim() || null;
+    const fallbackStyle = btn.button_style ?? inferPreviewButtonStyle(btn) ?? 'default';
+    const nextStyle = mainStyleDrafts[btn.id] ?? fallbackStyle;
     setBusyKey(`main_save_${btn.id}`);
     try {
       await api.updateBotButton(btn.id, {
         label: nextLabel,
         reply_message: nextReply,
+        button_style: nextStyle,
       });
       await onRefresh();
       onNotify(`تم حفظ تعديلات الزر «${nextLabel}» ومزامنتها مع البوت.`, 'success');
@@ -264,7 +291,8 @@ export default function DefaultBotButtonsManager({
     group: 'sms_order' | 'nav',
     key: string,
     labelVal: string,
-    isActiveVal?: boolean
+    isActiveVal?: boolean,
+    buttonStyleVal?: BotButtonStyle
   ) => {
     const clean = labelVal.trim();
     if (!clean) {
@@ -278,6 +306,7 @@ export default function DefaultBotButtonsManager({
         key,
         label: clean,
         is_active: isActiveVal,
+        ...(buttonStyleVal ? { button_style: buttonStyleVal } : {}),
       });
       await onRefresh();
       onNotify(`تم تحديث الزر «${clean}» بنجاح.`, 'success');
@@ -396,9 +425,13 @@ export default function DefaultBotButtonsManager({
                   const realIdx = rootButtons.findIndex((b) => b.id === btn.id);
                   const draftLabel = mainLabelDrafts[btn.id] ?? btn.label;
                   const draftReply = mainReplyDrafts[btn.id] ?? '';
+                  const currentResolvedStyle =
+                    btn.button_style ?? inferPreviewButtonStyle(btn) ?? 'default';
+                  const draftStyle = mainStyleDrafts[btn.id] ?? currentResolvedStyle;
                   const isDirty =
                     draftLabel.trim() !== btn.label ||
-                    draftReply.trim() !== (btn.reply_message ?? '').trim();
+                    draftReply.trim() !== (btn.reply_message ?? '').trim() ||
+                    draftStyle !== currentResolvedStyle;
                   const isReplyOpen = expandedReplyId === btn.id;
                   const isBusy = busyKey !== null;
 
@@ -525,7 +558,7 @@ export default function DefaultBotButtonsManager({
                         </div>
                       </div>
 
-                      {/* Inline Label Edit + Reply Toggle + Save */}
+                      {/* Inline Label Edit + Style Color + Reply Toggle + Save */}
                       <div className="flex flex-wrap items-center gap-2">
                         <input
                           type="text"
@@ -535,8 +568,24 @@ export default function DefaultBotButtonsManager({
                             setMainLabelDrafts((p) => ({ ...p, [btn.id]: e.target.value }))
                           }
                           aria-label={`تعديل اسم ${btn.target_value}`}
-                          className="min-w-[200px] flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white focus:border-amber-400 focus:outline-none"
+                          className="min-w-[180px] flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white focus:border-amber-400 focus:outline-none"
                         />
+                        <select
+                          value={draftStyle}
+                          onChange={(e) =>
+                            setMainStyleDrafts((p) => ({
+                              ...p,
+                              [btn.id]: e.target.value as BotButtonStyle,
+                            }))
+                          }
+                          aria-label={`لون الزر ${btn.target_value}`}
+                          className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] font-semibold text-white focus:border-amber-400 focus:outline-none"
+                        >
+                          <option value="success">🟢 أخضر (خدمة/طلب)</option>
+                          <option value="primary">🔵 أزرق (إعدادات/دعم)</option>
+                          <option value="danger">🔴 أحمر (رجوع/إلغاء)</option>
+                          <option value="default">⚪ رمادي افتراضي</option>
+                        </select>
                         <button
                           type="button"
                           onClick={() =>
@@ -632,7 +681,15 @@ export default function DefaultBotButtonsManager({
             <div className="space-y-2.5">
               {systemConfig.smsOrderButtons.map((item) => {
                 const draft = smsLabelDrafts[item.key] ?? item.label;
-                const isDirty = draft.trim() !== item.label;
+                const defaultSmsStyle: BotButtonStyle =
+                  item.button_style ??
+                  (item.key === 'cancel_order' || item.key === 'back_home'
+                    ? 'danger'
+                    : item.key === 'swap_number'
+                      ? 'primary'
+                      : 'success');
+                const draftStyle = smsStyleDrafts[item.key] ?? defaultSmsStyle;
+                const isDirty = draft.trim() !== item.label || draftStyle !== defaultSmsStyle;
                 return (
                   <div
                     key={item.key}
@@ -660,7 +717,8 @@ export default function DefaultBotButtonsManager({
                             'sms_order',
                             item.key,
                             draft || item.label,
-                            !item.is_active
+                            !item.is_active,
+                            draftStyle
                           )
                         }
                         className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold whitespace-nowrap ${
@@ -678,7 +736,7 @@ export default function DefaultBotButtonsManager({
                       </button>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <input
                         type="text"
                         maxLength={64}
@@ -687,13 +745,35 @@ export default function DefaultBotButtonsManager({
                           setSmsLabelDrafts((p) => ({ ...p, [item.key]: e.target.value }))
                         }
                         aria-label={`تعديل زر ${item.key}`}
-                        className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white focus:border-sky-400 focus:outline-none"
+                        className="min-w-[150px] flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white focus:border-sky-400 focus:outline-none"
                       />
+                      <select
+                        value={draftStyle}
+                        onChange={(e) =>
+                          setSmsStyleDrafts((p) => ({
+                            ...p,
+                            [item.key]: e.target.value as BotButtonStyle,
+                          }))
+                        }
+                        aria-label={`لون زر ${item.key}`}
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] font-semibold text-white focus:border-sky-400 focus:outline-none"
+                      >
+                        <option value="success">🟢 أخضر</option>
+                        <option value="primary">🔵 أزرق</option>
+                        <option value="danger">🔴 أحمر</option>
+                        <option value="default">⚪ رمادي</option>
+                      </select>
                       <button
                         type="button"
                         disabled={busyKey !== null || !isDirty}
                         onClick={() =>
-                          void handleSaveSystemButton('sms_order', item.key, draft)
+                          void handleSaveSystemButton(
+                            'sms_order',
+                            item.key,
+                            draft,
+                            undefined,
+                            draftStyle
+                          )
                         }
                         className="inline-flex items-center gap-1 rounded-lg bg-sky-500 px-2.5 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-40 whitespace-nowrap"
                       >
@@ -706,7 +786,7 @@ export default function DefaultBotButtonsManager({
             </div>
 
             {/* Live SMS Order Card Preview */}
-            <div className="rounded-xl border border-slate-800 bg-slate-950 p-3.5 space-y-2">
+            <div className="rounded-xl border border-slate-800 bg-slate-950 p-3.5 space-y-2 telegram-dialog-transition">
               <div className="text-[11px] font-bold text-sky-300">
                 معاينة حية لبطاقة الرقم في تليجرام
               </div>
@@ -719,14 +799,26 @@ export default function DefaultBotButtonsManager({
               <div className="space-y-1.5">
                 {systemConfig.smsOrderButtons
                   .filter((b) => b.is_active)
-                  .map((b) => (
-                    <div
-                      key={b.key}
-                      className="rounded-lg border border-slate-700/80 bg-slate-800/80 px-3 py-1.5 text-center text-xs font-semibold text-slate-100"
-                    >
-                      {smsLabelDrafts[b.key] || b.label}
-                    </div>
-                  ))}
+                  .map((b) => {
+                    const resolvedSmsStyle: BotButtonStyle =
+                      smsStyleDrafts[b.key] ??
+                      b.button_style ??
+                      (b.key === 'cancel_order' || b.key === 'back_home'
+                        ? 'danger'
+                        : b.key === 'swap_number'
+                          ? 'primary'
+                          : 'success');
+                    return (
+                      <div
+                        key={b.key}
+                        className={`telegram-inline-btn rounded-lg border px-3 py-1.5 text-center text-xs font-bold ${getTelegramButtonColorClasses(
+                          resolvedSmsStyle
+                        )}`}
+                      >
+                        {smsLabelDrafts[b.key] || b.label}
+                      </div>
+                    );
+                  })}
               </div>
             </div>
           </div>
@@ -746,7 +838,10 @@ export default function DefaultBotButtonsManager({
             <div className="space-y-2.5">
               {systemConfig.navButtons.map((item) => {
                 const draft = navLabelDrafts[item.key] ?? item.label;
-                const isDirty = draft.trim() !== item.label;
+                const defaultNavStyle: BotButtonStyle =
+                  item.button_style ?? (item.key === 'admin_panel' ? 'primary' : 'danger');
+                const draftStyle = navStyleDrafts[item.key] ?? defaultNavStyle;
+                const isDirty = draft.trim() !== item.label || draftStyle !== defaultNavStyle;
                 const isBackBtn = item.key === 'back_main' || item.key === 'back_categories';
                 return (
                   <div
@@ -781,7 +876,8 @@ export default function DefaultBotButtonsManager({
                               'nav',
                               item.key,
                               draft || item.label,
-                              !item.is_active
+                              !item.is_active,
+                              draftStyle
                             )
                           }
                           className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold whitespace-nowrap ${
@@ -804,7 +900,7 @@ export default function DefaultBotButtonsManager({
                       )}
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <input
                         type="text"
                         maxLength={64}
@@ -813,12 +909,36 @@ export default function DefaultBotButtonsManager({
                           setNavLabelDrafts((p) => ({ ...p, [item.key]: e.target.value }))
                         }
                         aria-label={`تعديل زر ${item.key}`}
-                        className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white focus:border-amber-400 focus:outline-none"
+                        className="min-w-[150px] flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white focus:border-amber-400 focus:outline-none"
                       />
+                      <select
+                        value={draftStyle}
+                        onChange={(e) =>
+                          setNavStyleDrafts((p) => ({
+                            ...p,
+                            [item.key]: e.target.value as BotButtonStyle,
+                          }))
+                        }
+                        aria-label={`لون زر ${item.key}`}
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] font-semibold text-white focus:border-amber-400 focus:outline-none"
+                      >
+                        <option value="danger">🔴 أحمر</option>
+                        <option value="primary">🔵 أزرق</option>
+                        <option value="success">🟢 أخضر</option>
+                        <option value="default">⚪ رمادي</option>
+                      </select>
                       <button
                         type="button"
                         disabled={busyKey !== null || !isDirty}
-                        onClick={() => void handleSaveSystemButton('nav', item.key, draft)}
+                        onClick={() =>
+                          void handleSaveSystemButton(
+                            'nav',
+                            item.key,
+                            draft,
+                            undefined,
+                            draftStyle
+                          )
+                        }
                         className="inline-flex items-center gap-1 rounded-lg bg-amber-400 px-2.5 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-40 whitespace-nowrap"
                       >
                         <Save className="h-3 w-3" /> حفظ
@@ -830,7 +950,7 @@ export default function DefaultBotButtonsManager({
             </div>
 
             {/* Live Main Menu Telegram Layout Preview */}
-            <div className="rounded-xl border border-slate-800 bg-slate-950 p-3.5 space-y-2">
+            <div className="rounded-xl border border-slate-800 bg-slate-950 p-3.5 space-y-2 telegram-dialog-transition">
               <div className="text-[11px] font-bold text-amber-300">
                 معاينة حية لترتيب القائمة الرئيسية في تليجرام
               </div>
@@ -845,18 +965,31 @@ export default function DefaultBotButtonsManager({
                       key={rIdx}
                       className={`grid gap-1.5 ${row.length === 2 ? 'grid-cols-2' : 'grid-cols-1'}`}
                     >
-                      {row.map((btn) => (
-                        <div
-                          key={btn.id}
-                          className="truncate rounded-lg border border-slate-700/80 bg-slate-800/80 px-2.5 py-1.5 text-center text-[11px] font-semibold text-slate-100"
-                        >
-                          {mainLabelDrafts[btn.id] ?? btn.label}
-                        </div>
-                      ))}
+                      {row.map((btn) => {
+                        const liveStyle =
+                          mainStyleDrafts[btn.id] ??
+                          btn.button_style ??
+                          inferPreviewButtonStyle(btn) ??
+                          'default';
+                        return (
+                          <div
+                            key={btn.id}
+                            className={`telegram-inline-btn truncate rounded-lg border px-2.5 py-1.5 text-center text-[11px] font-bold ${getTelegramButtonColorClasses(
+                              liveStyle
+                            )}`}
+                          >
+                            {mainLabelDrafts[btn.id] ?? btn.label}
+                          </div>
+                        );
+                      })}
                     </div>
                   ))}
                   {adminNavBtn?.is_active && (
-                    <div className="truncate rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-center text-[11px] font-bold text-amber-200">
+                    <div
+                      className={`telegram-inline-btn truncate rounded-lg border px-2.5 py-1.5 text-center text-[11px] font-bold ${getTelegramButtonColorClasses(
+                        navStyleDrafts.admin_panel ?? adminNavBtn.button_style ?? 'primary'
+                      )}`}
+                    >
                       {navLabelDrafts.admin_panel ?? adminNavBtn.label}
                     </div>
                   )}

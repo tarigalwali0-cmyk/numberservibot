@@ -13,19 +13,22 @@ export const CHANNEL_TEMPLATE_SETTING_KEYS = {
   buttonLayout: 'channel_button_layout',
 } as const;
 
-export const DEFAULT_CHANNEL_ORDER_BUTTON_LABEL = '🛒 اطلب الخدمة الآن';
-export const DEFAULT_CHANNEL_BOT_BUTTON_LABEL = '🤖 الانتقال للبوت';
+export const DEFAULT_CHANNEL_ORDER_BUTTON_LABEL = '☑️ : طلب الخدمة.';
+export const DEFAULT_CHANNEL_BOT_BUTTON_LABEL = '🤖 : بوت الخدمات - 🤖';
 
 export const DEFAULT_CHANNEL_BROADCAST_TEMPLATE = [
-  '🛒 عملية شراء جديدة في البوت!',
-  '━━━━━━━━━━━━━━━━━━',
-  '🔢 رقم الطلب: #{{order_id}}',
-  '🏷️ نوع الخدمة: {{service_name}} ({{service_type}})',
-  '💰 السعر: {{price}}',
-  '📊 الكمية: {{quantity}}',
-  '📌 الحالة: {{status}}',
-  '━━━━━━━━━━━━━━━━━━',
-  '⚡ تم التنفيذ عبر Number Servi Bot',
+  '🆕 - عملية رشق جديدة 🔥.',
+  '--------------------------------------------------',
+  '💠 - القسم: {{service_type}}',
+  '✅ - النوع: {{service_name}}',
+  '👑 - الخدمة: {{service_name}}',
+  'abc - رقم الطلب: {{order_id}}',
+  '➕ - العدد المطلوب: {{quantity}}',
+  '💵 - سعر الطلب: {{price}}',
+  '📌 حالة الطلب: {{status}}',
+  '--------------------------------------------------',
+  '👤 - العميل: {{customer_name}}',
+  '🔗 - الرابط: {{button_link}}',
 ].join('\n');
 
 export interface ChannelBroadcastConfig {
@@ -188,7 +191,7 @@ export function getOrderStatusLabel(status: ChannelOrderStatus): string {
     case 'processing':
       return '⚙️ قيد التنفيذ';
     case 'completed':
-      return '✅ مكتمل';
+      return '✅ مكتملة';
     case 'cancelled':
       return '❌ ملغي ومسترد';
     default:

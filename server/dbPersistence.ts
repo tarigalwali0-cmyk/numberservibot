@@ -188,6 +188,8 @@ export class SqliteDatabasePersistence {
         referred_by INTEGER,
         is_banned INTEGER NOT NULL DEFAULT 0,
         preferred_currency TEXT,
+        is_human_verified INTEGER NOT NULL DEFAULT 1,
+        referral_rewarded INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL
       );
 
@@ -267,6 +269,7 @@ export class SqliteDatabasePersistence {
         reply_message TEXT,
         parent_button_id INTEGER,
         row_width TEXT NOT NULL,
+        button_style TEXT,
         sort_order INTEGER NOT NULL,
         is_active INTEGER NOT NULL DEFAULT 1,
         is_system INTEGER NOT NULL DEFAULT 0,
@@ -298,6 +301,21 @@ export class SqliteDatabasePersistence {
     `);
     try {
       conn.exec(`ALTER TABLE users ADD COLUMN preferred_currency TEXT;`);
+    } catch {
+      // Column already exists on initialized databases
+    }
+    try {
+      conn.exec(`ALTER TABLE bot_buttons ADD COLUMN button_style TEXT;`);
+    } catch {
+      // Column already exists on initialized databases
+    }
+    try {
+      conn.exec(`ALTER TABLE users ADD COLUMN is_human_verified INTEGER NOT NULL DEFAULT 1;`);
+    } catch {
+      // Column already exists on initialized databases
+    }
+    try {
+      conn.exec(`ALTER TABLE users ADD COLUMN referral_rewarded INTEGER NOT NULL DEFAULT 1;`);
     } catch {
       // Column already exists on initialized databases
     }
@@ -338,7 +356,7 @@ export class SqliteDatabasePersistence {
     const users = (
       this.sqlite
         .prepare(
-          `SELECT telegram_id, account_id, username, first_name, balance, referred_by, is_banned, preferred_currency, created_at FROM users`
+          `SELECT telegram_id, account_id, username, first_name, balance, referred_by, is_banned, preferred_currency, is_human_verified, referral_rewarded, created_at FROM users`
         )
         .all() as Array<{
         telegram_id: number;
@@ -349,6 +367,8 @@ export class SqliteDatabasePersistence {
         referred_by: number | null;
         is_banned: number;
         preferred_currency?: string | null;
+        is_human_verified?: number | null;
+        referral_rewarded?: number | null;
         created_at: string;
       }>
     ).map((u) => ({
@@ -360,6 +380,14 @@ export class SqliteDatabasePersistence {
       referred_by: u.referred_by ?? null,
       is_banned: Boolean(u.is_banned),
       preferred_currency: u.preferred_currency ?? null,
+      is_human_verified:
+        u.is_human_verified === undefined || u.is_human_verified === null
+          ? true
+          : Boolean(u.is_human_verified),
+      referral_rewarded:
+        u.referral_rewarded === undefined || u.referral_rewarded === null
+          ? true
+          : Boolean(u.referral_rewarded),
       created_at: u.created_at,
     }));
 
@@ -496,7 +524,7 @@ export class SqliteDatabasePersistence {
     const botButtons = (
       this.sqlite
         .prepare(
-          `SELECT id, label, target_type, target_value, reply_message, parent_button_id, row_width, sort_order, is_active, is_system, created_at FROM bot_buttons ORDER BY sort_order ASC, id ASC`
+          `SELECT id, label, target_type, target_value, reply_message, parent_button_id, row_width, button_style, sort_order, is_active, is_system, created_at FROM bot_buttons ORDER BY sort_order ASC, id ASC`
         )
         .all() as Array<{
         id: number;
@@ -506,6 +534,7 @@ export class SqliteDatabasePersistence {
         reply_message: string | null;
         parent_button_id: number | null;
         row_width: BotMenuButtonRecord['row_width'];
+        button_style?: BotMenuButtonRecord['button_style'] | null;
         sort_order: number;
         is_active: number;
         is_system: number;
@@ -519,6 +548,7 @@ export class SqliteDatabasePersistence {
       reply_message: b.reply_message ?? null,
       parent_button_id: b.parent_button_id ?? null,
       row_width: b.row_width === 'half' ? ('half' as const) : ('full' as const),
+      ...(b.button_style ? { button_style: b.button_style } : {}),
       sort_order: b.sort_order,
       is_active: Boolean(b.is_active),
       is_system: Boolean(b.is_system),
@@ -735,7 +765,7 @@ export class SqliteDatabasePersistence {
       `);
 
       const insertUser = conn.prepare(
-        `INSERT INTO users (telegram_id, account_id, username, first_name, balance, referred_by, is_banned, preferred_currency, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO users (telegram_id, account_id, username, first_name, balance, referred_by, is_banned, preferred_currency, is_human_verified, referral_rewarded, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const u of snapshot.users) {
         insertUser.run(
@@ -747,6 +777,8 @@ export class SqliteDatabasePersistence {
           u.referred_by ?? null,
           u.is_banned ? 1 : 0,
           u.preferred_currency ?? null,
+          u.is_human_verified !== false ? 1 : 0,
+          u.referral_rewarded !== false ? 1 : 0,
           u.created_at
         );
       }
@@ -830,7 +862,7 @@ export class SqliteDatabasePersistence {
       }
 
       const insertBtn = conn.prepare(
-        `INSERT INTO bot_buttons (id, label, target_type, target_value, reply_message, parent_button_id, row_width, sort_order, is_active, is_system, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO bot_buttons (id, label, target_type, target_value, reply_message, parent_button_id, row_width, button_style, sort_order, is_active, is_system, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const btn of snapshot.botButtons) {
         insertBtn.run(
@@ -841,6 +873,7 @@ export class SqliteDatabasePersistence {
           btn.reply_message ?? null,
           btn.parent_button_id ?? null,
           btn.row_width,
+          btn.button_style ?? null,
           btn.sort_order,
           btn.is_active ? 1 : 0,
           btn.is_system ? 1 : 0,

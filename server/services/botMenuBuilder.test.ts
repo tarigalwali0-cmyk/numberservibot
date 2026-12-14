@@ -96,16 +96,19 @@ test('buildTelegramMainMenuKeyboard packs full/half rows, maps service/category/
 
   const userKb = buildTelegramMainMenuKeyboard(buttons, { isAdmin: false });
   assert.equal(userKb.length, 2);
-  assert.deepEqual(userKb[0], [{ text: 'زر عريض', callback_data: 'svc_1' }]);
-  assert.deepEqual(userKb[1], [{ text: 'نصف 2', url: 'https://t.me/numberservicbot' }]);
+  assert.deepEqual(userKb[0], [{ text: 'زر عريض', callback_data: 'svc_1', style: 'success' }]);
+  assert.deepEqual(userKb[1], [
+    { text: 'نصف 2', url: 'https://t.me/numberservicbot', style: 'success' },
+  ]);
 
   const adminKb = buildTelegramMainMenuKeyboard(buttons, { isAdmin: true });
   assert.equal(adminKb.length, 3);
   assert.deepEqual(adminKb[1], [
-    { text: 'نصف 1', callback_data: 'cat_2' },
-    { text: 'نصف 2', url: 'https://t.me/numberservicbot' },
+    { text: 'نصف 1', callback_data: 'cat_2', style: 'success' },
+    { text: 'نصف 2', url: 'https://t.me/numberservicbot', style: 'success' },
   ]);
   assert.equal(adminKb[2][0].callback_data, 'admin_dashboard');
+  assert.equal(adminKb[2][0].style, 'primary');
 
   const defaultUserKb = buildTelegramMainMenuKeyboard(
     DEFAULT_BOT_MENU_BUTTONS.map((b, idx) => ({
@@ -186,6 +189,8 @@ test('Telegram /admin can manually add a named button linked to a specific servi
 
     // 5. Verify customer /start keyboard now contains the new custom button mapped to svc_1
     const custId = 888999111;
+    db.getOrCreateUser(custId, 'cust_888999111', 'عميل');
+    db.setUserHumanVerified(custId, true);
     await telegramBot.handleUpdate({
       update_id: 904,
       message: {
@@ -506,6 +511,8 @@ test('Telegram /start isolates root buttons from nested submenu options, and sub
 
     // 1. /start must display rootSub but MUST NOT leak igChild or igFollowersLeaf onto root keyboard
     const custId = 777666555;
+    db.getOrCreateUser(custId, 'talal_777666555', 'طلال');
+    db.setUserHumanVerified(custId, true);
     await telegramBot.handleUpdate({
       update_id: 980,
       message: {
@@ -615,6 +622,8 @@ test('db starts with cleared bot buttons and clearAllBotButtons lets admin rebui
 
   // Customer /start with 0 buttons sends welcome without deleted default buttons
   const custId = 666555444;
+  db.getOrCreateUser(custId, 'mansour_666555444', 'منصور');
+  db.setUserHumanVerified(custId, true);
   await telegramBot.handleUpdate({
     update_id: 991,
     message: {
@@ -710,6 +719,88 @@ test('db starts with cleared bot buttons and clearAllBotButtons lets admin rebui
     telegramBot.setApiTransport(null);
   }
 });
+
+test('resolveTelegramInlineButton and buildTelegramMainMenuKeyboard respect explicit button_style and omit style for default', () => {
+  const green = resolveTelegramInlineButton({
+    id: 1,
+    label: 'خدمة خضراء',
+    target_type: 'service',
+    target_value: '5',
+    row_width: 'full',
+    button_style: 'success',
+    sort_order: 1,
+    is_active: true,
+    is_system: false,
+    created_at: '',
+  });
+  assert.ok(green);
+  assert.equal(green.style, 'success');
+
+  const blue = resolveTelegramInlineButton({
+    id: 2,
+    label: 'الدعم الفني',
+    target_type: 'builtin',
+    target_value: 'contact_support',
+    row_width: 'full',
+    button_style: 'primary',
+    sort_order: 2,
+    is_active: true,
+    is_system: true,
+    created_at: '',
+  });
+  assert.ok(blue);
+  assert.equal(blue.style, 'primary');
+
+  const red = resolveTelegramInlineButton({
+    id: 3,
+    label: 'تحذير',
+    target_type: 'text',
+    target_value: 'تنبيه',
+    row_width: 'full',
+    button_style: 'danger',
+    sort_order: 3,
+    is_active: true,
+    is_system: false,
+    created_at: '',
+  });
+  assert.ok(red);
+  assert.equal(red.style, 'danger');
+
+  const plain = resolveTelegramInlineButton({
+    id: 4,
+    label: 'زر عادي',
+    target_type: 'service',
+    target_value: '9',
+    row_width: 'full',
+    button_style: 'default',
+    sort_order: 4,
+    is_active: true,
+    is_system: false,
+    created_at: '',
+  });
+  assert.ok(plain);
+  assert.equal('style' in plain, false);
+
+  const kb = buildTelegramMainMenuKeyboard(
+    [
+      {
+        id: 10,
+        label: 'الدعم الفني',
+        target_type: 'builtin',
+        target_value: 'contact_support',
+        row_width: 'full',
+        sort_order: 1,
+        is_active: true,
+        is_system: true,
+        created_at: '',
+      },
+    ],
+    { isAdmin: true, adminStyle: 'danger' }
+  );
+  assert.equal(kb[0][0].style, 'primary');
+  assert.equal(kb[1][0].style, 'danger');
+});
+
 
 
 

@@ -1,3 +1,9 @@
+import {
+  normalizeBotButtonStyle,
+  type BotButtonStyle,
+  type TelegramButtonStyle,
+} from './botMenuBuilder.ts';
+
 export type SmsOrderDefaultButtonKey =
   | 'check_code'
   | 'swap_number'
@@ -13,6 +19,7 @@ export interface DefaultSystemButtonItem<K extends string = string> {
   defaultLabel: string;
   description: string;
   is_active: boolean;
+  button_style?: BotButtonStyle;
 }
 
 export interface DefaultSystemButtonsConfig {
@@ -29,6 +36,7 @@ export const DEFAULT_SMS_ORDER_BUTTONS: ReadonlyArray<
     defaultLabel: '📩 استلام الكود',
     description: 'فحص وصول كود التفعيل (OTP) للرقم المشتَرى',
     is_active: true,
+    button_style: 'success',
   },
   {
     key: 'swap_number',
@@ -36,6 +44,7 @@ export const DEFAULT_SMS_ORDER_BUTTONS: ReadonlyArray<
     defaultLabel: '🔄 تغيير الرقم',
     description: 'استبدال الرقم يدوياً برقم جديد نظيف مجاناً',
     is_active: true,
+    button_style: 'primary',
   },
   {
     key: 'cancel_order',
@@ -43,6 +52,7 @@ export const DEFAULT_SMS_ORDER_BUTTONS: ReadonlyArray<
     defaultLabel: '❌ الغاء شراء الرقم',
     description: 'إلغاء الطلب فوراً واسترداد 100% من الرصيد للمحفظة',
     is_active: true,
+    button_style: 'danger',
   },
   {
     key: 'copy_number',
@@ -50,6 +60,7 @@ export const DEFAULT_SMS_ORDER_BUTTONS: ReadonlyArray<
     defaultLabel: '📋 نسخ الرقم',
     description: 'عرض ونسخ رقم الهاتف سريعاً داخل المحادثة',
     is_active: true,
+    button_style: 'success',
   },
   {
     key: 'back_home',
@@ -57,6 +68,7 @@ export const DEFAULT_SMS_ORDER_BUTTONS: ReadonlyArray<
     defaultLabel: '🔙 رجوع',
     description: 'العودة إلى القائمة الرئيسية للبوت',
     is_active: true,
+    button_style: 'danger',
   },
 ];
 
@@ -67,6 +79,7 @@ export const DEFAULT_NAV_BUTTONS: ReadonlyArray<DefaultSystemButtonItem<NavDefau
     defaultLabel: '🔙 العودة للقائمة الرئيسية',
     description: 'زر الرجوع الافتراضي في جميع القوائم الفرعية',
     is_active: true,
+    button_style: 'danger',
   },
   {
     key: 'back_categories',
@@ -74,6 +87,7 @@ export const DEFAULT_NAV_BUTTONS: ReadonlyArray<DefaultSystemButtonItem<NavDefau
     defaultLabel: '🔙 العودة للأقسام',
     description: 'زر الرجوع من داخل الخدمات إلى قائمة الأقسام',
     is_active: true,
+    button_style: 'danger',
   },
   {
     key: 'admin_panel',
@@ -81,6 +95,7 @@ export const DEFAULT_NAV_BUTTONS: ReadonlyArray<DefaultSystemButtonItem<NavDefau
     defaultLabel: '⚙️ لوحة تحكم الإدارة (Admin)',
     description: 'زر دخول الأدمن الظاهر أسفل القائمة الرئيسية للمشرف',
     is_active: true,
+    button_style: 'primary',
   },
 ];
 
@@ -94,10 +109,12 @@ export function createDefaultSystemButtonsConfig(): DefaultSystemButtonsConfig {
 export function validateDefaultSystemButtonPatch(input: {
   label?: unknown;
   is_active?: unknown;
+  button_style?: unknown;
 }): {
   ok: boolean;
   label?: string;
   is_active?: boolean;
+  button_style?: BotButtonStyle;
   error?: string;
 } {
   let cleanLabel: string | undefined;
@@ -116,7 +133,9 @@ export function validateDefaultSystemButtonPatch(input: {
     cleanActive = Boolean(input.is_active);
   }
 
-  if (cleanLabel === undefined && cleanActive === undefined) {
+  const cleanStyle = normalizeBotButtonStyle(input.button_style);
+
+  if (cleanLabel === undefined && cleanActive === undefined && cleanStyle === undefined) {
     return { ok: false, error: 'لم يتم إرسال أي تعديلات لتحديث الزر.' };
   }
 
@@ -124,13 +143,14 @@ export function validateDefaultSystemButtonPatch(input: {
     ok: true,
     label: cleanLabel,
     is_active: cleanActive,
+    ...(cleanStyle ? { button_style: cleanStyle } : {}),
   };
 }
 
 export function buildSmsOrderActionRows(
   orderId: number,
   items?: ReadonlyArray<DefaultSystemButtonItem<SmsOrderDefaultButtonKey>>
-): Array<Array<{ text: string; callback_data: string }>> {
+): Array<Array<{ text: string; callback_data: string; style?: TelegramButtonStyle }>> {
   const source = items && items.length > 0 ? items : DEFAULT_SMS_ORDER_BUTTONS;
   const callbackMap: Record<SmsOrderDefaultButtonKey, string> = {
     check_code: `chk_sms_${orderId}`,
@@ -139,13 +159,27 @@ export function buildSmsOrderActionRows(
     copy_number: `copy_sms_${orderId}`,
     back_home: 'main_menu',
   };
+  const fallbackStyleMap: Record<SmsOrderDefaultButtonKey, TelegramButtonStyle> = {
+    check_code: 'success',
+    copy_number: 'success',
+    swap_number: 'primary',
+    cancel_order: 'danger',
+    back_home: 'danger',
+  };
 
   return source
     .filter((btn) => btn.is_active)
-    .map((btn) => [
-      {
-        text: btn.label.trim() || btn.defaultLabel,
-        callback_data: callbackMap[btn.key],
-      },
-    ]);
+    .map((btn) => {
+      const style: TelegramButtonStyle | undefined =
+        btn.button_style === 'default'
+          ? undefined
+          : btn.button_style ?? fallbackStyleMap[btn.key];
+      return [
+        {
+          text: btn.label.trim() || btn.defaultLabel,
+          callback_data: callbackMap[btn.key],
+          ...(style ? { style } : {}),
+        },
+      ];
+    });
 }

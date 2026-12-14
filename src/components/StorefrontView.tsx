@@ -26,6 +26,7 @@ import {
   formatCurrencyAmount,
   resolveCurrencyFromList,
 } from '../../shared/currencies';
+import { computeSmmTrackingSummary } from '../../shared/smmTracking';
 import { api } from '../api';
 import type { BootstrapData, ServiceRecord } from '../types';
 import type { NotifyFn } from '../utils/toastQueue';
@@ -82,8 +83,13 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
           remains: res.remains,
         },
       }));
+      const deliveredInfo =
+        res.delivered !== null && res.delivered !== undefined
+          ? ` · كمية الوصول: ${res.delivered.toLocaleString('en-US')}`
+          : '';
+      const remainsInfo = res.remains !== undefined ? ` · المتبقي: ${res.remains}` : '';
       onNotify(
-        `حالة المزود: ${res.status || 'محدثة'}${res.remains !== undefined ? ` · المتبقي: ${res.remains}` : ''}`,
+        `حالة المزود: ${res.statusLabelAr || res.status || 'محدثة'}${deliveredInfo}${remainsInfo}`,
         'success',
         { title: 'تحديث طلب SMM', duration: 4000 }
       );
@@ -554,6 +560,26 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                         setApiProviderId(btn.target_value || 'grizzlysms');
                         setSection('api_catalog');
                       }
+                    } else if (btn.target_type === 'builtin') {
+                      if (btn.target_value === 'my_orders') {
+                        setSection('orders');
+                      } else if (btn.target_value === 'deposit_menu') {
+                        setSection('deposit');
+                      } else if (btn.target_value === 'my_profile') {
+                        setSection('profile');
+                      } else if (btn.target_value === 'my_referral') {
+                        setSection('referral');
+                      } else if (btn.target_value === 'contact_support') {
+                        setSection('support');
+                      } else if (btn.target_value === 'categories_menu') {
+                        setSection('catalog');
+                      } else if (btn.target_value === 'herosms_apps_p_0') {
+                        setSection('herosms');
+                      } else if (btn.target_value === 'jap_cats_p_0') {
+                        setSection('jap');
+                      } else if (btn.reply_message) {
+                        onNotify(btn.reply_message, 'info', { title: btn.label, duration: 6000 });
+                      }
                     } else if (btn.target_type === 'text') {
                       onNotify(btn.target_value, 'info', { title: btn.label, duration: 7000 });
                     }
@@ -953,53 +979,150 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                     </div>
                   )}
 
-                  {(order.api_type === 'smm' || order.external_order_id) && (
-                    <div className="space-y-2.5 pt-1" data-testid={`smm-tracking-${order.id}`}>
-                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-3 text-xs">
-                        <div className="space-y-1.5">
-                          <div className="flex flex-wrap items-center gap-2 text-sky-200 font-bold">
-                            <span>🚀 متابعة طلب SMM الفورية من المزود</span>
-                            {order.external_order_id && (
-                              <span className="rounded bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-sky-300" dir="ltr">
-                                #{order.external_order_id}
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-slate-300 text-xs">
-                            {smmLiveStatus[order.id]?.startCount !== undefined && (
-                              <div>
-                                عدد البداية (Start): <span className="font-mono font-bold text-white">{smmLiveStatus[order.id]?.startCount}</span>
+                  {(order.api_type === 'smm' || order.external_order_id) &&
+                    (() => {
+                      const live = smmLiveStatus[order.id];
+                      const hasTelemetry = Boolean(
+                        live ||
+                          order.smm_last_checked_at ||
+                          (order.smm_remains !== undefined && order.smm_remains !== null) ||
+                          (order.smm_delivered !== undefined && order.smm_delivered !== null) ||
+                          order.smm_provider_status ||
+                          order.status === 'completed'
+                      );
+                      const summary = computeSmmTrackingSummary({
+                        quantity: order.quantity,
+                        startCount: live?.startCount ?? order.smm_start_count,
+                        remains: live?.remains ?? order.smm_remains,
+                        providerStatus: live?.status ?? order.smm_provider_status,
+                        fallbackOrderStatus: order.status,
+                      });
+
+                      return (
+                        <div className="space-y-2.5 pt-1" data-testid={`smm-tracking-${order.id}`}>
+                          <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-3 text-xs space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                              <div className="flex flex-wrap items-center gap-2 text-sky-200 font-bold">
+                                <span>🚀 متابعة طلب SMM الفورية من المزود</span>
+                                {order.external_order_id && (
+                                  <span
+                                    className="rounded bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-sky-300"
+                                    dir="ltr"
+                                  >
+                                    #{order.external_order_id}
+                                  </span>
+                                )}
                               </div>
-                            )}
-                            {smmLiveStatus[order.id]?.remains !== undefined && (
-                              <div>
-                                الكمية المتبقية (Remains): <span className="font-mono font-bold text-amber-300">{smmLiveStatus[order.id]?.remains}</span>
+                              <button
+                                type="button"
+                                disabled={busySmmCheckId === order.id}
+                                onClick={() => void handleCheckSmmStatus(order.id)}
+                                className="flex items-center gap-1.5 rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400 transition disabled:opacity-50"
+                              >
+                                <RefreshCw
+                                  className={`h-3.5 w-3.5 ${busySmmCheckId === order.id ? 'animate-spin' : ''}`}
+                                />
+                                {busySmmCheckId === order.id ? 'جاري الفحص...' : '🔍 تحقق وفحص الحالة'}
+                              </button>
+                            </div>
+
+                            {hasTelemetry ? (
+                              <div className="space-y-2.5">
+                                <div className="space-y-1.5">
+                                  <div className="flex items-center justify-between text-[11px] text-slate-300">
+                                    <span className="font-medium">نسبة تنفيذ الطلب والوصول الفوري</span>
+                                    <span className="font-mono font-extrabold tabular-nums text-sky-300 bg-sky-500/15 px-2 py-0.5 rounded">
+                                      {summary.progressPct}%
+                                    </span>
+                                  </div>
+                                  <svg
+                                    viewBox="0 0 100 6"
+                                    preserveAspectRatio="none"
+                                    className="h-2.5 w-full overflow-hidden rounded-full shadow-inner"
+                                    aria-hidden="true"
+                                  >
+                                    <defs>
+                                      <linearGradient id={`smm-grad-${order.id}`} x1="0%" y1="0%" x2="100%" y2="0%">
+                                        <stop offset="0%" stopColor="#38bdf8" />
+                                        <stop offset="100%" stopColor="#818cf8" />
+                                      </linearGradient>
+                                      <linearGradient id={`smm-complete-${order.id}`} x1="0%" y1="0%" x2="100%" y2="0%">
+                                        <stop offset="0%" stopColor="#34d399" />
+                                        <stop offset="100%" stopColor="#2dd4bf" />
+                                      </linearGradient>
+                                    </defs>
+                                    <rect width="100" height="6" rx="3" className="fill-slate-950" />
+                                    <rect
+                                      width={`${summary.progressPct}%`}
+                                      height="6"
+                                      rx="3"
+                                      fill={
+                                        summary.progressPct >= 100
+                                          ? `url(#smm-complete-${order.id})`
+                                          : `url(#smm-grad-${order.id})`
+                                      }
+                                      className="transition-all duration-700 ease-out"
+                                    />
+                                  </svg>
+                                </div>
+
+                                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2">
+                                    <div className="text-[11px] text-slate-400">كمية الوصول</div>
+                                    <div
+                                      className="mt-0.5 font-mono text-xs font-bold tabular-nums text-emerald-300"
+                                      dir="ltr"
+                                    >
+                                      {summary.deliveredCount !== null
+                                        ? summary.deliveredCount.toLocaleString('en-US')
+                                        : '-'}{' '}
+                                      / {summary.quantity.toLocaleString('en-US')}
+                                    </div>
+                                  </div>
+                                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2">
+                                    <div className="text-[11px] text-slate-400">الكمية المتبقية</div>
+                                    <div
+                                      className="mt-0.5 font-mono text-xs font-bold tabular-nums text-amber-300"
+                                      dir="ltr"
+                                    >
+                                      {summary.remainsText}
+                                    </div>
+                                  </div>
+                                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2">
+                                    <div className="text-[11px] text-slate-400">عدد البداية</div>
+                                    <div
+                                      className="mt-0.5 font-mono text-xs font-bold tabular-nums text-slate-100"
+                                      dir="ltr"
+                                    >
+                                      {summary.startCountText}
+                                    </div>
+                                  </div>
+                                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2">
+                                    <div className="text-[11px] text-slate-400">حالة المزود</div>
+                                    <div className="mt-0.5 text-xs font-semibold text-sky-300">
+                                      {summary.statusLabelAr}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {summary.currentCount !== null && (
+                                  <div className="text-[11px] text-slate-300">
+                                    العدد الحالي المتوقع:{' '}
+                                    <span className="font-mono font-bold tabular-nums text-white" dir="ltr">
+                                      {summary.currentCount.toLocaleString('en-US')}
+                                    </span>
+                                  </div>
+                                )}
                               </div>
-                            )}
-                            {smmLiveStatus[order.id]?.status && (
-                              <div>
-                                حالة المزود الخارجي: <span className="font-mono font-bold text-emerald-300">{smmLiveStatus[order.id]?.status}</span>
-                              </div>
-                            )}
-                            {!smmLiveStatus[order.id] && (
+                            ) : (
                               <div className="text-slate-400">
                                 اضغط على زر «تحقق وفحص الحالة» لجلب كمية الوصول والمتبقي الحالية من المزود.
                               </div>
                             )}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          disabled={busySmmCheckId === order.id}
-                          onClick={() => void handleCheckSmmStatus(order.id)}
-                          className="flex items-center gap-1.5 rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400 transition disabled:opacity-50"
-                        >
-                          <RefreshCw className={`h-3.5 w-3.5 ${busySmmCheckId === order.id ? 'animate-spin' : ''}`} />
-                          {busySmmCheckId === order.id ? 'جاري الفحص...' : '🔍 تحقق وفحص الحالة'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
+                      );
+                    })()}
 
                   {order.api_type === 'sms' && order.status === 'processing' && (
                     <div className="space-y-2.5 pt-1">

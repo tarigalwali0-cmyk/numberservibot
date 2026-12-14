@@ -197,6 +197,8 @@ export function registerAdminBotRoutes(app: Express): void {
           ? body.parent_button_id
           : existing.parent_button_id ?? null,
       row_width: body.row_width ?? existing.row_width,
+      button_style:
+        body.button_style !== undefined ? body.button_style : existing.button_style,
       is_active: body.is_active ?? existing.is_active,
     };
     const checked = validateBotButtonInput(merged);
@@ -291,6 +293,7 @@ export function registerAdminBotRoutes(app: Express): void {
       key?: unknown;
       label?: unknown;
       is_active?: unknown;
+      button_style?: unknown;
     };
     const group = body.group === 'sms_order' || body.group === 'nav' ? body.group : null;
     const key = typeof body.key === 'string' ? body.key.trim() : '';
@@ -301,6 +304,7 @@ export function registerAdminBotRoutes(app: Express): void {
     const checked = validateDefaultSystemButtonPatch({
       label: body.label,
       is_active: body.is_active,
+      button_style: body.button_style,
     });
     if (!checked.ok) {
       res.status(400).json({ error: checked.error || 'بيانات التعديل غير صالحة.' });
@@ -309,6 +313,7 @@ export function registerAdminBotRoutes(app: Express): void {
     const updated = db.updateDefaultSystemButton(group, key, {
       label: checked.label,
       is_active: checked.is_active,
+      button_style: checked.button_style,
     });
     if (!updated) {
       res.status(404).json({ error: 'الزر الافتراضي المطلوب غير موجود.' });

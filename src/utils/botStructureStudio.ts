@@ -6,11 +6,13 @@ import {
 import type { CurrencyConfig } from '../../shared/currencies';
 import type {
   BotButtonRowWidth,
+  BotButtonStyle,
   BotButtonTargetType,
   BotMenuButtonRecord,
   CategoryRecord,
   ProviderDirectoryItem,
   ServiceRecord,
+  TelegramButtonStyle,
 } from '../types';
 
 export interface CountryCatalogEntry {
@@ -25,6 +27,7 @@ export interface TelegramInlineButton {
   text: string;
   callback_data?: string;
   url?: string;
+  style?: TelegramButtonStyle;
 }
 
 export interface GeneratedTelegramConfig {
@@ -219,37 +222,82 @@ export function resolveCountryNameByCode(
   return match ? `${match.flag} ${match.name}` : `دولة #${clean}`;
 }
 
+export function inferPreviewButtonStyle(
+  button: Pick<BotMenuButtonRecord, 'target_type' | 'target_value' | 'button_style'>
+): TelegramButtonStyle | undefined {
+  if (button.button_style === 'default') return undefined;
+  if (
+    button.button_style === 'success' ||
+    button.button_style === 'primary' ||
+    button.button_style === 'danger'
+  ) {
+    return button.button_style;
+  }
+  const val = button.target_value.trim();
+  if (button.target_type === 'builtin') {
+    if (
+      val === 'contact_support' ||
+      val === 'all_api_providers' ||
+      val === 'more_settings' ||
+      val === 'admin_panel' ||
+      val === 'admin_dashboard'
+    ) {
+      return 'primary';
+    }
+    return 'success';
+  }
+  return 'success';
+}
+
+export function getTelegramButtonColorClasses(
+  style?: TelegramButtonStyle | BotButtonStyle | null
+): string {
+  switch (style) {
+    case 'success':
+      return 'telegram-inline-btn border-[#61c662]/60 bg-[#48a84b] text-white hover:bg-[#52b855] shadow-sm';
+    case 'primary':
+      return 'telegram-inline-btn border-[#5aaaf6]/60 bg-[#3390ec] text-white hover:bg-[#3f9af5] shadow-sm';
+    case 'danger':
+      return 'telegram-inline-btn border-[#e67870]/60 bg-[#d1584f] text-white hover:bg-[#dc645b] shadow-sm';
+    default:
+      return 'telegram-inline-btn border-slate-700/80 bg-slate-800/85 text-slate-100 hover:border-sky-500/50 hover:bg-slate-700/80';
+  }
+}
+
 export function resolveButtonToTelegramInline(
-  button: Pick<BotMenuButtonRecord, 'id' | 'label' | 'target_type' | 'target_value'>,
+  button: Pick<BotMenuButtonRecord, 'id' | 'label' | 'target_type' | 'target_value' | 'button_style'>,
   providers: ReadonlyArray<ProviderDirectoryItem> = []
 ): TelegramInlineButton {
   const label = button.label.trim();
   const val = button.target_value.trim();
+  const style = inferPreviewButtonStyle(button);
+  const attachStyle = (btn: TelegramInlineButton): TelegramInlineButton =>
+    style ? { ...btn, style } : btn;
 
   switch (button.target_type) {
     case 'submenu':
-      return { text: label, callback_data: `submenu_btn_${button.id}` };
+      return attachStyle({ text: label, callback_data: `submenu_btn_${button.id}` });
     case 'url':
-      return { text: label, url: val };
+      return attachStyle({ text: label, url: val });
     case 'service':
-      return { text: label, callback_data: `svc_${val}` };
+      return attachStyle({ text: label, callback_data: `svc_${val}` });
     case 'category':
-      return { text: label, callback_data: `cat_${val}` };
+      return attachStyle({ text: label, callback_data: `cat_${val}` });
     case 'provider': {
-      if (val === 'herosms') return { text: label, callback_data: 'herosms_apps_p_0' };
-      if (val === 'jap') return { text: label, callback_data: 'jap_cats_p_0' };
+      if (val === 'herosms') return attachStyle({ text: label, callback_data: 'herosms_apps_p_0' });
+      if (val === 'jap') return attachStyle({ text: label, callback_data: 'jap_cats_p_0' });
       const prov = providers.find((p) => p.id === val);
       const isSmm = prov ? prov.category === 'smm' : val === 'smmkings' || val === 'bulkfollows' || val === 'peakerr';
-      return {
+      return attachStyle({
         text: label,
         callback_data: isSmm ? `mp_smm_${val}_cats_p_0` : `mp_sms_${val}_p_0`,
-      };
+      });
     }
     case 'text':
-      return { text: label, callback_data: `custom_btn_${button.id}` };
+      return attachStyle({ text: label, callback_data: `custom_btn_${button.id}` });
     case 'builtin':
     default:
-      return { text: label, callback_data: val || 'main_menu' };
+      return attachStyle({ text: label, callback_data: val || 'main_menu' });
   }
 }
 
@@ -350,7 +398,7 @@ export function generateTelegramReplyMarkupConfig(params: {
     Boolean(params.asAdmin ?? params.includeAdminButton)
   );
   if (params.includeAdminButton) {
-    rows.push([{ text: '⚙️ لوحة تحكم الإدارة', callback_data: 'admin_panel' }]);
+    rows.push([{ text: '⚙️ لوحة تحكم الإدارة', callback_data: 'admin_panel', style: 'primary' }]);
   }
 
   let maxCallbackBytes = 0;
@@ -719,7 +767,9 @@ export function simulateTelegramBotStep(
   const cb = callbackData.trim() || 'main_menu';
   const callbackBytes = getUtf8ByteLength(cb);
   const countriesList = state.countries ?? DEFAULT_COUNTRIES_CATALOG;
-  const backRow: TelegramInlineButton[] = [{ text: '🏠 العودة للقائمة الرئيسية', callback_data: 'main_menu' }];
+  const backRow: TelegramInlineButton[] = [
+    { text: '🏠 العودة للقائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
+  ];
 
   if (cb === 'main_menu' || cb === '/start') {
     const keyboard = packInlineKeyboardRows(
@@ -730,7 +780,7 @@ export function simulateTelegramBotStep(
       Boolean(state.asAdmin)
     );
     if (state.asAdmin) {
-      keyboard.push([{ text: '⚙️ لوحة تحكم الإدارة', callback_data: 'admin_panel' }]);
+      keyboard.push([{ text: '⚙️ لوحة تحكم الإدارة', callback_data: 'admin_panel', style: 'primary' }]);
     }
     const isBlankSlate = state.buttons.length === 0;
     return {
@@ -772,7 +822,7 @@ export function simulateTelegramBotStep(
     const activeCats = state.categories.filter((c) => c.is_active);
     const keyboard: TelegramInlineButton[][] = activeCats.map((c) => {
       const count = state.services.filter((s) => s.category_id === c.id && s.is_active).length;
-      return [{ text: `${c.icon} ${c.name} (${count})`, callback_data: `cat_${c.id}` }];
+      return [{ text: `${c.icon} ${c.name} (${count})`, callback_data: `cat_${c.id}`, style: 'success' }];
     });
     keyboard.push(backRow);
     return {
@@ -824,9 +874,10 @@ export function simulateTelegramBotStep(
       {
         text: `${s.name} — $${s.price.toFixed(2)}`,
         callback_data: `svc_${s.id}`,
+        style: 'success',
       },
     ]);
-    keyboard.push([{ text: '🔙 جميع الأقسام', callback_data: 'categories_menu' }, ...backRow]);
+    keyboard.push([{ text: '🔙 جميع الأقسام', callback_data: 'categories_menu', style: 'danger' }, ...backRow]);
 
     const warnings: string[] = [];
     if (!cat.is_active) warnings.push('هذا القسم مخفي حالياً.');
@@ -935,18 +986,19 @@ export function simulateTelegramBotStep(
             `📝 الوصف: ${svc.description || 'تنفيذ فوري وتلقائي'}`,
           ],
       keyboard: [
-        [{ text: `✅ تجربة طلب الخدمة ($${svc.price.toFixed(2)})`, callback_data: `order_sim_${svc.id}` }],
+        [{ text: `✅ تجربة طلب الخدمة ($${svc.price.toFixed(2)})`, callback_data: `order_sim_${svc.id}`, style: 'success' }],
         ...(parentSubmenuBtn
           ? [
               [
                 {
                   text: `⬅️ رجوع إلى ${parentSubmenuBtn.label.slice(0, 28)}`,
                   callback_data: `submenu_btn_${parentSubmenuBtn.id}`,
+                  style: 'danger' as const,
                 },
               ],
             ]
           : []),
-        [{ text: '🏠 القائمة الرئيسية', callback_data: 'main_menu' }],
+        [{ text: '🏠 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }],
       ],
       routeType: 'service',
       warnings,
@@ -970,7 +1022,7 @@ export function simulateTelegramBotStep(
           ]
         : ['⚠️ الخدمة غير موجودة.'],
       keyboard: [
-        ...(svc ? [[{ text: '🔙 العودة لتفاصيل الخدمة', callback_data: `svc_${svc.id}` }]] : []),
+        ...(svc ? [[{ text: '🔙 العودة لتفاصيل الخدمة', callback_data: `svc_${svc.id}`, style: 'danger' as const }]] : []),
         backRow,
       ],
       routeType: 'order_preview',
@@ -1015,11 +1067,11 @@ export function simulateTelegramBotStep(
     const keyboard = [...childRows];
     if (btn.parent_button_id != null) {
       keyboard.push([
-        { text: '⬅️ رجوع', callback_data: `submenu_btn_${btn.parent_button_id}` },
-        { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu' },
+        { text: '⬅️ رجوع', callback_data: `submenu_btn_${btn.parent_button_id}`, style: 'danger' },
+        { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
       ]);
     } else {
-      keyboard.push([{ text: '⬅️ رجوع', callback_data: 'main_menu' }]);
+      keyboard.push([{ text: '⬅️ رجوع', callback_data: 'main_menu', style: 'danger' }]);
     }
 
     return {
@@ -1074,10 +1126,10 @@ export function simulateTelegramBotStep(
             ...childRows,
             btn.parent_button_id != null
               ? [
-                  { text: '⬅️ رجوع', callback_data: `submenu_btn_${btn.parent_button_id}` },
-                  { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu' },
+                  { text: '⬅️ رجوع', callback_data: `submenu_btn_${btn.parent_button_id}`, style: 'danger' as const },
+                  { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' as const },
                 ]
-              : [{ text: '⬅️ رجوع', callback_data: 'main_menu' }],
+              : [{ text: '⬅️ رجوع', callback_data: 'main_menu', style: 'danger' as const }],
           ]
         : [backRow];
     return {
@@ -1140,9 +1192,9 @@ export function simulateTelegramBotStep(
           (prov && (s.provider_name || '').toLowerCase() === prov.name.toLowerCase()))
     );
     const keyboard: TelegramInlineButton[][] = linkedServices.slice(0, 6).map((s) => [
-      { text: `${s.name} — $${s.price.toFixed(2)}`, callback_data: `svc_${s.id}` },
+      { text: `${s.name} — $${s.price.toFixed(2)}`, callback_data: `svc_${s.id}`, style: 'success' },
     ]);
-    keyboard.push([{ text: '🌐 كل المزودين', callback_data: 'all_api_providers' }, ...backRow]);
+    keyboard.push([{ text: '🌐 كل المزودين', callback_data: 'all_api_providers', style: 'primary' }, ...backRow]);
 
     return {
       screenId: cb,

@@ -26,6 +26,7 @@ import {
 import { api } from '../api';
 import type {
   BotButtonRowWidth,
+  BotButtonStyle,
   BotButtonTargetType,
   BotMenuButtonRecord,
   CategoryRecord,
@@ -38,6 +39,8 @@ import {
   SMM_SOCIAL_SUBMENU_PRESETS,
 } from '../../shared/botMenuTemplates';
 import {
+  getTelegramButtonColorClasses,
+  inferPreviewButtonStyle,
   REPLY_TEMPLATE_VARIABLES,
   renderClientServiceReply,
   simulateTelegramBotStep,
@@ -86,6 +89,7 @@ export const BotButtonsManager: React.FC<Props> = ({
   const [replyMessage, setReplyMessage] = useState('');
   const [syncReplyToService, setSyncReplyToService] = useState(true);
   const [rowWidth, setRowWidth] = useState<BotButtonRowWidth>('full');
+  const [buttonStyle, setButtonStyle] = useState<BotButtonStyle | ''>('');
   const [serviceLinkMode, setServiceLinkMode] = useState<'existing' | 'create_new'>('existing');
   const [newSvcName, setNewSvcName] = useState('');
   const [newSvcProviderId, setNewSvcProviderId] = useState<string>(
@@ -120,6 +124,7 @@ export const BotButtonsManager: React.FC<Props> = ({
     reply_message: string;
     parent_button_id: number | null;
     row_width: BotButtonRowWidth;
+    button_style: BotButtonStyle;
   }>({
     label: '',
     target_type: 'service',
@@ -127,6 +132,7 @@ export const BotButtonsManager: React.FC<Props> = ({
     reply_message: '',
     parent_button_id: null,
     row_width: 'full',
+    button_style: 'success',
   });
   const [busyId, setBusyId] = useState<number | null>(null);
 
@@ -531,6 +537,7 @@ export const BotButtonsManager: React.FC<Props> = ({
         reply_message: cleanReply,
         parent_button_id: parentIdForNew,
         row_width: rowWidth,
+        ...(buttonStyle ? { button_style: buttonStyle } : {}),
       });
 
       if (
@@ -547,6 +554,7 @@ export const BotButtonsManager: React.FC<Props> = ({
 
       setLabel('');
       setReplyMessage('');
+      setButtonStyle('');
       if (isInlineCreateService) {
         setNewSvcName('');
         setNewSvcApiCode('');
@@ -684,6 +692,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                 : null,
           parent_button_id: editDraft.parent_button_id,
           row_width: editDraft.row_width,
+          button_style: editDraft.button_style,
         });
         setEditingId(null);
       }
@@ -1051,7 +1060,7 @@ export const BotButtonsManager: React.FC<Props> = ({
               />
             </div>
 
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-3 sm:grid-cols-3">
               <div>
                 <label className="mb-1.5 block text-xs font-semibold text-slate-300">
                   نوع وجهة الزر
@@ -1082,6 +1091,23 @@ export const BotButtonsManager: React.FC<Props> = ({
                 >
                   <option value="full">عرض كامل (زر واحد بالصف)</option>
                   <option value="half">نصف صف (زرّان متجاوران)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold text-slate-300">
+                  لون الزر في تليجرام
+                </label>
+                <select
+                  value={buttonStyle}
+                  onChange={(e) => setButtonStyle(e.target.value as BotButtonStyle | '')}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
+                >
+                  <option value="">تلقائي حسب النوع (أخضر/أزرق)</option>
+                  <option value="success">🟢 أخضر — خدمة / طلب / شحن</option>
+                  <option value="primary">🔵 أزرق — إعدادات / دعم / متابعة</option>
+                  <option value="danger">🔴 أحمر — رجوع / إلغاء / تحذير</option>
+                  <option value="default">⚪ رمادي افتراضي</option>
                 </select>
               </div>
             </div>
@@ -1509,7 +1535,10 @@ export const BotButtonsManager: React.FC<Props> = ({
               )}
             </div>
 
-            <div className="rounded-2xl border border-slate-800 bg-slate-950 p-3.5 space-y-2.5">
+            <div
+              key={simulatedScreen.screenId}
+              className="rounded-2xl border border-slate-800 bg-slate-950 p-3.5 space-y-2.5 telegram-dialog-transition"
+            >
               {/* Simulated Telegram Bot Message Bubble */}
               <div className="rounded-xl border border-slate-800 bg-slate-900/90 px-3.5 py-2.5 space-y-1.5">
                 <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
@@ -1557,10 +1586,12 @@ export const BotButtonsManager: React.FC<Props> = ({
                               onNotify(`رابط خارجي: ${btn.url}`, 'info');
                             }
                           }}
-                          className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-800/80 px-2.5 py-2 text-center text-xs font-semibold text-slate-100 hover:border-sky-500/50 hover:bg-sky-500/15 hover:text-sky-200 transition-colors"
+                          className={`telegram-inline-btn flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-center text-xs font-bold ${getTelegramButtonColorClasses(
+                            btn.style
+                          )}`}
                         >
                           <span className="truncate">{btn.text}</span>
-                          {btn.url && <Link2 className="h-3 w-3 shrink-0 text-sky-400" />}
+                          {btn.url && <Link2 className="h-3 w-3 shrink-0 opacity-90" />}
                         </button>
                       ))}
                     </div>
@@ -1761,6 +1792,9 @@ export const BotButtonsManager: React.FC<Props> = ({
                 : undefined;
             const effectiveReply = btn.reply_message?.trim() || linkedSvc?.reply_message?.trim() || '';
 
+            const effectiveStyle =
+              btn.button_style ?? inferPreviewButtonStyle(btn) ?? 'default';
+
             return (
               <div
                 key={btn.id}
@@ -1775,6 +1809,18 @@ export const BotButtonsManager: React.FC<Props> = ({
                 <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-white">
+                      <span
+                        className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${
+                          effectiveStyle === 'success'
+                            ? 'bg-[#48a84b]'
+                            : effectiveStyle === 'primary'
+                              ? 'bg-[#3390ec]'
+                              : effectiveStyle === 'danger'
+                                ? 'bg-[#d1584f]'
+                                : 'bg-slate-500'
+                        }`}
+                        title={`لون الزر: ${effectiveStyle}`}
+                      />
                       <span>{btn.label}</span>
                       <span
                         className={`text-[11px] font-bold ${
@@ -1915,6 +1961,8 @@ export const BotButtonsManager: React.FC<Props> = ({
                             reply_message: btn.reply_message || currentSvc?.reply_message || '',
                             parent_button_id: btn.parent_button_id ?? null,
                             row_width: btn.row_width,
+                            button_style:
+                              btn.button_style ?? inferPreviewButtonStyle(btn) ?? 'default',
                           });
                         }
                       }}
@@ -1969,7 +2017,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                 {/* Precision Inline Edit Panel */}
                 {isEditing && (
                   <div className="space-y-3 border-t border-slate-800 pt-3">
-                    <div className="grid gap-2.5 sm:grid-cols-4">
+                    <div className="grid gap-2.5 sm:grid-cols-5">
                       <input
                         type="text"
                         maxLength={64}
@@ -2034,6 +2082,21 @@ export const BotButtonsManager: React.FC<Props> = ({
                       >
                         <option value="full">عرض كامل</option>
                         <option value="half">نصف صف</option>
+                      </select>
+                      <select
+                        value={editDraft.button_style}
+                        onChange={(e) =>
+                          setEditDraft((p) => ({
+                            ...p,
+                            button_style: e.target.value as BotButtonStyle,
+                          }))
+                        }
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                      >
+                        <option value="success">🟢 أخضر (خدمة/طلب)</option>
+                        <option value="primary">🔵 أزرق (إعدادات/دعم)</option>
+                        <option value="danger">🔴 أحمر (رجوع/إلغاء)</option>
+                        <option value="default">⚪ رمادي افتراضي</option>
                       </select>
                     </div>
 
@@ -2240,6 +2303,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                                     : null,
                               parent_button_id: editDraft.parent_button_id,
                               row_width: editDraft.row_width,
+                              button_style: editDraft.button_style,
                             });
                             setEditingId(null);
                             await onRefresh();

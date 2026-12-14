@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { ADMIN_ID, isPlaceholderValue, normalizeChannelId } from './config';
 import { db } from './db';
 import { smsClient } from './services/smsService';
+import { smmClient } from './services/smmService';
 import { telegramBot, type TelegramApiResponse } from './telegramBot';
 
 interface RecordedCall {
@@ -42,12 +43,51 @@ test('Telegram /start registers referred user cleanly with cleared menu and rend
   const user = db.getUser(newTgId);
   assert.ok(user, 'New user should be created');
   assert.equal(user.first_name, 'طارق');
-  assert.ok(db.getUser(ADMIN_ID)!.balance > adminBalBefore, 'Referrer should receive reward');
+  assert.equal(user.is_human_verified, false, 'New user starts unverified');
+  assert.equal(
+    db.getUser(ADMIN_ID)!.balance,
+    adminBalBefore,
+    'Referrer must not receive reward until referred user passes human verification'
+  );
 
-  const initialSent = calls.find((c) => c.method === 'sendMessage' && c.payload.chat_id === newTgId);
-  assert.ok(initialSent, 'Welcome message should be sent even when menu is cleared');
+  const challengeSent = calls.find(
+    (c) => c.method === 'sendMessage' && c.payload.chat_id === newTgId
+  );
+  assert.ok(challengeSent, 'Human verification challenge should be sent first');
+  const mathMatch = String(challengeSent.payload.text).match(/(\d+)\s*\+\s*(\d+)\s*=\s*؟/);
+  assert.ok(mathMatch, 'Challenge should include math arithmetic prompt');
+  const expectedAnswer = Number(mathMatch[1]) + Number(mathMatch[2]);
+  const challengeKb = (
+    challengeSent.payload.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+    }
+  ).inline_keyboard.flat();
+  const rightBtn = challengeKb.find((b) => b.callback_data?.endsWith(`_${expectedAnswer}`));
+  assert.ok(rightBtn?.callback_data, 'Challenge keyboard should include correct answer callback');
+
+  // Solving the challenge marks user verified, rewards referrer, and opens main menu
+  await telegramBot.handleUpdate({
+    update_id: 1000,
+    callback_query: {
+      id: 'cq_verify_ref_user',
+      from: { id: newTgId, first_name: 'طارق', username: 'tariq_test' },
+      data: rightBtn.callback_data,
+      message: { message_id: 10, chat: { id: newTgId } },
+    },
+  });
+
+  assert.equal(db.getUser(newTgId)?.is_human_verified, true);
+  assert.ok(
+    db.getUser(ADMIN_ID)!.balance > adminBalBefore,
+    'Referrer should receive reward once human verification succeeds'
+  );
+
+  const initialMenuMsg = [...calls]
+    .reverse()
+    .find((c) => (c.method === 'editMessageText' || c.method === 'sendMessage') && c.payload.chat_id === newTgId);
+  assert.ok(initialMenuMsg, 'Welcome message should appear after passing verification');
   const initialKb = (
-    initialSent.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> } | undefined
+    initialMenuMsg.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> } | undefined
   )?.inline_keyboard ?? [];
   assert.equal(initialKb.flat().length, 0, 'Startup main menu starts cleared with zero buttons');
 
@@ -174,10 +214,11 @@ test('Telegram SMM purchase deducts balance, creates order, and forwards notific
   );
   assert.ok(channelPost, 'Public channel should receive purchase notification');
   const msgText = String(channelPost.payload.text);
-  assert.match(msgText, /نوع الخدمة:/);
-  assert.match(msgText, /السعر: \$1\.60/);
-  assert.match(msgText, /الكمية: 200/);
-  assert.match(msgText, /الحالة:/);
+  assert.match(msgText, /النوع:/);
+  assert.match(msgText, /سعر الطلب: \$1\.60/);
+  assert.match(msgText, /العدد المطلوب: 200/);
+  assert.match(msgText, /رقم الطلب:/);
+  assert.match(msgText, /حالة الطلب:.*قيد التنفيذ/);
 });
 
 test('Telegram /admin dashboard opens with full controls and /cancel exits conversations', async () => {
@@ -1301,6 +1342,7 @@ test('Telegram /currency switches customer currency and formats service confirma
   const calls = setupMockTransport();
   const testTgId = 888444333;
   const user = db.getOrCreateUser(testTgId, 'curr_tester', 'عميل العملة');
+  db.setUserHumanVerified(testTgId, true);
   const prevCurrency = user.preferred_currency ?? null;
   const prevBalance = user.balance;
   db.updateBalance(testTgId, 1.5 - prevBalance);
@@ -1465,3 +1507,626 @@ test('Telegram channel broadcast uses custom template variables and inline butto
     telegramBot.setApiTransport(null);
   }
 });
+
+test('SMM order confirmation attaches tracking button and my_orders button, and check_smm callback returns live status', async () => {
+  const prevJapKey = process.env.JAP_API_KEY;
+  process.env.JAP_API_KEY = 'test-jap-key';
+  const calls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+  telegramBot.setApiTransport(async (method, payload) => {
+    calls.push({ method, payload: payload as Record<string, unknown> });
+    if (method === 'getChatMember') {
+      return { ok: true, result: { status: 'member' } };
+    }
+    if (method === 'sendMessage' || method === 'editMessageText') {
+      return { ok: true, result: { message_id: 9988, chat: { id: payload.chat_id } } };
+    }
+    if (method === 'answerCallbackQuery') {
+      return { ok: true, result: true };
+    }
+    return { ok: true, result: {} };
+  });
+
+  try {
+    const testUser = db.getOrCreateUser(77889911, 'smm_tester', 'طارق');
+    db.setUserHumanVerified(testUser.telegram_id, true);
+    db.updateBalance(testUser.telegram_id, 50.0);
+
+    // Create an SMM service
+    const smmSvcId = db.addService(
+      1,
+      'متابعين تيك توك حقيقيين',
+      'متابعين متفاعلين',
+      1.5,
+      100,
+      10000,
+      'smm',
+      '777',
+      'JustAnotherPanel'
+    );
+    const smmSvc = db.getServiceById(smmSvcId)!;
+
+    // Mock JAP fetch responses & getOrderStatus
+    const origFetch = globalThis.fetch;
+    const origStatusSmm = smmClient.getOrderStatus;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          order: 88112233,
+          status: 'In progress',
+          start_count: '1500',
+          remains: '400',
+          charge: '1.5',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+    smmClient.getOrderStatus = async () => ({
+      ok: true,
+      status: 'In progress',
+      startCount: '1500',
+      remains: '400',
+      charge: '1.5',
+    });
+
+    try {
+      // Simulate ordering via bot conversation
+      await telegramBot.handleUpdate({
+        update_id: 101,
+        callback_query: {
+          id: 'cq_order_start',
+          from: { id: testUser.telegram_id, first_name: 'طارق' },
+          message: { message_id: 401, chat: { id: testUser.telegram_id } },
+          data: `order_start_${smmSvc.id}`,
+        },
+      });
+
+      // User sends target link
+      await telegramBot.handleUpdate({
+        update_id: 102,
+        message: {
+          message_id: 402,
+          from: { id: testUser.telegram_id, first_name: 'طارق' },
+          chat: { id: testUser.telegram_id },
+          text: 'https://tiktok.com/@testuser',
+        },
+      });
+
+      // User sends quantity 1000
+      await telegramBot.handleUpdate({
+        update_id: 103,
+        message: {
+          message_id: 403,
+          from: { id: testUser.telegram_id, first_name: 'طارق' },
+          chat: { id: testUser.telegram_id },
+          text: '1000',
+        },
+      });
+
+      // Check that order confirmation message was sent with inline tracking button
+      const confirmCall = calls.find(
+        (c) =>
+          c.method === 'sendMessage' &&
+          c.payload.chat_id === testUser.telegram_id &&
+          String(c.payload.text).includes('تم تسجيل وتأكيد طلبك بنجاح')
+      );
+      assert.ok(confirmCall, 'Order confirmation message should be sent');
+      const kb = (
+        confirmCall.payload.reply_markup as {
+          inline_keyboard: Array<Array<{ text: string; callback_data?: string; style?: string }>>;
+        }
+      )?.inline_keyboard;
+      assert.ok(kb && kb.length >= 2, 'Should include tracking and navigation inline buttons');
+      assert.match(kb[0][0].text, /متابعة/);
+      assert.match(String(kb[0][0].callback_data), /^check_smm_\d+/);
+      assert.equal(kb[1][0].text, '📦 طلباتي');
+      assert.equal(kb[1][0].callback_data, 'my_orders');
+
+      // Simulate clicking the tracking button
+      const checkCallbackData = kb[0][0].callback_data!;
+      await telegramBot.handleUpdate({
+        update_id: 104,
+        callback_query: {
+          id: 'cq_track_check',
+          from: { id: testUser.telegram_id, first_name: 'طارق' },
+          message: { message_id: 404, chat: { id: testUser.telegram_id } },
+          data: checkCallbackData,
+        },
+      });
+
+      const statusMsg = [...calls]
+        .reverse()
+        .find(
+          (c) =>
+            (c.method === 'sendMessage' || c.method === 'editMessageText') &&
+            c.payload.chat_id === testUser.telegram_id &&
+            String(c.payload.text).includes('تحديث حالة طلب')
+        );
+      assert.ok(statusMsg, 'Status update message should be sent');
+      assert.match(String(statusMsg.payload.text), /In progress/);
+      assert.match(String(statusMsg.payload.text), /كمية الوصول/);
+      assert.match(String(statusMsg.payload.text), /600/);
+      assert.match(String(statusMsg.payload.text), /60%/);
+      assert.match(String(statusMsg.payload.text), /الكمية المتبقية/);
+      assert.match(String(statusMsg.payload.text), /400/);
+      assert.match(String(statusMsg.payload.text), /1500/);
+      assert.match(String(statusMsg.payload.text), /2,100/);
+
+      const checkedOrderId = Number.parseInt(checkCallbackData.replace('check_smm_', ''), 10);
+      const persistedOrder = db.getOrderById(checkedOrderId);
+      assert.ok(persistedOrder, 'Checked SMM order should exist in DB');
+      assert.equal(persistedOrder.smm_delivered, 600);
+      assert.equal(persistedOrder.smm_remains, '400');
+      assert.equal(persistedOrder.smm_progress_pct, 60);
+      assert.equal(persistedOrder.smm_start_count, '1500');
+
+      // Simulate sending text "طلباتي"
+      await telegramBot.handleUpdate({
+        update_id: 105,
+        message: {
+          message_id: 405,
+          from: { id: testUser.telegram_id, first_name: 'طارق' },
+          chat: { id: testUser.telegram_id },
+          text: 'طلباتي',
+        },
+      });
+
+      const ordersMsg = [...calls]
+        .reverse()
+        .find(
+          (c) =>
+            c.method === 'sendMessage' &&
+            c.payload.chat_id === testUser.telegram_id &&
+            String(c.payload.text).includes('آخر طلباتك المسجلة')
+        );
+      assert.ok(ordersMsg, 'Orders screen should open when user texts "طلباتي"');
+      assert.match(String(ordersMsg.payload.text), /كمية الوصول/);
+      assert.match(String(ordersMsg.payload.text), /600/);
+      assert.match(String(ordersMsg.payload.text), /المتبقية/);
+      assert.match(String(ordersMsg.payload.text), /400/);
+    } finally {
+      globalThis.fetch = origFetch;
+      smmClient.getOrderStatus = origStatusSmm;
+    }
+  } finally {
+    if (prevJapKey === undefined) {
+      delete process.env.JAP_API_KEY;
+    } else {
+      process.env.JAP_API_KEY = prevJapKey;
+    }
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('Telegram /start and dialog screens apply green/blue/red styles and morph smoothly in place on order cancel', async () => {
+  const calls = setupMockTransport();
+  const userId = 66554433;
+  const userObj = db.getOrCreateUser(userId, 'style_tester', 'سالم');
+  db.setUserHumanVerified(userId, true);
+  if (userObj.balance < 20) {
+    db.updateBalance(userId, 20 - userObj.balance);
+  }
+  db.resetDefaultBotButtons();
+  db.resetDefaultSystemButtonsConfig();
+
+  const smmSvcId = db.addService(
+    1,
+    'مشاهدات تيك توك فورية',
+    'مشاهدات سريعة',
+    0.5,
+    100,
+    50000,
+    'smm',
+    '501',
+    'JustAnotherPanel'
+  );
+
+  try {
+    // 1. Admin /start includes green service/wallet buttons and blue settings/support/admin buttons
+    await telegramBot.handleUpdate({
+      update_id: 2001,
+      message: {
+        message_id: 2001,
+        chat: { id: ADMIN_ID },
+        from: { id: ADMIN_ID, first_name: 'المشرف' },
+        text: '/start',
+      },
+    });
+    const startCall = [...calls].reverse().find((c) => c.method === 'sendMessage');
+    assert.ok(startCall);
+    const startButtons = (
+      startCall.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string; style?: string }>>;
+      }
+    ).inline_keyboard.flat();
+
+    const heroBtn = startButtons.find((b) => b.callback_data === 'herosms_apps_p_0');
+    const supportBtn = startButtons.find((b) => b.callback_data === 'contact_support');
+    const providersBtn = startButtons.find((b) => b.callback_data === 'all_api_providers');
+    const adminBtn = startButtons.find((b) => b.callback_data === 'admin_dashboard');
+    assert.equal(heroBtn?.style, 'success');
+    assert.equal(supportBtn?.style, 'primary');
+    assert.equal(providersBtn?.style, 'primary');
+    assert.equal(adminBtn?.style, 'primary');
+
+    // 2. Opening svc_ renders green order button + red back_main button
+    await telegramBot.handleUpdate({
+      update_id: 2002,
+      callback_query: {
+        id: 'cq_svc_style',
+        from: { id: userId, first_name: 'سالم' },
+        message: { message_id: 2002, chat: { id: userId } },
+        data: `svc_${smmSvcId}`,
+      },
+    });
+    const svcEdit = [...calls].reverse().find((c) => c.method === 'editMessageText');
+    assert.ok(svcEdit);
+    const svcButtons = (
+      svcEdit.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data?: string; style?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.equal(
+      svcButtons.find((b) => b.callback_data === `order_start_${smmSvcId}`)?.style,
+      'success'
+    );
+    assert.equal(svcButtons.find((b) => b.callback_data === 'main_menu')?.style, 'danger');
+
+    // 3. Clicking order_start_ morphs the SAME message via editMessageText and shows red cancel_conv_svc_ button
+    calls.length = 0;
+    await telegramBot.handleUpdate({
+      update_id: 2003,
+      callback_query: {
+        id: 'cq_order_morph',
+        from: { id: userId, first_name: 'سالم' },
+        message: { message_id: 2002, chat: { id: userId } },
+        data: `order_start_${smmSvcId}`,
+      },
+    });
+    const promptEdit = calls.find((c) => c.method === 'editMessageText' && c.payload.message_id === 2002);
+    assert.ok(promptEdit, 'order_start_ should morph existing bubble smoothly via editMessageText');
+    const promptBtns = (
+      promptEdit.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data?: string; style?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    const cancelBtn = promptBtns.find((b) => b.callback_data === `cancel_conv_svc_${smmSvcId}`);
+    assert.ok(cancelBtn, 'order prompt should include inline cancel_conv_svc_ button');
+    assert.equal(cancelBtn.style, 'danger');
+
+    // 4. Clicking cancel_conv_svc_ morphs back smoothly to service view via editMessageText
+    calls.length = 0;
+    await telegramBot.handleUpdate({
+      update_id: 2004,
+      callback_query: {
+        id: 'cq_cancel_morph',
+        from: { id: userId, first_name: 'سالم' },
+        message: { message_id: 2002, chat: { id: userId } },
+        data: `cancel_conv_svc_${smmSvcId}`,
+      },
+    });
+    const backToSvcEdit = calls.find((c) => c.method === 'editMessageText' && c.payload.message_id === 2002);
+    assert.ok(backToSvcEdit, 'cancel_conv_svc_ should morph back to service detail screen');
+    const restoredBtns = (
+      backToSvcEdit.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(restoredBtns.some((b) => b.callback_data === `order_start_${smmSvcId}`));
+  } finally {
+    db.deleteService(smmSvcId);
+    telegramBot.clearConversations();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('Telegram bot automatically strips button styles and retries if upstream API rejects style field', async () => {
+  const attempts: Array<{ method: string; hasStyle: boolean }> = [];
+  telegramBot.clearConversations();
+  telegramBot.setApiTransport(async (method, payload): Promise<TelegramApiResponse> => {
+    const markup = payload.reply_markup as
+      | { inline_keyboard?: Array<Array<{ style?: string }>> }
+      | undefined;
+    const hasStyle = Boolean(
+      markup?.inline_keyboard?.some((row) => row.some((btn) => Boolean(btn.style)))
+    );
+    attempts.push({ method, hasStyle });
+
+    if (method === 'getChatMember') return { ok: true, result: { status: 'member' } };
+    if ((method === 'sendMessage' || method === 'editMessageText') && hasStyle) {
+      return { ok: false, error_code: 400, description: 'Bad Request: unknown field style' };
+    }
+    return { ok: true, result: { message_id: attempts.length } };
+  });
+
+  try {
+    await telegramBot.handleUpdate({
+      update_id: 2010,
+      message: {
+        message_id: 2010,
+        chat: { id: 44556677 },
+        from: { id: 44556677, first_name: 'فهد' },
+        text: '/start',
+      },
+    });
+    const sendAttempts = attempts.filter((a) => a.method === 'sendMessage');
+    assert.equal(sendAttempts.length, 2);
+    assert.equal(sendAttempts[0].hasStyle, true);
+    assert.equal(sendAttempts[1].hasStyle, false);
+  } finally {
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('New user passes "I am not a robot" challenge before forced channel subscription and bot services, while admins can toggle protection', async () => {
+  const calls: RecordedCall[] = [];
+  telegramBot.clearConversations();
+  let isChannelMember = false;
+  telegramBot.setApiTransport(async (method, payload): Promise<TelegramApiResponse> => {
+    calls.push({ method, payload });
+    if (method === 'getChatMember') {
+      return {
+        ok: true,
+        result: { status: isChannelMember ? 'member' : 'left' },
+      };
+    }
+    return { ok: true, result: { message_id: calls.length } };
+  });
+
+  db.resetDefaultBotButtons();
+  const chanId = db.addRequiredChannel(
+    '-1009988776655',
+    'قناة المتجر الرسمية',
+    'https://t.me/testofficial'
+  );
+  const newUserId = 91929394;
+
+  const extractChallenge = (msgCall: RecordedCall) => {
+    const m = String(msgCall.payload.text).match(/(\d+)\s*\+\s*(\d+)\s*=\s*؟/);
+    assert.ok(m, `Expected math question in: ${String(msgCall.payload.text)}`);
+    const ans = Number(m[1]) + Number(m[2]);
+    const btns = (
+      msgCall.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string; style?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    const right = btns.find((b) => b.callback_data?.endsWith(`_${ans}`));
+    const wrong = btns.find(
+      (b) => b.callback_data?.startsWith('vh_') && b.callback_data !== 'vh_refresh' && b !== right
+    );
+    return { ans, right, wrong, btns };
+  };
+
+  try {
+    // 1. New user sends /start -> gets human verification challenge (not channel sub or services yet)
+    await telegramBot.handleUpdate({
+      update_id: 3001,
+      message: {
+        message_id: 3001,
+        chat: { id: newUserId },
+        from: { id: newUserId, first_name: 'خالد', username: 'khaled_new' },
+        text: '/start',
+      },
+    });
+    assert.equal(db.getUser(newUserId)?.is_human_verified, false);
+    const firstMsg = [...calls]
+      .reverse()
+      .find((c) => c.method === 'sendMessage' && c.payload.chat_id === newUserId)!;
+    assert.ok(String(firstMsg.payload.text).includes('أثبت أنك لست روبوت'));
+    const c1 = extractChallenge(firstMsg);
+    assert.ok(c1.right && c1.wrong);
+
+    // 2. Unverified user tries to bypass via "طلباتي", check_subscription, and svc_1 -> all blocked by challenge
+    calls.length = 0;
+    await telegramBot.handleUpdate({
+      update_id: 3002,
+      message: {
+        message_id: 3002,
+        chat: { id: newUserId },
+        from: { id: newUserId, first_name: 'خالد' },
+        text: 'طلباتي',
+      },
+    });
+    const bypassTextMsg = [...calls].reverse().find((c) => c.method === 'sendMessage')!;
+    assert.ok(String(bypassTextMsg.payload.text).includes('أثبت أنك لست روبوت'));
+
+    await telegramBot.handleUpdate({
+      update_id: 3003,
+      callback_query: {
+        id: 'cq_bypass_sub',
+        from: { id: newUserId, first_name: 'خالد' },
+        data: 'check_subscription',
+        message: { message_id: 3002, chat: { id: newUserId } },
+      },
+    });
+    const bypassCbEdit = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    assert.ok(String(bypassCbEdit.payload.text).includes('أثبت أنك لست روبوت'));
+
+    // 3. Wrong answer triggers alert and refreshes challenge
+    const c2 = extractChallenge(bypassCbEdit);
+    await telegramBot.handleUpdate({
+      update_id: 3004,
+      callback_query: {
+        id: 'cq_wrong_ans',
+        from: { id: newUserId, first_name: 'خالد' },
+        data: c2.wrong!.callback_data!,
+        message: { message_id: 3002, chat: { id: newUserId } },
+      },
+    });
+    const wrongAlert = [...calls].reverse().find((c) => c.method === 'answerCallbackQuery');
+    assert.ok(String(wrongAlert?.payload.text).includes('إجابة خاطئة'));
+    assert.equal(db.getUser(newUserId)?.is_human_verified, false);
+
+    // 4. Refresh button rotates question, then solving right answer transitions smoothly to forced channel subscription
+    const afterWrongEdit = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    await telegramBot.handleUpdate({
+      update_id: 3005,
+      callback_query: {
+        id: 'cq_refresh',
+        from: { id: newUserId, first_name: 'خالد' },
+        data: 'vh_refresh',
+        message: { message_id: 3002, chat: { id: newUserId } },
+      },
+    });
+    const refreshedEdit = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    assert.notEqual(refreshedEdit, afterWrongEdit);
+    const c3 = extractChallenge(refreshedEdit);
+
+    calls.length = 0;
+    await telegramBot.handleUpdate({
+      update_id: 3006,
+      callback_query: {
+        id: 'cq_right_ans',
+        from: { id: newUserId, first_name: 'خالد' },
+        data: c3.right!.callback_data!,
+        message: { message_id: 3002, chat: { id: newUserId } },
+      },
+    });
+    assert.equal(db.getUser(newUserId)?.is_human_verified, true);
+    const channelGateEdit = calls.find(
+      (c) => c.method === 'editMessageText' && c.payload.message_id === 3002
+    );
+    assert.ok(channelGateEdit, 'Solved verification must morph in place into forced channel gate');
+    const channelBtns = (
+      channelGateEdit.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; url?: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(channelBtns.some((b) => b.url === 'https://t.me/testofficial'));
+    assert.ok(channelBtns.some((b) => b.callback_data === 'check_subscription'));
+
+    // 5. User subscribes to required channel and presses check_subscription -> services & main menu appear
+    isChannelMember = true;
+    calls.length = 0;
+    await telegramBot.handleUpdate({
+      update_id: 3007,
+      callback_query: {
+        id: 'cq_joined_sub',
+        from: { id: newUserId, first_name: 'خالد' },
+        data: 'check_subscription',
+        message: { message_id: 3002, chat: { id: newUserId } },
+      },
+    });
+    const menuEdit = calls.find(
+      (c) => c.method === 'editMessageText' && c.payload.message_id === 3002
+    );
+    assert.ok(menuEdit, 'Verified + subscribed user should see main menu in place');
+    const menuCallbacks = (
+      menuEdit.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data?: string }>>;
+      }
+    ).inline_keyboard
+      .flat()
+      .map((b) => b.callback_data);
+    assert.ok(menuCallbacks.includes('herosms_apps_p_0'));
+    assert.ok(menuCallbacks.includes('my_orders'));
+
+    // 6. Returning verified user skips verification on subsequent /start
+    calls.length = 0;
+    await telegramBot.handleUpdate({
+      update_id: 3008,
+      message: {
+        message_id: 3008,
+        chat: { id: newUserId },
+        from: { id: newUserId, first_name: 'خالد' },
+        text: '/start',
+      },
+    });
+    const returningMsg = [...calls].reverse().find((c) => c.method === 'sendMessage')!;
+    assert.equal(String(returningMsg.payload.text).includes('أثبت أنك لست روبوت'), false);
+
+    // 7. Deep-link /start svc_1 on unverified user -> CAPTCHA -> channel subscription -> directly opens svc_1
+    isChannelMember = false;
+    const deepUserId = 95969798;
+    calls.length = 0;
+    await telegramBot.handleUpdate({
+      update_id: 3009,
+      message: {
+        message_id: 3009,
+        chat: { id: deepUserId },
+        from: { id: deepUserId, first_name: 'ماجد' },
+        text: '/start svc_1',
+      },
+    });
+    const deepChallengeMsg = [...calls].reverse().find((c) => c.method === 'sendMessage')!;
+    const cDeep = extractChallenge(deepChallengeMsg);
+    await telegramBot.handleUpdate({
+      update_id: 3010,
+      callback_query: {
+        id: 'cq_deep_verify',
+        from: { id: deepUserId, first_name: 'ماجد' },
+        data: cDeep.right!.callback_data!,
+        message: { message_id: 3009, chat: { id: deepUserId } },
+      },
+    });
+    const deepSubEdit = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    assert.ok(String(deepSubEdit.payload.text).includes('تم التحقق'));
+
+    isChannelMember = true;
+    await telegramBot.handleUpdate({
+      update_id: 3011,
+      callback_query: {
+        id: 'cq_deep_sub',
+        from: { id: deepUserId, first_name: 'ماجد' },
+        data: 'check_subscription',
+        message: { message_id: 3009, chat: { id: deepUserId } },
+      },
+    });
+    const deepSvcEdit = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    const deepSvcBtns = (
+      deepSvcEdit.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data?: string }>>;
+      }
+    ).inline_keyboard
+      .flat()
+      .map((b) => b.callback_data);
+    assert.ok(
+      deepSvcBtns.includes('order_start_1') || deepSvcBtns.includes('deposit_menu'),
+      'After CAPTCHA and forced channel join, deep-link /start svc_1 should open service 1'
+    );
+
+    // 8. Admin can toggle human verification off & back on from /admin -> adm_manage_channels
+    await telegramBot.handleUpdate({
+      update_id: 3012,
+      callback_query: {
+        id: 'cq_adm_hv_off',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: 'adm_toggle_human_verify',
+        message: { message_id: 3012, chat: { id: ADMIN_ID } },
+      },
+    });
+    assert.equal(db.getSetting('human_verification_enabled', '1'), '0');
+
+    calls.length = 0;
+    const bypassUserWhenOff = 98979695;
+    await telegramBot.handleUpdate({
+      update_id: 3013,
+      message: {
+        message_id: 3013,
+        chat: { id: bypassUserWhenOff },
+        from: { id: bypassUserWhenOff, first_name: 'ياسر' },
+        text: '/start',
+      },
+    });
+    const offStartMsg = [...calls].reverse().find((c) => c.method === 'sendMessage')!;
+    assert.equal(String(offStartMsg.payload.text).includes('أثبت أنك لست روبوت'), false);
+
+    // Re-enable human verification
+    await telegramBot.handleUpdate({
+      update_id: 3014,
+      callback_query: {
+        id: 'cq_adm_hv_on',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: 'adm_toggle_human_verify',
+        message: { message_id: 3012, chat: { id: ADMIN_ID } },
+      },
+    });
+    assert.equal(db.getSetting('human_verification_enabled', '1'), '1');
+  } finally {
+    db.deleteRequiredChannel(chanId.id);
+    db.setSetting('human_verification_enabled', '1');
+    db.clearAllBotButtons();
+    telegramBot.clearConversations();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+

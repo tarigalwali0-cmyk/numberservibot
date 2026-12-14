@@ -11,6 +11,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
+import { computeSmmTrackingSummary } from '../../shared/smmTracking';
 import type { OrderRecord, ServiceApiType } from '../types';
 import type { NotifyFn } from '../utils/toastQueue';
 import {
@@ -35,6 +36,8 @@ interface Props {
   onRefresh: () => Promise<void>;
   onSavePublicChannelId: (channelId: string) => Promise<void>;
   onOpenChannelTemplate?: () => void;
+  onCheckSmmOrder?: (orderId: number) => Promise<void>;
+  onCheckActiveSmmOrders?: () => Promise<void>;
   onNotify?: NotifyFn;
 }
 
@@ -57,12 +60,16 @@ export default function TransactionHistoryTable({
   onRefresh,
   onSavePublicChannelId,
   onOpenChannelTemplate,
+  onCheckSmmOrder,
+  onCheckActiveSmmOrders,
   onNotify,
 }: Props) {
   const [filters, setFilters] = useState<OrderFilterCriteria>(DEFAULT_ORDER_FILTERS);
   const [channelInput, setChannelInput] = useState(publicChannelId);
   const [savingChannel, setSavingChannel] = useState(false);
   const [previewOrder, setPreviewOrder] = useState<OrderRecord | null>(null);
+  const [checkingOrderId, setCheckingOrderId] = useState<number | null>(null);
+  const [checkingAllSmm, setCheckingAllSmm] = useState(false);
 
   useEffect(() => {
     setChannelInput(publicChannelId);
@@ -71,6 +78,35 @@ export default function TransactionHistoryTable({
   const filteredOrders = useMemo(() => filterAdminOrders(orders, filters), [orders, filters]);
   const summary = useMemo(() => summarizeFilteredOrders(filteredOrders), [filteredOrders]);
   const activeFilterCount = useMemo(() => countActiveOrderFilters(filters), [filters]);
+  const activeSmmCount = useMemo(
+    () =>
+      orders.filter(
+        (order) =>
+          (order.api_type === 'smm' || Boolean(order.external_order_id)) &&
+          (order.status === 'pending' || order.status === 'processing')
+      ).length,
+    [orders]
+  );
+
+  const handleCheckSmmRow = async (orderId: number) => {
+    if (!onCheckSmmOrder) return;
+    setCheckingOrderId(orderId);
+    try {
+      await onCheckSmmOrder(orderId);
+    } finally {
+      setCheckingOrderId(null);
+    }
+  };
+
+  const handleCheckAllActiveSmm = async () => {
+    if (!onCheckActiveSmmOrders) return;
+    setCheckingAllSmm(true);
+    try {
+      await onCheckActiveSmmOrders();
+    } finally {
+      setCheckingAllSmm(false);
+    }
+  };
 
   const updateFilter = <K extends keyof OrderFilterCriteria>(
     key: K,
@@ -224,6 +260,22 @@ export default function TransactionHistoryTable({
               </button>
             )}
 
+            {onCheckActiveSmmOrders && activeSmmCount > 0 && (
+              <button
+                type="button"
+                disabled={checkingAllSmm}
+                onClick={() => void handleCheckAllActiveSmm()}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl border border-sky-500/40 bg-sky-500/15 px-3.5 py-2 text-xs font-bold text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${checkingAllSmm ? 'animate-spin' : ''}`} />
+                <span>
+                  {checkingAllSmm
+                    ? 'جاري فحص طلبات SMM...'
+                    : `فحص طلبات SMM النشطة (${activeSmmCount})`}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleExportCsv}
@@ -363,7 +415,7 @@ export default function TransactionHistoryTable({
           </div>
         ) : (
           <div className="overflow-x-auto rounded-xl border border-slate-800">
-            <table className="w-full min-w-[880px] text-right text-sm">
+            <table className="w-full min-w-[1020px] text-right text-sm">
               <thead className="border-b border-slate-800 bg-slate-950/90 text-xs font-bold text-slate-300">
                 <tr>
                   <th className="px-4 py-3">#</th>
@@ -371,6 +423,7 @@ export default function TransactionHistoryTable({
                   <th className="px-4 py-3">المستخدم</th>
                   <th className="px-4 py-3">الخدمة والمزود</th>
                   <th className="px-4 py-3">الكمية</th>
+                  <th className="px-4 py-3">تتبع الوصول / المتبقي</th>
                   <th className="px-4 py-3">التكلفة</th>
                   <th className="px-4 py-3">الحالة</th>
                   <th className="px-4 py-3">إشعار القناة</th>
@@ -381,6 +434,25 @@ export default function TransactionHistoryTable({
                   const providerKey = resolveOrderProvider(order);
                   const statusLabel = ORDER_STATUS_LABELS[order.status] ?? order.status;
                   const statusStyle = STATUS_STYLE[order.status] ?? STATUS_STYLE.processing;
+                  const isSmmOrder = providerKey === 'smm' || Boolean(order.external_order_id);
+                  const hasSmmTelemetry =
+                    isSmmOrder &&
+                    Boolean(
+                      order.smm_last_checked_at ||
+                        (order.smm_remains !== undefined && order.smm_remains !== null) ||
+                        (order.smm_delivered !== undefined && order.smm_delivered !== null) ||
+                        order.smm_provider_status ||
+                        order.status === 'completed'
+                    );
+                  const smmSummary = isSmmOrder
+                    ? computeSmmTrackingSummary({
+                        quantity: order.quantity,
+                        startCount: order.smm_start_count,
+                        remains: order.smm_remains,
+                        providerStatus: order.smm_provider_status,
+                        fallbackOrderStatus: order.status,
+                      })
+                    : null;
 
                   return (
                     <tr key={order.id} className="transition hover:bg-slate-800/35">
@@ -419,6 +491,68 @@ export default function TransactionHistoryTable({
                       </td>
                       <td className="px-4 py-3 font-mono tabular-nums text-xs text-slate-200">
                         {order.quantity}
+                      </td>
+                      <td className="px-4 py-3 min-w-[205px]">
+                        {smmSummary ? (
+                          <div className="space-y-1.5">
+                            {hasSmmTelemetry ? (
+                              <>
+                                <div className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="text-emerald-300 font-semibold">
+                                    الوصول:{' '}
+                                    <span className="font-mono tabular-nums">
+                                      {smmSummary.deliveredCount !== null
+                                        ? smmSummary.deliveredCount.toLocaleString('en-US')
+                                        : '-'}
+                                    </span>
+                                  </span>
+                                  <span className="text-amber-300 font-semibold">
+                                    المتبقي:{' '}
+                                    <span className="font-mono tabular-nums">{smmSummary.remainsText}</span>
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <svg
+                                    viewBox="0 0 100 6"
+                                    preserveAspectRatio="none"
+                                    className="h-1.5 flex-1 overflow-hidden rounded-full"
+                                    aria-hidden="true"
+                                  >
+                                    <rect width="100" height="6" rx="3" className="fill-slate-800" />
+                                    <rect
+                                      width={smmSummary.progressPct}
+                                      height="6"
+                                      rx="3"
+                                      className={
+                                        smmSummary.progressPct >= 100 ? 'fill-emerald-400' : 'fill-sky-400'
+                                      }
+                                    />
+                                  </svg>
+                                  <span className="font-mono text-[10px] font-bold tabular-nums text-slate-300">
+                                    {smmSummary.progressPct}%
+                                  </span>
+                                </div>
+                              </>
+                            ) : (
+                              <span className="block text-[11px] text-slate-400">بانتظار الفحص</span>
+                            )}
+                            {onCheckSmmOrder && order.external_order_id && (
+                              <button
+                                type="button"
+                                disabled={checkingOrderId === order.id}
+                                onClick={() => void handleCheckSmmRow(order.id)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] font-semibold text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
+                              >
+                                <RefreshCw
+                                  className={`h-3 w-3 ${checkingOrderId === order.id ? 'animate-spin' : ''}`}
+                                />
+                                {checkingOrderId === order.id ? 'جاري الفحص...' : 'فحص الحالة'}
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-xs text-slate-500">—</span>
+                        )}
                       </td>
                       <td className="px-4 py-3 font-mono tabular-nums font-bold text-emerald-400">
                         ${order.cost.toFixed(2)}

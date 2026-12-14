@@ -628,6 +628,39 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
             onRefresh={syncAll}
             onNotify={onNotify}
             onOpenChannelTemplate={() => setTab('channel_template')}
+            onCheckSmmOrder={async (orderId) => {
+              try {
+                const res = await api.checkSmmOrderStatus(orderId);
+                await syncAll();
+                const deliveredTxt =
+                  res.delivered !== null && res.delivered !== undefined
+                    ? ` · الوصول: ${res.delivered.toLocaleString('en-US')}`
+                    : '';
+                const remainsTxt =
+                  res.remains !== undefined ? ` · المتبقي: ${res.remains}` : '';
+                onNotify(
+                  `طلب #${orderId}: ${res.statusLabelAr || res.status || 'محدث'}${deliveredTxt}${remainsTxt}`
+                );
+              } catch (err) {
+                onNotify(err instanceof Error ? err.message : 'تعذر فحص حالة طلب SMM.', 'error');
+              }
+            }}
+            onCheckActiveSmmOrders={async () => {
+              try {
+                const res = await api.checkActiveSmmOrders();
+                await syncAll();
+                onNotify(
+                  `تم فحص ${res.checkedCount} طلب SMM نشط وتحديث ${res.updatedCount} منها${
+                    res.failedCount > 0 ? ` (تعذر ${res.failedCount})` : ''
+                  }.`
+                );
+              } catch (err) {
+                onNotify(
+                  err instanceof Error ? err.message : 'تعذر فحص طلبات SMM النشطة.',
+                  'error'
+                );
+              }
+            }}
             onSavePublicChannelId={async (channelId) => {
               await api.updateSettings({ public_channel_id: channelId });
               await syncAll();
@@ -1786,6 +1819,76 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
         {/* TAB: CHANNELS & BROADCAST */}
         {tab === 'channels' && (
           <div className="space-y-5">
+            {(() => {
+              const hvEnabled =
+                (settingsDraft.human_verification_enabled ??
+                  overview.settings.human_verification_enabled ??
+                  '1') !== '0';
+              const verifiedCount = overview.users.filter(
+                (u) => u.is_human_verified !== false
+              ).length;
+              const pendingCount = overview.users.filter(
+                (u) => u.is_human_verified === false
+              ).length;
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900 px-5 py-4">
+                  <div className="flex items-start gap-3">
+                    <div
+                      className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
+                        hvEnabled
+                          ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-300'
+                          : 'border-rose-500/30 bg-rose-500/15 text-rose-300'
+                      }`}
+                    >
+                      <ShieldCheck className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm font-bold text-white">
+                          التحقق أنك لست روبوت (حماية المستخدمين الجدد)
+                        </h3>
+                        <span
+                          className={`rounded-md px-2 py-0.5 text-[11px] font-bold ${
+                            hvEnabled
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : 'bg-rose-500/15 text-rose-300'
+                          }`}
+                        >
+                          {hvEnabled ? 'مفعّل' : 'معطّل'}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-xs text-slate-400">
+                        يتحقق البوت من المستخدم الجديد قبل شاشة الاشتراك الإجباري وعرض الخدمات.
+                        الموثقون: <span className="font-bold text-slate-200">{verifiedCount}</span> |
+                        بانتظار التحقق: <span className="font-bold text-amber-300">{pendingCount}</span>
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const nextVal = hvEnabled ? '0' : '1';
+                      await api.updateSettings({ human_verification_enabled: nextVal });
+                      await syncAll();
+                      onNotify(
+                        nextVal === '1'
+                          ? 'تم تفعيل التحقق أنك لست روبوت للمستخدمين الجدد.'
+                          : 'تم إيقاف التحقق أنك لست روبوت مؤقتاً.'
+                      );
+                    }}
+                    className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl px-4 py-2 text-xs font-extrabold transition ${
+                      hvEnabled
+                        ? 'bg-rose-500/15 text-rose-300 hover:bg-rose-500/25 border border-rose-500/30'
+                        : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                    }`}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span>{hvEnabled ? 'إيقاف التحقق مؤقتاً' : 'تفعيل التحقق الآن'}</span>
+                  </button>
+                </div>
+              );
+            })()}
+
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900 px-5 py-4">
               <div>
                 <h3 className="text-sm font-bold text-white">

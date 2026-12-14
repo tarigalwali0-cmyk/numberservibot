@@ -20,6 +20,7 @@ import {
 import { smsClient } from '../services/smsService.ts';
 import { telegramBot } from '../telegramBot.ts';
 import { calculateSmmTotalCost } from '../../src/utils/providerCatalog.ts';
+import { computeSmmTrackingSummary } from '../../shared/smmTracking.ts';
 import {
   checkSmsActivationCodeUnified,
   finalizeOrderPurchaseResponse,
@@ -510,16 +511,36 @@ export function registerStorefrontRoutes(app: Express): void {
       return;
     }
 
-    const remote = (statusRes.status || '').toLowerCase();
-    if (remote.includes('complete')) {
-      db.updateOrderStatus(order.id, 'completed');
-    } else if (remote.includes('cancel')) {
-      db.updateOrderStatus(order.id, 'cancelled');
-    }
+    const summary = computeSmmTrackingSummary({
+      quantity: order.quantity,
+      startCount: statusRes.startCount,
+      remains: statusRes.remains,
+      providerStatus: statusRes.status,
+      fallbackOrderStatus: order.status,
+    });
+    const updatedOrder =
+      db.updateOrderSmmTracking(order.id, {
+        startCount:
+          statusRes.startCount ??
+          (summary.startCountNum !== null ? String(summary.startCountNum) : null),
+        remains:
+          summary.remainsCount !== null
+            ? String(summary.remainsCount)
+            : (statusRes.remains ?? null),
+        delivered: summary.deliveredCount,
+        progressPct: summary.progressPct,
+        providerStatus: statusRes.status || summary.statusLabelAr,
+        mappedStatus: summary.mappedOrderStatus,
+      }) ?? order;
 
     res.json({
       ...statusRes,
-      order: db.getOrderById(order.id) ?? order,
+      delivered: summary.deliveredCount,
+      remainsCount: summary.remainsCount,
+      progressPct: summary.progressPct,
+      currentCount: summary.currentCount,
+      statusLabelAr: summary.statusLabelAr,
+      order: updatedOrder,
     });
   });
 

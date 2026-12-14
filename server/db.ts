@@ -28,8 +28,10 @@ import {
   DEFAULT_BOT_MENU_BUTTONS,
   findDuplicateAndOrphanBotButtons,
   type BotButtonRowWidth,
+  type BotButtonStyle,
   type BotButtonTargetType,
   type BotMenuButtonRecord,
+  type TelegramButtonStyle,
 } from './services/botMenuBuilder.ts';
 import {
   DEFAULT_BOT_COMMANDS,
@@ -57,8 +59,10 @@ import {
 
 export type {
   BotButtonRowWidth,
+  BotButtonStyle,
   BotButtonTargetType,
   BotMenuButtonRecord,
+  TelegramButtonStyle,
   BotCommandActionType,
   BotCommandRecord,
   BotCommandScope,
@@ -76,6 +80,8 @@ export interface UserRecord {
   referred_by: number | null;
   is_banned: boolean;
   preferred_currency?: string | null;
+  is_human_verified?: boolean;
+  referral_rewarded?: boolean;
   created_at: string;
 }
 
@@ -145,6 +151,12 @@ export interface OrderRecord {
   last_number_assigned_at?: string | null;
   pending_auto_replace?: boolean;
   auto_replace_reason?: 'banned' | 'no_code' | 'manual' | null;
+  smm_start_count?: string | null;
+  smm_remains?: string | null;
+  smm_delivered?: number | null;
+  smm_progress_pct?: number | null;
+  smm_provider_status?: string | null;
+  smm_last_checked_at?: string | null;
   created_at: string;
 }
 
@@ -514,6 +526,7 @@ class InMemoryDatabase {
       '🚀 *جميع خدمات JustAnotherPanel المباشرة*\nاختر القسم لعرض الخدمات المتاحة:'
     );
     this.settings.set('currencies_json', JSON.stringify(cloneDefaultCurrencies()));
+    this.settings.set('human_verification_enabled', '1');
 
     // Seed default required channel
     this.addRequiredChannel(
@@ -747,6 +760,8 @@ class InMemoryDatabase {
       referred_by: data.referred_by,
       is_banned: false,
       preferred_currency: null,
+      is_human_verified: true,
+      referral_rewarded: true,
       created_at: new Date().toISOString(),
     });
   }
@@ -778,6 +793,9 @@ class InMemoryDatabase {
       validReferrer = referrerId;
     }
 
+    const requiresHumanVerification =
+      telegramId !== ADMIN_ID && this.getSetting('human_verification_enabled', '1') === '1';
+
     const user: UserRecord = {
       telegram_id: telegramId,
       account_id: this.nextAccountId++,
@@ -787,18 +805,37 @@ class InMemoryDatabase {
       referred_by: validReferrer,
       is_banned: false,
       preferred_currency: null,
+      is_human_verified: telegramId === ADMIN_ID,
+      referral_rewarded: !requiresHumanVerification,
       created_at: new Date().toISOString(),
     };
     this.users.set(telegramId, user);
 
-    if (validReferrer !== null) {
+    if (validReferrer !== null && !requiresHumanVerification) {
       const reward = this.getReferralReward();
       const refUser = this.users.get(validReferrer);
       if (refUser) {
         refUser.balance = Number((refUser.balance + reward).toFixed(2));
       }
+      user.referral_rewarded = true;
     }
 
+    this.persist();
+    return user;
+  }
+
+  setUserHumanVerified(telegramId: number, verified: boolean): UserRecord | null {
+    const user = this.users.get(telegramId);
+    if (!user) return null;
+    user.is_human_verified = Boolean(verified);
+    if (verified && user.referred_by !== null && user.referral_rewarded === false) {
+      const reward = this.getReferralReward();
+      const refUser = this.users.get(user.referred_by);
+      if (refUser) {
+        refUser.balance = Number((refUser.balance + reward).toFixed(2));
+      }
+      user.referral_rewarded = true;
+    }
     this.persist();
     return user;
   }
@@ -1381,6 +1418,30 @@ class InMemoryDatabase {
     return order;
   }
 
+  updateOrderSmmTracking(
+    orderId: number,
+    tracking: {
+      startCount?: string | null;
+      remains?: string | null;
+      delivered?: number | null;
+      progressPct?: number | null;
+      providerStatus?: string | null;
+      mappedStatus?: OrderRecord['status'];
+    }
+  ): OrderRecord | null {
+    const order = this.orders.get(orderId);
+    if (!order) return null;
+    if (tracking.startCount !== undefined) order.smm_start_count = tracking.startCount;
+    if (tracking.remains !== undefined) order.smm_remains = tracking.remains;
+    if (tracking.delivered !== undefined) order.smm_delivered = tracking.delivered;
+    if (tracking.progressPct !== undefined) order.smm_progress_pct = tracking.progressPct;
+    if (tracking.providerStatus !== undefined) order.smm_provider_status = tracking.providerStatus;
+    if (tracking.mappedStatus !== undefined) order.status = tracking.mappedStatus;
+    order.smm_last_checked_at = new Date().toISOString();
+    this.persist();
+    return order;
+  }
+
   setOrderChannelNotification(
     orderId: number,
     notified: boolean,
@@ -1702,6 +1763,7 @@ class InMemoryDatabase {
     reply_message?: string | null;
     parent_button_id?: number | null;
     row_width?: BotButtonRowWidth;
+    button_style?: BotButtonStyle;
     is_active?: boolean;
   }): BotMenuButtonRecord {
     const all = this.getBotButtons(true);
@@ -1715,6 +1777,7 @@ class InMemoryDatabase {
       reply_message: params.reply_message?.trim() || null,
       parent_button_id: params.parent_button_id ?? null,
       row_width: params.row_width === 'half' ? 'half' : 'full',
+      ...(params.button_style ? { button_style: params.button_style } : {}),
       sort_order: maxSort + 10,
       is_active: params.is_active ?? true,
       is_system: false,
@@ -1764,6 +1827,7 @@ class InMemoryDatabase {
         | 'reply_message'
         | 'parent_button_id'
         | 'row_width'
+        | 'button_style'
         | 'is_active'
         | 'sort_order'
       >
@@ -1788,6 +1852,9 @@ class InMemoryDatabase {
     }
     if (updates.row_width === 'full' || updates.row_width === 'half') {
       btn.row_width = updates.row_width;
+    }
+    if (updates.button_style !== undefined) {
+      btn.button_style = updates.button_style;
     }
     if (updates.is_active !== undefined) {
       btn.is_active = Boolean(updates.is_active);
@@ -2030,18 +2097,34 @@ class InMemoryDatabase {
     return structuredClone(this.defaultSystemButtons);
   }
 
-  getDefaultNavButton(key: NavDefaultButtonKey): { label: string; is_active: boolean } {
+  getDefaultNavButton(
+    key: NavDefaultButtonKey
+  ): { label: string; is_active: boolean; style?: TelegramButtonStyle } {
+    const fallbackStyle: TelegramButtonStyle =
+      key === 'admin_panel' ? 'primary' : 'danger';
     const found = this.defaultSystemButtons.navButtons.find((b) => b.key === key);
     if (!found) {
-      return { label: '🔙 العودة للقائمة الرئيسية', is_active: true };
+      return {
+        label: '🔙 العودة للقائمة الرئيسية',
+        is_active: true,
+        style: fallbackStyle,
+      };
     }
-    return { label: found.label, is_active: found.is_active };
+    const style =
+      found.button_style === 'default'
+        ? undefined
+        : found.button_style ?? fallbackStyle;
+    return {
+      label: found.label,
+      is_active: found.is_active,
+      ...(style ? { style } : {}),
+    };
   }
 
   updateDefaultSystemButton(
     group: 'sms_order' | 'nav',
     key: string,
-    patch: { label?: string; is_active?: boolean }
+    patch: { label?: string; is_active?: boolean; button_style?: BotButtonStyle }
   ): DefaultSystemButtonsConfig | null {
     const list =
       group === 'sms_order'
@@ -2054,6 +2137,9 @@ class InMemoryDatabase {
     }
     if (patch.is_active !== undefined) {
       item.is_active = Boolean(patch.is_active);
+    }
+    if (patch.button_style !== undefined) {
+      item.button_style = patch.button_style;
     }
     this.persist();
     return this.getDefaultSystemButtonsConfig();

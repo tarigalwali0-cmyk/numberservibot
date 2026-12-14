@@ -13,6 +13,8 @@ export interface UserRecord {
   preferred_currency?: string | null;
   referred_by: number | null;
   is_banned: boolean;
+  is_human_verified?: boolean;
+  referral_rewarded?: boolean;
   created_at: string;
 }
 
@@ -88,6 +90,12 @@ export interface OrderRecord {
   last_number_assigned_at?: string | null;
   pending_auto_replace?: boolean;
   auto_replace_reason?: 'banned' | 'no_code' | 'manual' | null;
+  smm_start_count?: string | null;
+  smm_remains?: string | null;
+  smm_delivered?: number | null;
+  smm_progress_pct?: number | null;
+  smm_provider_status?: string | null;
+  smm_last_checked_at?: string | null;
   created_at: string;
 }
 
@@ -149,6 +157,8 @@ export type BotButtonTargetType =
   | 'text';
 
 export type BotButtonRowWidth = 'full' | 'half';
+export type TelegramButtonStyle = 'success' | 'primary' | 'danger';
+export type BotButtonStyle = 'default' | TelegramButtonStyle;
 
 export type BotCommandActionType = 'builtin' | 'category' | 'service' | 'provider' | 'text';
 export type BotCommandScope = 'public' | 'admin';
@@ -181,7 +191,7 @@ export interface BotFlowTestResult {
     stepName: string;
     ok: boolean;
     screenText: string;
-    buttons: Array<Array<{ text: string; callback_data?: string; url?: string }>>;
+    buttons: Array<Array<{ text: string; callback_data?: string; url?: string; style?: TelegramButtonStyle }>>;
   }>;
 }
 
@@ -193,6 +203,7 @@ export interface BotMenuButtonRecord {
   reply_message?: string | null;
   parent_button_id?: number | null;
   row_width: BotButtonRowWidth;
+  button_style?: BotButtonStyle;
   sort_order: number;
   is_active: boolean;
   is_system: boolean;
@@ -214,6 +225,7 @@ export interface DefaultSystemButtonItem<K extends string = string> {
   defaultLabel: string;
   description: string;
   is_active: boolean;
+  button_style?: BotButtonStyle;
 }
 
 export interface DefaultSystemButtonsConfig {

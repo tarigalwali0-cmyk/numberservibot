@@ -14,6 +14,8 @@ export type BotButtonTargetType =
   | 'text';
 
 export type BotButtonRowWidth = 'full' | 'half';
+export type TelegramButtonStyle = 'success' | 'primary' | 'danger';
+export type BotButtonStyle = 'default' | TelegramButtonStyle;
 
 export interface BotMenuButtonRecord {
   id: number;
@@ -23,6 +25,7 @@ export interface BotMenuButtonRecord {
   reply_message?: string | null;
   parent_button_id?: number | null;
   row_width: BotButtonRowWidth;
+  button_style?: BotButtonStyle;
   sort_order: number;
   is_active: boolean;
   is_system: boolean;
@@ -33,6 +36,7 @@ export interface TelegramInlineButton {
   text: string;
   callback_data?: string;
   url?: string;
+  style?: TelegramButtonStyle;
 }
 
 export interface BotButtonPreviewRow {
@@ -67,6 +71,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     target_value: 'categories_menu',
     parent_button_id: null,
     row_width: 'full',
+    button_style: 'success',
     sort_order: 10,
     is_active: false,
     is_system: true,
@@ -77,6 +82,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     target_value: 'herosms_apps_p_0',
     parent_button_id: null,
     row_width: 'half',
+    button_style: 'success',
     sort_order: 20,
     is_active: true,
     is_system: true,
@@ -87,6 +93,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     target_value: 'jap_cats_p_0',
     parent_button_id: null,
     row_width: 'half',
+    button_style: 'success',
     sort_order: 30,
     is_active: true,
     is_system: true,
@@ -97,6 +104,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     target_value: 'mp_sms_grizzlysms_p_0',
     parent_button_id: null,
     row_width: 'half',
+    button_style: 'success',
     sort_order: 32,
     is_active: true,
     is_system: true,
@@ -107,6 +115,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     target_value: 'mp_sms_smspool_p_0',
     parent_button_id: null,
     row_width: 'half',
+    button_style: 'success',
     sort_order: 34,
     is_active: true,
     is_system: true,
@@ -117,6 +126,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     target_value: 'mp_smm_smmkings_cats_p_0',
     parent_button_id: null,
     row_width: 'full',
+    button_style: 'success',
     sort_order: 36,
     is_active: true,
     is_system: true,
@@ -127,6 +137,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     target_value: 'all_api_providers',
     parent_button_id: null,
     row_width: 'full',
+    button_style: 'primary',
     sort_order: 40,
     is_active: true,
     is_system: true,
@@ -137,6 +148,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     target_value: 'deposit_menu',
     parent_button_id: null,
     row_width: 'half',
+    button_style: 'success',
     sort_order: 50,
     is_active: true,
     is_system: true,
@@ -147,6 +159,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     target_value: 'my_profile',
     parent_button_id: null,
     row_width: 'half',
+    button_style: 'success',
     sort_order: 60,
     is_active: true,
     is_system: true,
@@ -157,6 +170,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     target_value: 'my_orders',
     parent_button_id: null,
     row_width: 'half',
+    button_style: 'success',
     sort_order: 70,
     is_active: true,
     is_system: true,
@@ -167,6 +181,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     target_value: 'my_referral',
     parent_button_id: null,
     row_width: 'half',
+    button_style: 'success',
     sort_order: 80,
     is_active: true,
     is_system: true,
@@ -177,6 +192,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     target_value: 'contact_support',
     parent_button_id: null,
     row_width: 'full',
+    button_style: 'primary',
     sort_order: 90,
     is_active: true,
     is_system: true,
@@ -211,6 +227,59 @@ export function isValidExternalButtonUrl(raw: string): boolean {
   }
 }
 
+const VALID_BUTTON_STYLES = new Set<BotButtonStyle>([
+  'default',
+  'success',
+  'primary',
+  'danger',
+]);
+
+export function normalizeBotButtonStyle(raw: unknown): BotButtonStyle | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toLowerCase() as BotButtonStyle;
+  return VALID_BUTTON_STYLES.has(clean) ? clean : undefined;
+}
+
+export function inferDefaultButtonStyle(
+  btn: Pick<BotMenuButtonRecord, 'target_type' | 'target_value' | 'label' | 'button_style'>
+): TelegramButtonStyle | undefined {
+  if (btn.button_style === 'default') return undefined;
+  if (
+    btn.button_style === 'success' ||
+    btn.button_style === 'primary' ||
+    btn.button_style === 'danger'
+  ) {
+    return btn.button_style;
+  }
+  const label = (btn.label || '').trim();
+  if (
+    btn.target_type === 'builtin' &&
+    (btn.target_value === 'contact_support' ||
+      btn.target_value === 'all_api_providers' ||
+      btn.target_value === 'admin_panel')
+  ) {
+    return 'primary';
+  }
+  if (
+    label.includes('المزيد') ||
+    label.includes('الاعدادات') ||
+    label.includes('الإعدادات') ||
+    label.includes('الدعم')
+  ) {
+    return 'primary';
+  }
+  if (
+    label.includes('إلغاء') ||
+    label.includes('الغاء') ||
+    label.includes('رجوع') ||
+    label.includes('العودة') ||
+    label.includes('حذف')
+  ) {
+    return 'danger';
+  }
+  return 'success';
+}
+
 export interface ValidateBotButtonResult {
   ok: boolean;
   error?: string;
@@ -221,6 +290,7 @@ export interface ValidateBotButtonResult {
     reply_message: string | null;
     parent_button_id: number | null;
     row_width: BotButtonRowWidth;
+    button_style?: BotButtonStyle;
     is_active: boolean;
   };
 }
@@ -232,6 +302,7 @@ export function validateBotButtonInput(input: {
   reply_message?: unknown;
   parent_button_id?: unknown;
   row_width?: unknown;
+  button_style?: unknown;
   is_active?: unknown;
 }): ValidateBotButtonResult {
   const label = String(input.label ?? '').trim();
@@ -332,6 +403,7 @@ export function validateBotButtonInput(input: {
 
   const rowWidth: BotButtonRowWidth = input.row_width === 'half' ? 'half' : 'full';
   const isActive = input.is_active === undefined ? true : Boolean(input.is_active);
+  const explicitStyle = normalizeBotButtonStyle(input.button_style);
 
   return {
     ok: true,
@@ -345,6 +417,7 @@ export function validateBotButtonInput(input: {
       reply_message: rawReply || (rawType === 'submenu' ? targetValue : null),
       parent_button_id: parentButtonId,
       row_width: rowWidth,
+      ...(explicitStyle ? { button_style: explicitStyle } : {}),
       is_active: isActive,
     },
   };
@@ -453,26 +526,29 @@ export function resolveTelegramInlineButton(
       text = overrides.japLabel.trim();
     }
   }
+  const style = inferDefaultButtonStyle(btn);
+  const withStyle = (payload: TelegramInlineButton): TelegramInlineButton =>
+    style ? { ...payload, style } : payload;
 
   if (btn.target_type === 'submenu') {
-    return { text, callback_data: `submenu_btn_${btn.id}` };
+    return withStyle({ text, callback_data: `submenu_btn_${btn.id}` });
   }
   if (btn.target_type === 'url') {
     if (!isValidExternalButtonUrl(btn.target_value)) return null;
-    return { text, url: btn.target_value };
+    return withStyle({ text, url: btn.target_value });
   }
   if (btn.target_type === 'service') {
-    return { text, callback_data: `svc_${btn.target_value}` };
+    return withStyle({ text, callback_data: `svc_${btn.target_value}` });
   }
   if (btn.target_type === 'category') {
-    return { text, callback_data: `cat_${btn.target_value}` };
+    return withStyle({ text, callback_data: `cat_${btn.target_value}` });
   }
   if (btn.target_type === 'provider') {
     if (btn.target_value === 'herosms') {
-      return { text, callback_data: 'herosms_apps_p_0' };
+      return withStyle({ text, callback_data: 'herosms_apps_p_0' });
     }
     if (btn.target_value === 'jap') {
-      return { text, callback_data: 'jap_cats_p_0' };
+      return withStyle({ text, callback_data: 'jap_cats_p_0' });
     }
     if (
       btn.target_value === 'grizzlysms' ||
@@ -480,21 +556,21 @@ export function resolveTelegramInlineButton(
       btn.target_value === 'fivesim' ||
       btn.target_value === 'vaksms'
     ) {
-      return { text, callback_data: `mp_sms_${btn.target_value}_p_0` };
+      return withStyle({ text, callback_data: `mp_sms_${btn.target_value}_p_0` });
     }
     if (
       btn.target_value === 'smmkings' ||
       btn.target_value === 'bulkfollows' ||
       btn.target_value === 'peakerr'
     ) {
-      return { text, callback_data: `mp_smm_${btn.target_value}_cats_p_0` };
+      return withStyle({ text, callback_data: `mp_smm_${btn.target_value}_cats_p_0` });
     }
-    return { text, callback_data: `prov_open_${btn.target_value}` };
+    return withStyle({ text, callback_data: `prov_open_${btn.target_value}` });
   }
   if (btn.target_type === 'text') {
-    return { text, callback_data: `custom_btn_${btn.id}` };
+    return withStyle({ text, callback_data: `custom_btn_${btn.id}` });
   }
-  return { text, callback_data: btn.target_value };
+  return withStyle({ text, callback_data: btn.target_value });
 }
 
 /**
@@ -565,6 +641,7 @@ export function buildTelegramMainMenuKeyboard(
     heroLabel?: string;
     japLabel?: string;
     adminLabel?: string;
+    adminStyle?: BotButtonStyle;
     showAdminButton?: boolean;
   }
 ): TelegramInlineButton[][] {
@@ -591,10 +668,15 @@ export function buildTelegramMainMenuKeyboard(
   }
 
   if (opts.isAdmin && opts.showAdminButton !== false) {
+    const resolvedAdminStyle: TelegramButtonStyle | undefined =
+      opts.adminStyle === 'default'
+        ? undefined
+        : opts.adminStyle ?? 'primary';
     kb.push([
       {
         text: opts.adminLabel?.trim() || '⚙️ لوحة تحكم الإدارة (Admin)',
         callback_data: 'admin_dashboard',
+        ...(resolvedAdminStyle ? { style: resolvedAdminStyle } : {}),
       },
     ]);
   }
@@ -616,6 +698,7 @@ export function buildTelegramSubmenuKeyboard(
     japLabel?: string;
     backLabel?: string;
     mainMenuLabel?: string;
+    backStyle?: BotButtonStyle;
   }
 ): TelegramInlineButton[][] {
   const packed = packBotButtonRows(buttons, {
@@ -640,15 +723,21 @@ export function buildTelegramSubmenuKeyboard(
     }
   }
 
+  const resolvedBackStyle: TelegramButtonStyle | undefined =
+    opts?.backStyle === 'default' ? undefined : opts?.backStyle ?? 'danger';
+  const backStyleObj = resolvedBackStyle ? { style: resolvedBackStyle } : {};
+
   if (parentButton.parent_button_id != null) {
     kb.push([
       {
         text: opts?.backLabel?.trim() || '⬅️ رجوع',
         callback_data: `submenu_btn_${parentButton.parent_button_id}`,
+        ...backStyleObj,
       },
       {
         text: opts?.mainMenuLabel?.trim() || '🏠 القائمة الرئيسية',
         callback_data: 'main_menu',
+        ...backStyleObj,
       },
     ]);
   } else {
@@ -656,6 +745,7 @@ export function buildTelegramSubmenuKeyboard(
       {
         text: opts?.backLabel?.trim() || '⬅️ رجوع',
         callback_data: 'main_menu',
+        ...backStyleObj,
       },
     ]);
   }

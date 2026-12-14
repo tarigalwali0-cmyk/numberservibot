@@ -3,10 +3,12 @@ import { db, type ServiceApiType } from '../db.ts';
 import { requireAdminAuth } from '../security/auth.ts';
 import { isValidExternalButtonUrl } from '../services/botMenuBuilder.ts';
 import { listProviderDirectory } from '../services/providerRegistry.ts';
+import { checkProviderSmmOrderStatus, resolveProviderForOrder } from '../services/providerOrderRouter.ts';
 import { smmClient } from '../services/smmService.ts';
 import { smsClient } from '../services/smsService.ts';
 import { telegramBot } from '../telegramBot.ts';
 import { parsePositiveInt } from './sharedHelpers.ts';
+import { computeSmmTrackingSummary } from '../../shared/smmTracking.ts';
 import {
   CHANNEL_TEMPLATE_SETTING_KEYS,
   DEFAULT_CHANNEL_BOT_BUTTON_LABEL,
@@ -338,6 +340,7 @@ export function registerAdminCoreRoutes(app: Express): void {
       'categories_menu_text',
       'show_herosms_section',
       'show_jap_section',
+      'human_verification_enabled',
       'herosms_section_label',
       'herosms_section_text',
       'jap_section_label',
@@ -363,6 +366,7 @@ export function registerAdminCoreRoutes(app: Express): void {
       } else if (
         k === 'show_herosms_section' ||
         k === 'show_jap_section' ||
+        k === 'human_verification_enabled' ||
         k === CHANNEL_TEMPLATE_SETTING_KEYS.enabled ||
         k === CHANNEL_TEMPLATE_SETTING_KEYS.orderButtonEnabled ||
         k === CHANNEL_TEMPLATE_SETTING_KEYS.botButtonEnabled
@@ -602,6 +606,62 @@ export function registerAdminCoreRoutes(app: Express): void {
       ok: true,
       currencies,
       defaultCurrency: db.getDefaultCurrency(),
+    });
+  });
+
+  app.post('/api/admin/orders/check-smm-active', requireAdminAuth, async (_req, res) => {
+    const candidates = db
+      .getAllOrders(100)
+      .filter(
+        (o) =>
+          (o.api_type === 'smm' || Boolean(o.external_order_id)) &&
+          Boolean(o.external_order_id) &&
+          (o.status === 'pending' || o.status === 'processing')
+      )
+      .slice(0, 25);
+
+    let updatedCount = 0;
+    let failedCount = 0;
+
+    for (const order of candidates) {
+      const provider = resolveProviderForOrder(order);
+      const providerId = provider?.id ?? 'jap';
+      const statusRes =
+        providerId === 'jap'
+          ? await smmClient.getOrderStatus(order.external_order_id!)
+          : await checkProviderSmmOrderStatus(providerId, order.external_order_id!);
+      if (!statusRes.ok) {
+        failedCount += 1;
+        continue;
+      }
+      const summary = computeSmmTrackingSummary({
+        quantity: order.quantity,
+        startCount: statusRes.startCount,
+        remains: statusRes.remains,
+        providerStatus: statusRes.status,
+        fallbackOrderStatus: order.status,
+      });
+      db.updateOrderSmmTracking(order.id, {
+        startCount:
+          statusRes.startCount ??
+          (summary.startCountNum !== null ? String(summary.startCountNum) : null),
+        remains:
+          summary.remainsCount !== null
+            ? String(summary.remainsCount)
+            : (statusRes.remains ?? null),
+        delivered: summary.deliveredCount,
+        progressPct: summary.progressPct,
+        providerStatus: statusRes.status || summary.statusLabelAr,
+        mappedStatus: summary.mappedOrderStatus,
+      });
+      updatedCount += 1;
+    }
+
+    res.json({
+      ok: true,
+      checkedCount: candidates.length,
+      updatedCount,
+      failedCount,
     });
   });
 }

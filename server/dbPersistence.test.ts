@@ -429,6 +429,7 @@ test('Real Express API + Telegram /start preserves newly added bot buttons acros
           target_value: '1',
           parent_button_id: menuJson.button.id,
           row_width: 'half',
+          button_style: 'primary',
           is_active: true,
         }),
       });
@@ -487,13 +488,14 @@ test('Real Express API + Telegram /start preserves newly added bot buttons acros
     );
 
     const phase2 = JSON.parse(phase2Out.trim()) as {
-      botButtons: Array<{ id: number; label: string }>;
-      telegramSent: Array<{ reply_markup?: { inline_keyboard?: Array<Array<{ text: string; callback_data?: string }>> } }>;
+      botButtons: Array<{ id: number; label: string; button_style?: string }>;
+      telegramSent: Array<{ reply_markup?: { inline_keyboard?: Array<Array<{ text: string; callback_data?: string; style?: string }>> } }>;
     };
     assert.equal(phase2.botButtons.length, 2);
     assert.equal(phase2.botButtons[0].label, '🚀 زر حقيقي بعد إعادة التشغيل');
+    assert.equal(phase2.botButtons[1].button_style, 'primary');
     const tgButtons2 = phase2.telegramSent[0]?.reply_markup?.inline_keyboard?.flat() ?? [];
-    assert.ok(tgButtons2.some((b) => b.text === '🚀 زر حقيقي بعد إعادة التشغيل'));
+    assert.ok(tgButtons2.some((b) => b.text === '🚀 زر حقيقي بعد إعادة التشغيل' && b.style === 'success'));
 
     // Process 3: Wipe SQLite .db completely and boot fresh process — verify workspace snapshot auto-recovers buttons!
     fs.rmSync(tmp.file, { force: true });
@@ -524,8 +526,33 @@ test('Real Express API + Telegram /start preserves newly added bot buttons acros
     );
     const phase3 = JSON.parse(phase3Out.trim()) as typeof phase2;
     assert.equal(phase3.botButtons.length, 2);
+    assert.equal(phase3.botButtons[1].button_style, 'primary');
     const tgButtons3 = phase3.telegramSent[0]?.reply_markup?.inline_keyboard?.flat() ?? [];
-    assert.ok(tgButtons3.some((b) => b.text === '🚀 زر حقيقي بعد إعادة التشغيل'));
+    assert.ok(tgButtons3.some((b) => b.text === '🚀 زر حقيقي بعد إعادة التشغيل' && b.style === 'success'));
+  } finally {
+    fs.rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});
+
+test('SQLite persistence preserves new user human verification state and delayed referral award across restarts', () => {
+  const tmp = makeTempDbPath('human-verification');
+  try {
+    const db1 = createDatabaseInstance(tmp.file);
+    const unverifiedUser = db1.getOrCreateUser(123450001, 'unverified_u', 'غير موثق');
+    assert.equal(unverifiedUser.is_human_verified, false);
+
+    const verifiedUser = db1.getOrCreateUser(123450002, 'verified_u', 'موثق');
+    db1.setUserHumanVerified(verifiedUser.telegram_id, true);
+    db1.closePersistence();
+
+    const db2 = createDatabaseInstance(tmp.file);
+    try {
+      assert.equal(db2.getUser(123450001)?.is_human_verified, false);
+      assert.equal(db2.getUser(123450002)?.is_human_verified, true);
+      assert.equal(db2.getSetting('human_verification_enabled', '1'), '1');
+    } finally {
+      db2.closePersistence();
+    }
   } finally {
     fs.rmSync(tmp.dir, { recursive: true, force: true });
   }

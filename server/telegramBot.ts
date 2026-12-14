@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { ADMIN_ID, BOT_TOKEN, CHANNEL_ID, isPlaceholderValue } from './config.ts';
 import {
   db,
@@ -69,6 +70,10 @@ import {
   formatCurrencyNumericValue,
   type CurrencyConfig,
 } from '../shared/currencies.ts';
+import {
+  buildTelegramProgressBar,
+  computeSmmTrackingSummary,
+} from '../shared/smmTracking.ts';
 
 export interface TelegramUser {
   id: number;
@@ -107,6 +112,7 @@ export interface InlineKeyboardButton {
   text: string;
   callback_data?: string;
   url?: string;
+  style?: 'success' | 'primary' | 'danger';
 }
 
 export type InlineKeyboard = InlineKeyboardButton[][];
@@ -181,6 +187,15 @@ export function buildSmsOrderActionKeyboard(orderId: number): InlineKeyboard {
   return buildSmsOrderActionRows(orderId, db.getDefaultSystemButtonsConfig().smsOrderButtons);
 }
 
+function stripInlineKeyboardStyles(keyboard: InlineKeyboard): InlineKeyboard {
+  return keyboard.map((row) =>
+    row.map((btn) => {
+      const { style: _ignored, ...rest } = btn;
+      return rest;
+    })
+  );
+}
+
 class TelegramBotBridge {
   private running = false;
   private connected = false;
@@ -194,6 +209,11 @@ class TelegramBotBridge {
   >();
   private pendingNewButtonLabel = new Map<number, string>();
   private channelCache = new Map<number, Map<string, number>>();
+  private pendingHumanChallenges = new Map<
+    number,
+    { token: string; answer: number; a: number; b: number; pendingSvcId?: number }
+  >();
+  private pendingServiceRedirects = new Map<number, number>();
   private customTransport: TelegramTransport | null = null;
 
   setApiTransport(transport: TelegramTransport | null): void {
@@ -204,6 +224,8 @@ class TelegramBotBridge {
     this.conversations.clear();
     this.pendingNewServices.clear();
     this.channelCache.clear();
+    this.pendingHumanChallenges.clear();
+    this.pendingServiceRedirects.clear();
   }
 
   isTokenConfigured(): boolean {
@@ -255,11 +277,15 @@ class TelegramBotBridge {
     if (keyboard) payload.reply_markup = { inline_keyboard: keyboard };
     if (parseMode) payload.parse_mode = parseMode;
 
-    const res = await this.apiCall('sendMessage', payload);
+    let res = await this.apiCall('sendMessage', payload);
+    if (res && !res.ok && keyboard && /style|button|reply_markup/i.test(res.description || '')) {
+      payload.reply_markup = { inline_keyboard: stripInlineKeyboardStyles(keyboard) };
+      res = await this.apiCall('sendMessage', payload);
+    }
     // Graceful fallback if Markdown syntax in custom admin text fails to parse
     if (res && !res.ok && parseMode && /can't parse entities/i.test(res.description || '')) {
       delete payload.parse_mode;
-      return this.apiCall('sendMessage', payload);
+      res = await this.apiCall('sendMessage', payload);
     }
     return res;
   }
@@ -279,16 +305,22 @@ class TelegramBotBridge {
     if (keyboard) payload.reply_markup = { inline_keyboard: keyboard };
     if (parseMode) payload.parse_mode = parseMode;
 
-    const res = await this.apiCall('editMessageText', payload);
+    let res = await this.apiCall('editMessageText', payload);
     if (res && !res.ok) {
       const desc = res.description || '';
       if (/message is not modified/i.test(desc)) return res;
-      if (parseMode && /can't parse entities/i.test(desc)) {
+      if (keyboard && /style|button|reply_markup/i.test(desc)) {
+        payload.reply_markup = { inline_keyboard: stripInlineKeyboardStyles(keyboard) };
+        res = await this.apiCall('editMessageText', payload);
+        if (res?.ok || /message is not modified/i.test(res?.description || '')) return res;
+      }
+      if (parseMode && /can't parse entities/i.test(res?.description || desc)) {
         delete payload.parse_mode;
-        return this.apiCall('editMessageText', payload);
+        res = await this.apiCall('editMessageText', payload);
+        if (res?.ok || /message is not modified/i.test(res?.description || '')) return res;
       }
       // Fallback to sending a fresh message if the original message cannot be edited
-      return this.sendMessage(chatId, text, keyboard);
+      return this.sendMessage(chatId, text, keyboard, parseMode);
     }
     return res;
   }
@@ -365,7 +397,7 @@ class TelegramBotBridge {
       stepName: string;
       ok: boolean;
       screenText: string;
-      buttons: Array<Array<{ text: string; callback_data?: string; url?: string }>>;
+      buttons: InlineKeyboard;
     }>;
   }> {
     const runTask = async () => {
@@ -375,13 +407,13 @@ class TelegramBotBridge {
       const captured: Array<{
         method: string;
         text: string;
-        keyboard: Array<Array<{ text: string; callback_data?: string; url?: string }>>;
+        keyboard: InlineKeyboard;
       }> = [];
 
       const captureTransport: TelegramTransport = async (method, payload) => {
         if (method === 'sendMessage' || method === 'editMessageText') {
           const markup = payload.reply_markup as
-            | { inline_keyboard?: Array<Array<{ text: string; callback_data?: string; url?: string }>> }
+            | { inline_keyboard?: InlineKeyboard }
             | undefined;
           captured.push({
             method,
@@ -396,7 +428,7 @@ class TelegramBotBridge {
         stepName: string;
         ok: boolean;
         screenText: string;
-        buttons: Array<Array<{ text: string; callback_data?: string; url?: string }>>;
+        buttons: InlineKeyboard;
       }> = [];
 
       let startMenuHasButton = false;
@@ -932,9 +964,19 @@ class TelegramBotBridge {
 
   private getJoinChannelKeyboard(missing: RequiredChannelRecord[]): InlineKeyboard {
     const kb: InlineKeyboard = missing.map((c) => [
-      { text: `📢 ${c.title || 'القناة الرسمية'}`, url: c.invite_link || 'https://t.me' },
+      {
+        text: `📢 ${c.title || 'القناة الرسمية'}`,
+        url: c.invite_link || 'https://t.me',
+        style: 'primary',
+      },
     ]);
-    kb.push([{ text: '✅ تحقق من الاشتراك الآن', callback_data: 'check_subscription' }]);
+    kb.push([
+      {
+        text: '✅ تحقق من الاشتراك الآن',
+        callback_data: 'check_subscription',
+        style: 'success',
+      },
+    ]);
     return kb;
   }
 
@@ -945,6 +987,82 @@ class TelegramBotBridge {
       '⚠️ *عذراً، يجب عليك الانضمام إلى القنوات والمجموعات التالية أولاً لاستخدام البوت!*\n\n' +
       '👇 يرجى الانضمام إلى الروابط أدناه ثم الضغط على زر «تحقق من الاشتراك»:'
     );
+  }
+
+  // ==================== Anti-Bot Human Verification ====================
+  private needsHumanVerification(user: UserRecord): boolean {
+    if (user.telegram_id === ADMIN_ID) return false;
+    if (db.getSetting('human_verification_enabled', '1') !== '1') return false;
+    return user.is_human_verified === false;
+  }
+
+  private generateHumanChallenge(userId: number, pendingSvcId?: number) {
+    const a = crypto.randomInt(2, 10);
+    const b = crypto.randomInt(1, 10);
+    const answer = a + b;
+    const wrongSet = new Set<number>();
+    while (wrongSet.size < 3) {
+      const candidate = Math.max(1, answer + crypto.randomInt(-5, 6));
+      if (candidate !== answer) wrongSet.add(candidate);
+    }
+    const options = [answer, ...Array.from(wrongSet)];
+    for (let i = options.length - 1; i > 0; i -= 1) {
+      const j = crypto.randomInt(0, i + 1);
+      [options[i], options[j]] = [options[j], options[i]];
+    }
+    const token = crypto.randomBytes(4).toString('hex');
+    const existing = this.pendingHumanChallenges.get(userId);
+    const resolvedPendingSvcId = pendingSvcId ?? existing?.pendingSvcId;
+    const challenge = { token, answer, a, b, pendingSvcId: resolvedPendingSvcId };
+    this.pendingHumanChallenges.set(userId, challenge);
+    return { ...challenge, options };
+  }
+
+  private async sendHumanVerificationChallenge(
+    from: TelegramUser,
+    chatId: number,
+    editMessageId?: number,
+    pendingSvcId?: number
+  ): Promise<void> {
+    const challenge = this.generateHumanChallenge(from.id, pendingSvcId);
+    const firstName = (from.first_name || 'عزيزي المستخدم').replace(/[*_`[\]()]/g, '');
+    const text =
+      '🛡️ *التحقق الأمني — أثبت أنك لست روبوت*\n' +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `أهلاً بك يا *${firstName}*! 👋\n` +
+      'كإجراء أمان لحماية البوت للمستخدمين الجدد، يرجى حل المسألة البسيطة التالية:\n\n' +
+      `🔢 *كم ناتج:*  \`${challenge.a} + ${challenge.b} = ؟\`\n\n` +
+      '👇 اضغط على الإجابة الصحيحة أدناه للمتابعة إلى الاشتراك الإجباري وخدمات البوت:';
+
+    const kb: InlineKeyboard = [
+      [
+        {
+          text: `✅ ${challenge.options[0]}`,
+          callback_data: `vh_${challenge.token}_${challenge.options[0]}`,
+          style: 'primary',
+        },
+        {
+          text: `✅ ${challenge.options[1]}`,
+          callback_data: `vh_${challenge.token}_${challenge.options[1]}`,
+          style: 'primary',
+        },
+      ],
+      [
+        {
+          text: `✅ ${challenge.options[2]}`,
+          callback_data: `vh_${challenge.token}_${challenge.options[2]}`,
+          style: 'primary',
+        },
+        {
+          text: `✅ ${challenge.options[3]}`,
+          callback_data: `vh_${challenge.token}_${challenge.options[3]}`,
+          style: 'primary',
+        },
+      ],
+      [{ text: '🔄 تحديث السؤال', callback_data: 'vh_refresh', style: 'success' }],
+    ];
+
+    await this.sendOrEdit(chatId, editMessageId, text, kb, 'Markdown');
   }
 
   // ==================== Keyboards ====================
@@ -962,18 +1080,25 @@ class TelegramBotBridge {
       heroLabel,
       japLabel,
       adminLabel: navAdmin.label,
+      adminStyle: navAdmin.style,
       showAdminButton: navAdmin.is_active,
     });
   }
 
   private getBackMainButtonRow(): InlineKeyboard {
     const nav = db.getDefaultNavButton('back_main');
-    return nav.is_active ? [[{ text: nav.label, callback_data: 'main_menu' }]] : [];
+    if (!nav.is_active) return [];
+    const btn: InlineKeyboardButton = { text: nav.label, callback_data: 'main_menu' };
+    if (nav.style) btn.style = nav.style;
+    return [[btn]];
   }
 
   private getBackCategoriesButtonRow(): InlineKeyboard {
     const nav = db.getDefaultNavButton('back_categories');
-    return nav.is_active ? [[{ text: nav.label, callback_data: 'categories_menu' }]] : [];
+    if (!nav.is_active) return [];
+    const btn: InlineKeyboardButton = { text: nav.label, callback_data: 'categories_menu' };
+    if (nav.style) btn.style = nav.style;
+    return [[btn]];
   }
 
   private getUserCurrency(userOrId?: number | UserRecord | null): CurrencyConfig {
@@ -1012,28 +1137,34 @@ class TelegramBotBridge {
 
   private getAdminDashboardKeyboard(): InlineKeyboard {
     return [
-      [{ text: '🎛️ إدارة أزرار البوت (إضافة / حذف / ربط خدمة)', callback_data: 'adm_manage_buttons' }],
       [
-        { text: '📁 إدارة الأقسام', callback_data: 'adm_manage_cats' },
-        { text: '🏷️ إدارة الخدمات والأسعار', callback_data: 'adm_manage_services' },
+        {
+          text: '🎛️ إدارة أزرار البوت (إضافة / حذف / ربط خدمة)',
+          callback_data: 'adm_manage_buttons',
+          style: 'primary',
+        },
       ],
       [
-        { text: '💳 بيانات طرق الدفع', callback_data: 'adm_manage_payments' },
-        { text: '📝 نصوص ورسائل البوت', callback_data: 'adm_manage_texts' },
+        { text: '📁 إدارة الأقسام', callback_data: 'adm_manage_cats', style: 'primary' },
+        { text: '🏷️ إدارة الخدمات والأسعار', callback_data: 'adm_manage_services', style: 'primary' },
       ],
       [
-        { text: '🔍 استعلام وإدارة مستخدم', callback_data: 'adm_start_lookup_user' },
-        { text: '💰 تعديل رصيد مستخدم', callback_data: 'adm_start_edit_bal' },
+        { text: '💳 بيانات طرق الدفع', callback_data: 'adm_manage_payments', style: 'primary' },
+        { text: '📝 نصوص ورسائل البوت', callback_data: 'adm_manage_texts', style: 'primary' },
       ],
       [
-        { text: '🔌 مزود الأرقام (Hero-SMS)', callback_data: 'adm_herosms_menu' },
-        { text: '🚀 مزود السوشيال (JustAnotherPanel)', callback_data: 'adm_jap_menu' },
+        { text: '🔍 استعلام وإدارة مستخدم', callback_data: 'adm_start_lookup_user', style: 'primary' },
+        { text: '💰 تعديل رصيد مستخدم', callback_data: 'adm_start_edit_bal', style: 'primary' },
       ],
       [
-        { text: '📢 إذاعة عامة (Broadcast)', callback_data: 'adm_start_broadcast' },
-        { text: '🔗 قنوات الاشتراك الإجباري', callback_data: 'adm_manage_channels' },
+        { text: '🔌 مزود الأرقام (Hero-SMS)', callback_data: 'adm_herosms_menu', style: 'primary' },
+        { text: '🚀 مزود السوشيال (JustAnotherPanel)', callback_data: 'adm_jap_menu', style: 'primary' },
       ],
-      [{ text: '🔙 العودة للقائمة الرئيسية', callback_data: 'main_menu' }],
+      [
+        { text: '📢 إذاعة عامة (Broadcast)', callback_data: 'adm_start_broadcast', style: 'success' },
+        { text: '🔗 قنوات الاشتراك الإجباري', callback_data: 'adm_manage_channels', style: 'primary' },
+      ],
+      [{ text: '🔙 العودة للقائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }],
     ];
   }
 
@@ -1082,6 +1213,30 @@ class TelegramBotBridge {
           );
           return;
         }
+        if (resolved.commandName === 'orders' || resolved.commandName === 'myorders') {
+          this.conversations.delete(from.id);
+          const user = db.getOrCreateUser(from.id, from.username || '', from.first_name || 'مستخدم');
+          if (user.is_banned && from.id !== ADMIN_ID) {
+            await this.sendMessage(chatId, '⛔ عذراً، حسابك محظور من استخدام البوت. يرجى التواصل مع الإدارة.');
+            return;
+          }
+          if (this.needsHumanVerification(user)) {
+            await this.sendHumanVerificationChallenge(from, chatId);
+            return;
+          }
+          const { subscribed, missing } = await this.checkUserSubscriptions(from.id);
+          if (!subscribed) {
+            await this.sendMessage(
+              chatId,
+              this.getSubscriptionText(),
+              this.getJoinChannelKeyboard(missing),
+              'Markdown'
+            );
+            return;
+          }
+          await this.renderOrdersScreen(chatId, undefined, user);
+          return;
+        }
         if (resolved.commandName === 'start') {
           this.conversations.delete(from.id);
           const args = resolved.argsText.trim();
@@ -1089,6 +1244,25 @@ class TelegramBotBridge {
             const svcId = Number.parseInt(args.replace('svc_', ''), 10);
             if (Number.isFinite(svcId) && svcId > 0) {
               const user = db.getOrCreateUser(from.id, from.username || '', from.first_name || 'مستخدم');
+              if (user.is_banned && from.id !== ADMIN_ID) {
+                await this.sendMessage(chatId, '⛔ عذراً، حسابك محظور من استخدام البوت. يرجى التواصل مع الإدارة.');
+                return;
+              }
+              if (this.needsHumanVerification(user)) {
+                await this.sendHumanVerificationChallenge(from, chatId, undefined, svcId);
+                return;
+              }
+              const { subscribed, missing } = await this.checkUserSubscriptions(from.id);
+              if (!subscribed) {
+                this.pendingServiceRedirects.set(from.id, svcId);
+                await this.sendMessage(
+                  chatId,
+                  this.getSubscriptionText(),
+                  this.getJoinChannelKeyboard(missing),
+                  'Markdown'
+                );
+                return;
+              }
               await this.renderServiceView(chatId, undefined, user, svcId);
               return;
             }
@@ -1102,6 +1276,11 @@ class TelegramBotBridge {
           return;
         }
 
+        const fallbackUser = db.getOrCreateUser(from.id, from.username || '', from.first_name || 'مستخدم');
+        if (this.needsHumanVerification(fallbackUser)) {
+          await this.sendHumanVerificationChallenge(from, chatId);
+          return;
+        }
         await this.sendMessage(
           chatId,
           `⚠️ الأمر \`/${resolved.commandName}\` غير مسجل.\nأرسل /help لعرض الأوامر المتاحة أو /start للقائمة الرئيسية.`,
@@ -1112,9 +1291,52 @@ class TelegramBotBridge {
       }
     }
 
+    // Direct text triggers for quick order tracking
+    const cleanMsg = text.trim();
+    const cleanLower = cleanMsg.toLowerCase();
+    if (
+      cleanMsg === 'طلباتي' ||
+      cleanMsg === '📦 طلباتي' ||
+      cleanMsg === 'الطلبات' ||
+      cleanMsg === 'سجل طلباتي' ||
+      cleanMsg === 'سجل الطلبات' ||
+      cleanLower === 'my orders' ||
+      cleanLower === 'orders'
+    ) {
+      this.conversations.delete(from.id);
+      const user = db.getOrCreateUser(from.id, from.username || '', from.first_name || 'مستخدم');
+      if (user.is_banned && from.id !== ADMIN_ID) {
+        await this.sendMessage(chatId, '⛔ عذراً، حسابك محظور من استخدام البوت. يرجى التواصل مع الإدارة.');
+        return;
+      }
+      if (this.needsHumanVerification(user)) {
+        await this.sendHumanVerificationChallenge(from, chatId);
+        return;
+      }
+      const { subscribed, missing } = await this.checkUserSubscriptions(from.id);
+      if (!subscribed) {
+        await this.sendMessage(
+          chatId,
+          this.getSubscriptionText(),
+          this.getJoinChannelKeyboard(missing),
+          'Markdown'
+        );
+        return;
+      }
+      await this.renderOrdersScreen(chatId, undefined, user);
+      return;
+    }
+
     // Active multi-step conversation handling
     const state = this.conversations.get(from.id);
     if (!state) return;
+
+    const convUser = db.getUser(from.id);
+    if (convUser && this.needsHumanVerification(convUser)) {
+      this.conversations.delete(from.id);
+      await this.sendHumanVerificationChallenge(from, chatId);
+      return;
+    }
 
     await this.handleConversationStep(msg, from, state);
   }
@@ -1170,6 +1392,11 @@ class TelegramBotBridge {
       return;
     }
 
+    if (this.needsHumanVerification(user)) {
+      await this.sendHumanVerificationChallenge(from, chatId);
+      return;
+    }
+
     const { subscribed, missing } = await this.checkUserSubscriptions(from.id);
     if (!subscribed) {
       await this.sendMessage(
@@ -1192,9 +1419,7 @@ class TelegramBotBridge {
           userName: user.first_name || user.username || 'العميل',
           currency: this.getUserCurrency(user),
         }) || cmd.description;
-      await this.sendMessage(chatId, rendered, [
-        [{ text: '🔙 العودة للقائمة الرئيسية', callback_data: 'main_menu' }],
-      ]);
+      await this.sendMessage(chatId, rendered, this.getBackMainButtonRow());
       return;
     }
 
@@ -1283,7 +1508,10 @@ class TelegramBotBridge {
           '• `/buy wa 187 grizzlysms` (واتساب أمريكا — GrizzlySMS)\n' +
           '• `/buy tg 16 fivesim` (تليجرام بريطانيا — 5sim)\n\n' +
           'أو اختر من أزرار القائمة الرئيسية أدناه:',
-        [[{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu' }]],
+        (() => {
+          const back = this.getBackMainButtonRow();
+          return back.length > 0 ? back : [[{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }]];
+        })(),
         'Markdown'
       );
       return;
@@ -1308,7 +1536,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `⚠️ رصيدك الحالي (${this.fmtMoney(user.balance, user)}) أقل من الحد الأدنى المطلوب للشراء (${this.fmtMoney(unitPrice, user)}).`,
-        [[{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu' }]]
+        [[{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu', style: 'success' }]]
       );
       return;
     }
@@ -1374,12 +1602,14 @@ class TelegramBotBridge {
       {
         text: c.code === current.code ? `✅ ${c.buttonLabel}` : c.buttonLabel,
         callback_data: `set_currency_${c.code}`,
+        style: 'success',
       },
     ]);
     kb.push([
       {
-        text: navBack.is_active ? '⬅️ رجوع' : '⬅️ رجوع',
+        text: '⬅️ رجوع',
         callback_data: 'main_menu',
+        style: navBack.style ?? 'danger',
       },
     ]);
 
@@ -1439,10 +1669,10 @@ class TelegramBotBridge {
       text,
       [
         [
-          { text: '💳 شحن رصيد الآن', callback_data: 'deposit_menu' },
-          { text: '💲 تغيير العملة', callback_data: 'currency_menu' },
+          { text: '💳 شحن رصيد الآن', callback_data: 'deposit_menu', style: 'success' },
+          { text: '💲 تغيير العملة', callback_data: 'currency_menu', style: 'primary' },
         ],
-        [{ text: '📦 سجل طلباتي', callback_data: 'my_orders' }],
+        [{ text: '📦 سجل طلباتي', callback_data: 'my_orders', style: 'success' }],
         ...this.getBackMainButtonRow(),
       ],
       'Markdown'
@@ -1487,7 +1717,7 @@ class TelegramBotBridge {
       msgId,
       text,
       [
-        [{ text: '📲 مشاركة الرابط مع الأصدقاء', url: shareUrl }],
+        [{ text: '📲 مشاركة الرابط مع الأصدقاء', url: shareUrl, style: 'success' }],
         ...this.getBackMainButtonRow(),
       ],
       'Markdown'
@@ -1502,6 +1732,7 @@ class TelegramBotBridge {
     const orders = db.getUserOrders(user.telegram_id, 5);
     const customIntro = this.getBuiltinButtonCustomReply('my_orders', user);
     let text: string = customIntro ? `${customIntro}\n━━━━━━━━━━━━━━━━━━\n` : '';
+    const kb: InlineKeyboard = [];
     if (orders.length === 0) {
       text +=
         '📦 *سجل طلباتك:*\n\nليس لديك أي طلبات سابقة حتى الآن. يمكنك تصفح الخدمات والطلب فوراً!';
@@ -1517,17 +1748,34 @@ class TelegramBotBridge {
         text +=
           `🔹 *طلب #${o.id}* | ${o.service_name}\n` +
           `• الكمية: \`${o.quantity}\` | التكلفة: \`${this.fmtMoney(o.cost, user)}\`\n` +
-          `• الحالة: ${statusMap[o.status] || o.status}\n` +
-          `• الرابط/الهدف: \`${o.target_link}\`\n\n`;
+          `• الحالة: ${statusMap[o.status] || o.status}\n`;
+
+        if ((o.api_type === 'smm' || o.external_order_id) && o.status !== 'cancelled') {
+          const tracking = computeSmmTrackingSummary({
+            quantity: o.quantity,
+            startCount: o.smm_start_count,
+            remains: o.smm_remains,
+            providerStatus: o.smm_provider_status,
+            fallbackOrderStatus: o.status,
+          });
+          if (tracking.deliveredCount !== null) {
+            text +=
+              `• كمية الوصول: \`${tracking.deliveredCount.toLocaleString('en-US')}\` / \`${o.quantity.toLocaleString('en-US')}\` (${tracking.progressPct}%) | المتبقية: \`${tracking.remainsText}\`\n`;
+          }
+          kb.push([
+            {
+              text: `🔍 متابعة الوصول والمتبقي #${o.id}`,
+              callback_data: `check_smm_${o.id}`,
+              style: 'primary',
+            },
+          ]);
+        }
+
+        text += `• الرابط/الهدف: \`${o.target_link}\`\n\n`;
       }
     }
-    await this.sendOrEdit(
-      chatId,
-      msgId,
-      text,
-      this.getBackMainButtonRow(),
-      'Markdown'
-    );
+    kb.push(...this.getBackMainButtonRow());
+    await this.sendOrEdit(chatId, msgId, text, kb, 'Markdown');
   }
 
   private async renderSupportScreen(chatId: number, msgId: number | undefined): Promise<void> {
@@ -1543,7 +1791,7 @@ class TelegramBotBridge {
       msgId,
       text,
       [
-        [{ text: '💬 مراسلة المشرف الآن', url: `tg://user?id=${ADMIN_ID}` }],
+        [{ text: '💬 مراسلة المشرف الآن', url: `tg://user?id=${ADMIN_ID}`, style: 'primary' }],
         ...this.getBackMainButtonRow(),
       ],
       'Markdown'
@@ -1559,7 +1807,7 @@ class TelegramBotBridge {
       );
     const methods = db.getPaymentMethods();
     const kb: InlineKeyboard = Object.entries(methods).map(([k, v]) => [
-      { text: `💵 ${v.title}`, callback_data: `dep_method_${k}` },
+      { text: `💵 ${v.title}`, callback_data: `dep_method_${k}`, style: 'success' },
     ]);
     kb.push(...this.getBackMainButtonRow());
     await this.sendOrEdit(chatId, msgId, text, kb, 'Markdown');
@@ -1609,22 +1857,24 @@ class TelegramBotBridge {
       );
 
     const kb: InlineKeyboard = [];
-    const providerRow: Array<{ text: string; callback_data: string }> = [];
-    if (showHero) providerRow.push({ text: heroLabel, callback_data: 'herosms_apps_p_0' });
-    if (showJap) providerRow.push({ text: japLabel, callback_data: 'jap_cats_p_0' });
+    const providerRow: InlineKeyboardButton[] = [];
+    if (showHero) providerRow.push({ text: heroLabel, callback_data: 'herosms_apps_p_0', style: 'success' });
+    if (showJap) providerRow.push({ text: japLabel, callback_data: 'jap_cats_p_0', style: 'success' });
     if (providerRow.length > 0) kb.push(providerRow);
 
-    const extraSmsRow: Array<{ text: string; callback_data: string }> = [];
+    const extraSmsRow: InlineKeyboardButton[] = [];
     if (!grizzlyBtn || grizzlyBtn.is_active) {
       extraSmsRow.push({
         text: grizzlyBtn?.label?.trim() || '🐻 برمجيات Grizzly SMS',
         callback_data: 'mp_sms_grizzlysms_p_0',
+        style: 'success',
       });
     }
     if (!poolBtn || poolBtn.is_active) {
       extraSmsRow.push({
         text: poolBtn?.label?.trim() || '🛡️ برمجيات SMSPool',
         callback_data: 'mp_sms_smspool_p_0',
+        style: 'success',
       });
     }
     if (extraSmsRow.length > 0) kb.push(extraSmsRow);
@@ -1634,12 +1884,13 @@ class TelegramBotBridge {
         {
           text: kingsBtn?.label?.trim() || '👑 جميع خدمات SMMKings',
           callback_data: 'mp_smm_smmkings_cats_p_0',
+          style: 'success',
         },
       ]);
     }
 
     kb.push(
-      ...categories.map((c) => [{ text: `${c.icon} ${c.name}`, callback_data: `cat_${c.id}` }]),
+      ...categories.map((c) => [{ text: `${c.icon} ${c.name}`, callback_data: `cat_${c.id}`, style: 'success' as const }]),
       ...this.getBackMainButtonRow()
     );
 
@@ -1676,16 +1927,16 @@ class TelegramBotBridge {
       text,
       [
         [
-          { text: '🐻 برمجيات Grizzly SMS', callback_data: 'mp_sms_grizzlysms_p_0' },
-          { text: '🛡️ برمجيات SMSPool', callback_data: 'mp_sms_smspool_p_0' },
+          { text: '🐻 برمجيات Grizzly SMS', callback_data: 'mp_sms_grizzlysms_p_0', style: 'success' },
+          { text: '🛡️ برمجيات SMSPool', callback_data: 'mp_sms_smspool_p_0', style: 'success' },
         ],
         [
-          { text: '👑 جميع خدمات SMMKings', callback_data: 'mp_smm_smmkings_cats_p_0' },
-          { text: '🌐 برمجيات 5sim', callback_data: 'mp_sms_fivesim_p_0' },
+          { text: '👑 جميع خدمات SMMKings', callback_data: 'mp_smm_smmkings_cats_p_0', style: 'success' },
+          { text: '🌐 برمجيات 5sim', callback_data: 'mp_sms_fivesim_p_0', style: 'success' },
         ],
         [
-          { text: '📱 برمجيات Hero-SMS', callback_data: 'herosms_apps_p_0' },
-          { text: '🚀 خدمات JAP', callback_data: 'jap_cats_p_0' },
+          { text: '📱 برمجيات Hero-SMS', callback_data: 'herosms_apps_p_0', style: 'success' },
+          { text: '🚀 خدمات JAP', callback_data: 'jap_cats_p_0', style: 'success' },
         ],
         ...this.getBackMainButtonRow(),
       ],
@@ -1734,6 +1985,7 @@ class TelegramBotBridge {
       {
         text: `${s.name}${s.provider_name ? ` [${s.provider_name}]` : ''} — ${this.fmtMoney(s.price, user)}`,
         callback_data: `svc_${s.id}`,
+        style: 'success',
       },
     ]);
     kb.push(...this.getBackCategoriesButtonRow());
@@ -1826,16 +2078,17 @@ class TelegramBotBridge {
         `💲 السعر: ${formatCurrencyAmount(svc.price, activeCurrency)} | 💳 رصيدك: ${formatCurrencyAmount(user.balance, activeCurrency)}\n\n`;
       if (user.balance < svc.price) {
         text += '⚠️ تنبيه: رصيدك الحالي أقل من سعر هذه الخدمة. يرجى شحن الرصيد أولاً.';
-        kb.push([{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu' }]);
+        kb.push([{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu', style: 'success' }]);
       } else {
         text += 'اضغط على «✅ تأكيد الشراء» للمتابعة.';
-        kb.push([{ text: '✅ تأكيد الشراء', callback_data: `order_start_${svc.id}` }]);
+        kb.push([{ text: '✅ تأكيد الشراء', callback_data: `order_start_${svc.id}`, style: 'success' }]);
       }
       if (parentSubmenuBtn && parentSubmenuBtn.is_active) {
         kb.push([
           {
             text: `⬅️ رجوع إلى ${parentSubmenuBtn.label.slice(0, 28)}`,
             callback_data: `submenu_btn_${parentSubmenuBtn.id}`,
+            style: 'danger',
           },
         ]);
       }
@@ -1861,16 +2114,17 @@ class TelegramBotBridge {
 
     if (user.balance < svc.price) {
       text += '⚠️ *تنبيه:* رصيدك الحالي أقل من سعر هذه الخدمة. يرجى شحن الرصيد أولاً.';
-      kb.push([{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu' }]);
+      kb.push([{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu', style: 'success' }]);
     } else {
       text += 'اضغط على «تأكيد وطلب الخدمة» للمتابعة.';
-      kb.push([{ text: '⚡ تأكيد وطلب الخدمة الآن', callback_data: `order_start_${svc.id}` }]);
+      kb.push([{ text: '⚡ تأكيد وطلب الخدمة الآن', callback_data: `order_start_${svc.id}`, style: 'success' }]);
     }
     if (parentSubmenuBtn && parentSubmenuBtn.is_active) {
       kb.push([
         {
           text: `⬅️ رجوع إلى ${parentSubmenuBtn.label.slice(0, 28)}`,
           callback_data: `submenu_btn_${parentSubmenuBtn.id}`,
+          style: 'danger',
         },
       ]);
     }
@@ -1893,8 +2147,12 @@ class TelegramBotBridge {
 
     if (dbUser.is_banned && from.id !== ADMIN_ID) {
       const bannedText = '⛔ عذراً، حسابك محظور من استخدام البوت. يرجى التواصل مع الإدارة.';
-      if (editMessageId) await this.editMessage(chatId, editMessageId, bannedText);
-      else await this.sendMessage(chatId, bannedText);
+      await this.sendOrEdit(chatId, editMessageId, bannedText);
+      return;
+    }
+
+    if (this.needsHumanVerification(dbUser)) {
+      await this.sendHumanVerificationChallenge(from, chatId, editMessageId);
       return;
     }
 
@@ -1902,8 +2160,7 @@ class TelegramBotBridge {
     if (!subscribed) {
       const subText = this.getSubscriptionText();
       const subKb = this.getJoinChannelKeyboard(missing);
-      if (editMessageId) await this.editMessage(chatId, editMessageId, subText, subKb, 'Markdown');
-      else await this.sendMessage(chatId, subText, subKb, 'Markdown');
+      await this.sendOrEdit(chatId, editMessageId, subText, subKb, 'Markdown');
       return;
     }
 
@@ -1912,18 +2169,17 @@ class TelegramBotBridge {
     const balFormatted = formatCurrencyAmount(dbUser.balance, activeCurrency);
     const balNumeric = formatCurrencyNumericValue(dbUser.balance, activeCurrency);
     const customWelcome = db.getSetting('welcome_text', '').trim();
+    const levelLabel = from.id === ADMIN_ID ? 'المشرف العام 👑' : 'عادي 🔰';
     const defaultWelcome =
-      `👋 *أهلاً بك يا ${dbUser.first_name} في بوت خدمات نمبر برو!* 🌟\n\n` +
-      `🆔 *معرّف حسابك الخاص في البوت (ID):* \`${dbUser.account_id}\`\n` +
-      `💰 *رصيدك المتوفر:* \`${balFormatted}\`\n` +
-      `💲 *العملة المختارة:* ${activeCurrency.name}\n\n` +
-      'المنصة الأولى المتكاملة لشراء وتفعيل:\n' +
-      '• 📱 أرقام واتساب وتليجرام للتفعيل الفوري (SMS OTP)\n' +
-      '• ✈️ حسابات تليجرام قديمة وجاهزة (Session / Tdata)\n' +
-      '• 🚀 خدمات السوشيال ميديا (متابعين، لايكات، مشاهدات)\n' +
-      '• 🎮 شحن شدات الألعاب بأسعار منافسة وتنفيذ فوري\n\n' +
+      `👋 *أهلاً بك يا ${dbUser.first_name}!* 🌟\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `💰 *الرصيد المتوفر:* \`${balFormatted}\`\n` +
+      `🆔 *معرّف الحساب:* \`${dbUser.account_id}\`\n` +
+      `🎚️ *المستوى:* ${levelLabel}\n` +
+      `💲 *العملة:* ${activeCurrency.name}\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
       (kb.length > 0
-        ? 'اختر من القائمة أدناه للبدء:'
+        ? '👇 يمكنك التحكم بالبوت عبر الأزرار في الأسفل:'
         : '⚙️ جاري إعداد أزرار وخدمات البوت من لوحة التحكم...');
 
     const welcomeText = customWelcome
@@ -1938,8 +2194,7 @@ class TelegramBotBridge {
           .replaceAll('{tg_id}', String(dbUser.telegram_id))
       : defaultWelcome;
 
-    if (editMessageId) await this.editMessage(chatId, editMessageId, welcomeText, kb, 'Markdown');
-    else await this.sendMessage(chatId, welcomeText, kb, 'Markdown');
+    await this.sendOrEdit(chatId, editMessageId, welcomeText, kb, 'Markdown');
   }
 
   private async showAdminDashboard(chatId: number, editMessageId?: number): Promise<void> {
@@ -1973,10 +2228,88 @@ class TelegramBotBridge {
 
     const user = db.getOrCreateUser(from.id, from.username || '', from.first_name || 'مستخدم');
 
+    if (user.is_banned && from.id !== ADMIN_ID) {
+      await this.answerCallback(cq.id, '⛔ حسابك محظور من استخدام البوت.', true);
+      return;
+    }
+
+    // Human verification buttons (must run before verification lock)
+    if (data === 'vh_refresh') {
+      if (!this.needsHumanVerification(user)) {
+        await this.answerCallback(cq.id, '✅ حسابك متحقق منه مسبقاً.');
+        await this.showMainMenu(from, chatId, msgId);
+        return;
+      }
+      await this.answerCallback(cq.id, '🔄 تم تحديث سؤال التحقق.');
+      await this.sendHumanVerificationChallenge(from, chatId, msgId);
+      return;
+    }
+
+    if (data.startsWith('vh_')) {
+      if (!this.needsHumanVerification(user)) {
+        await this.answerCallback(cq.id, '✅ حسابك متحقق منه مسبقاً!');
+        await this.showMainMenu(from, chatId, msgId);
+        return;
+      }
+      const parts = data.split('_');
+      const token = parts[1];
+      const chosen = Number.parseInt(parts[2] ?? '', 10);
+      const challenge = this.pendingHumanChallenges.get(from.id);
+      if (!challenge || challenge.token !== token || !Number.isFinite(chosen)) {
+        await this.answerCallback(cq.id, '⚠️ انتهت صلاحية السؤال، تم إنشاء سؤال جديد.', true);
+        await this.sendHumanVerificationChallenge(from, chatId, msgId);
+        return;
+      }
+      if (chosen !== challenge.answer) {
+        await this.answerCallback(cq.id, '❌ إجابة خاطئة! حاول مرة أخرى في السؤال الجديد.', true);
+        await this.sendHumanVerificationChallenge(from, chatId, msgId, challenge.pendingSvcId);
+        return;
+      }
+
+      const pendingSvcId = challenge.pendingSvcId;
+      this.pendingHumanChallenges.delete(from.id);
+      const verifiedUser = db.setUserHumanVerified(from.id, true) ?? user;
+      await this.answerCallback(cq.id, '✅ تم التحقق بنجاح! أهلاً بك في البوت.', true);
+
+      const { subscribed, missing } = await this.checkUserSubscriptions(from.id, true);
+      if (!subscribed) {
+        if (pendingSvcId) {
+          this.pendingServiceRedirects.set(from.id, pendingSvcId);
+        }
+        await this.editMessage(
+          chatId,
+          msgId,
+          '✅ *تم التحقق أنك لست روبوت بنجاح!*\n━━━━━━━━━━━━━━━━━━\n' + this.getSubscriptionText(),
+          this.getJoinChannelKeyboard(missing),
+          'Markdown'
+        );
+        return;
+      }
+      if (pendingSvcId) {
+        await this.renderServiceView(chatId, msgId, verifiedUser, pendingSvcId);
+        return;
+      }
+      await this.showMainMenu(from, chatId, msgId);
+      return;
+    }
+
+    if (this.needsHumanVerification(user)) {
+      await this.answerCallback(cq.id, '🛡️ يرجى إكمال التحقق أنك لست روبوت أولاً.', true);
+      await this.sendHumanVerificationChallenge(from, chatId, msgId);
+      return;
+    }
+
     // Subscription verification button
     if (data === 'check_subscription') {
       const { subscribed, missing } = await this.checkUserSubscriptions(from.id, true);
       if (subscribed) {
+        const pendingSvcId = this.pendingServiceRedirects.get(from.id);
+        this.pendingServiceRedirects.delete(from.id);
+        if (pendingSvcId) {
+          await this.answerCallback(cq.id, 'تم التحقق بنجاح! جاري فتح الخدمة...', true);
+          await this.renderServiceView(chatId, msgId, user, pendingSvcId);
+          return;
+        }
         await this.answerCallback(cq.id, 'تم التحقق بنجاح! مرحباً بك.', true);
         await this.showMainMenu(from, chatId, msgId);
       } else {
@@ -1996,16 +2329,30 @@ class TelegramBotBridge {
       return;
     }
 
-    if (user.is_banned && from.id !== ADMIN_ID) {
-      await this.answerCallback(cq.id, '⛔ حسابك محظور من استخدام البوت.', true);
-      return;
-    }
-
     // ---- User Navigation ----
-    if (data === 'main_menu') {
+    if (data === 'main_menu' || data === 'nav_main') {
       this.conversations.delete(from.id);
       await this.answerCallback(cq.id);
       await this.showMainMenu(from, chatId, msgId);
+      return;
+    }
+
+    if (data === 'cancel_conv') {
+      this.conversations.delete(from.id);
+      await this.answerCallback(cq.id, 'تم إلغاء العملية والعودة للقائمة.');
+      await this.showMainMenu(from, chatId, msgId);
+      return;
+    }
+
+    if (data.startsWith('cancel_conv_svc_')) {
+      this.conversations.delete(from.id);
+      const svcId = Number.parseInt(data.replace('cancel_conv_svc_', ''), 10);
+      await this.answerCallback(cq.id, 'تم إلغاء العملية.');
+      if (Number.isFinite(svcId) && svcId > 0) {
+        await this.renderServiceView(chatId, msgId, user, svcId);
+      } else {
+        await this.showMainMenu(from, chatId, msgId);
+      }
       return;
     }
 
@@ -2081,8 +2428,8 @@ class TelegramBotBridge {
         msgId,
         text,
         [
-          [{ text: '📸 إرسال إشعار التحويل الآن', callback_data: `start_submit_receipt_${key}` }],
-          [{ text: '🔙 اختيار طريقة دفع أخرى', callback_data: 'deposit_menu' }],
+          [{ text: '📸 إرسال إشعار التحويل الآن', callback_data: `start_submit_receipt_${key}`, style: 'success' }],
+          [{ text: '🔙 اختيار طريقة دفع أخرى', callback_data: 'deposit_menu', style: 'danger' }],
         ],
         'Markdown'
       );
@@ -2093,12 +2440,13 @@ class TelegramBotBridge {
       await this.answerCallback(cq.id);
       const methodKey = data.replace('start_submit_receipt_', '');
       this.conversations.set(from.id, { type: 'deposit_receipt', methodKey });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
+        msgId,
         '📸 *يرجى الآن إرسال صورة الإيصال (Screenshot):*\n\n' +
           'يمكنك كتابة المبلغ المحول في وصف الصورة (Caption) أو إرسال الصورة مباشرة وسيقوم المشرف بمطابقتها وإيداع الرصيد فوراً.\n\n' +
-          '⚠️ لإلغاء العملية في أي وقت أرسل /cancel',
-        undefined,
+          '💡 أو اضغط على زر الإلغاء أدناه للعودة:',
+        [[{ text: '❌ إلغاء والرجوع لطرق الدفع', callback_data: 'deposit_menu', style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -2152,6 +2500,7 @@ class TelegramBotBridge {
         japLabel,
         backLabel: '⬅️ رجوع',
         mainMenuLabel: navBack.label,
+        backStyle: navBack.style,
       });
 
       await this.editMessage(
@@ -2180,6 +2529,7 @@ class TelegramBotBridge {
           currency: this.getUserCurrency(user),
         }) || btn.target_value;
       const children = db.getBotButtonsByParent(btn.id, false);
+      const navBack = db.getDefaultNavButton('back_main');
       const keyboard =
         children.length > 0
           ? buildTelegramSubmenuKeyboard(db.getBotButtons(false), btn, {
@@ -2189,9 +2539,10 @@ class TelegramBotBridge {
               heroLabel: db.getSetting('herosms_section_label', '📱 جميع برمجيات Hero-SMS'),
               japLabel: db.getSetting('jap_section_label', '🚀 جميع خدمات JAP'),
               backLabel: '⬅️ رجوع',
-              mainMenuLabel: db.getDefaultNavButton('back_main').label,
+              mainMenuLabel: navBack.label,
+              backStyle: navBack.style,
             })
-          : [[{ text: '🔙 العودة للقائمة الرئيسية', callback_data: 'main_menu' }]];
+          : this.getBackMainButtonRow();
       await this.editMessage(
         chatId,
         msgId,
@@ -2235,10 +2586,11 @@ class TelegramBotBridge {
       }
       await this.answerCallback(cq.id);
       this.conversations.set(from.id, { type: 'mp_sms_search', providerId: provDef.id });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `🔍 *البحث في جميع برمجيات ${provDef.name}:*\nأرسل اسم البرنامج بالعربي أو الإنجليزي (مثلاً: واتساب، تليجرام، Google، OpenAI، Uber، PayPal)\n\nللإلغاء أرسل /cancel`,
-        undefined,
+        msgId,
+        `🔍 *البحث في جميع برمجيات ${provDef.name}:*\nأرسل اسم البرنامج بالعربي أو الإنجليزي (مثلاً: واتساب، تليجرام، Google، OpenAI، Uber، PayPal)`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `mp_sms_${provDef.id}_p_0`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -2293,10 +2645,11 @@ class TelegramBotBridge {
       }
       await this.answerCallback(cq.id);
       this.conversations.set(from.id, { type: 'mp_smm_search', providerId: provDef.id });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `🔍 *البحث في جميع خدمات ${provDef.name}:*\nأرسل كلمة البحث أو رقم الخدمة (مثلاً: Instagram Followers أو TikTok Views أو YouTube أو 7677)\n\nللإلغاء أرسل /cancel`,
-        undefined,
+        msgId,
+        `🔍 *البحث في جميع خدمات ${provDef.name}:*\nأرسل كلمة البحث أو رقم الخدمة (مثلاً: Instagram Followers أو TikTok Views أو YouTube أو 7677)`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `mp_smm_${provDef.id}_cats_p_0`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -2340,7 +2693,7 @@ class TelegramBotBridge {
       const catalog = await fetchProviderFullCatalog(provDef.id, false);
       const svc = catalog.items.find((s) => s.id === svcId);
       if (!svc) {
-        await this.sendMessage(chatId, `⚠️ تعذر العثور على هذه الخدمة في ${provDef.name}.`);
+        await this.sendOrEdit(chatId, msgId, `⚠️ تعذر العثور على هذه الخدمة في ${provDef.name}.`, this.getBackMainButtonRow());
         return;
       }
       this.conversations.set(from.id, {
@@ -2348,14 +2701,15 @@ class TelegramBotBridge {
         providerId: provDef.id,
         serviceId: svc.id,
       });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
+        msgId,
         `👑 *طلب خدمة ${provDef.name} #${svc.id}*\n` +
           `🏷️ ${svc.name}\n` +
           `💵 السعر لكل 1000: \`${this.fmtMoney(svc.sellPrice, user)}\`\n` +
           `📊 الحد: من \`${svc.min ?? 10}\` إلى \`${svc.max ?? 100000}\`\n\n` +
-          '🎯 *أرسل الآن الرابط أو المعرف المستهدف:*\n⚠️ للإلغاء أرسل /cancel',
-        undefined,
+          '🎯 *أرسل الآن الرابط أو المعرف المستهدف:*',
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `mp_smm_v_${provDef.id}|${svc.id}`.slice(0, 64), style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -2394,10 +2748,11 @@ class TelegramBotBridge {
       }
       await this.answerCallback(cq.id);
       this.conversations.set(from.id, { type: 'herosms_search' });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        '🔍 *البحث في جميع برمجيات Hero-SMS:*\nأرسل اسم البرنامج بالعربي أو الإنجليزي (مثلاً: واتساب، تليجرام، OpenAI، Uber، PayPal)\n\nللإلغاء أرسل /cancel',
-        undefined,
+        msgId,
+        '🔍 *البحث في جميع برمجيات Hero-SMS:*\nأرسل اسم البرنامج بالعربي أو الإنجليزي (مثلاً: واتساب، تليجرام، OpenAI، Uber، PayPal)',
+        [[{ text: '❌ إلغاء والرجوع', callback_data: 'herosms_apps_p_0', style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -2448,10 +2803,11 @@ class TelegramBotBridge {
       }
       await this.answerCallback(cq.id);
       this.conversations.set(from.id, { type: 'jap_search' });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        '🔍 *البحث في جميع خدمات JustAnotherPanel:*\nأرسل كلمة البحث أو رقم الخدمة (مثلاً: Instagram Followers أو TikTok Views أو 1234)\n\nللإلغاء أرسل /cancel',
-        undefined,
+        msgId,
+        '🔍 *البحث في جميع خدمات JustAnotherPanel:*\nأرسل كلمة البحث أو رقم الخدمة (مثلاً: Instagram Followers أو TikTok Views أو 1234)',
+        [[{ text: '❌ إلغاء والرجوع', callback_data: 'jap_cats_p_0', style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -2479,25 +2835,26 @@ class TelegramBotBridge {
       const japServiceId = data.replace('jap_order_start_', '').trim();
       const svc = await smmClient.getServiceById(japServiceId);
       if (!svc) {
-        await this.sendMessage(chatId, '⚠️ تعذر العثور على هذه الخدمة في JustAnotherPanel.');
+        await this.sendOrEdit(chatId, msgId, '⚠️ تعذر العثور على هذه الخدمة في JustAnotherPanel.', this.getBackMainButtonRow());
         return;
       }
       this.conversations.set(from.id, { type: 'jap_order_link', japServiceId: svc.service });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
+        msgId,
         `🚀 *طلب خدمة JAP #${svc.service}*\n` +
           `🏷️ ${svc.name}\n` +
           `💵 السعر لكل 1000: \`${this.fmtMoney(svc.sellRate, user)}\`\n` +
           `📊 الحد: من \`${svc.min}\` إلى \`${svc.max}\`\n\n` +
-          '🎯 *أرسل الآن الرابط أو المعرف المستهدف:*\n⚠️ للإلغاء أرسل /cancel',
-        undefined,
+          '🎯 *أرسل الآن الرابط أو المعرف المستهدف:*',
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `jap_svc_${svc.service}`, style: 'danger' }]],
         'Markdown'
       );
       return;
     }
 
     if (data.startsWith('check_smm_')) {
-      await this.answerCallback(cq.id);
+      await this.answerCallback(cq.id, '🔄 جاري فحص حالة الطلب...');
       const orderId = Number.parseInt(data.replace('check_smm_', ''), 10);
       const order = db.getOrderById(orderId);
       if (!order || !order.external_order_id) {
@@ -2515,16 +2872,53 @@ class TelegramBotBridge {
         await this.sendMessage(chatId, `⚠️ ${statusRes.error || 'تعذر فحص حالة الطلب.'}`);
         return;
       }
-      const remote = (statusRes.status || '').toLowerCase();
-      if (remote.includes('complete')) db.updateOrderStatus(order.id, 'completed');
-      else if (remote.includes('cancel')) db.updateOrderStatus(order.id, 'cancelled');
-      await this.sendMessage(
+      const summary = computeSmmTrackingSummary({
+        quantity: order.quantity,
+        startCount: statusRes.startCount,
+        remains: statusRes.remains,
+        providerStatus: statusRes.status,
+        fallbackOrderStatus: order.status,
+      });
+      db.updateOrderSmmTracking(order.id, {
+        startCount:
+          statusRes.startCount ??
+          (summary.startCountNum !== null ? String(summary.startCountNum) : null),
+        remains:
+          summary.remainsCount !== null
+            ? String(summary.remainsCount)
+            : (statusRes.remains ?? null),
+        delivered: summary.deliveredCount,
+        progressPct: summary.progressPct,
+        providerStatus: statusRes.status || summary.statusLabelAr,
+        mappedStatus: summary.mappedOrderStatus,
+      });
+      const deliveredLine =
+        summary.deliveredCount !== null
+          ? `✅ *كمية الوصول:* \`${summary.deliveredCount.toLocaleString('en-US')}\` / \`${order.quantity.toLocaleString('en-US')}\` (${summary.progressPct}%)\n` +
+            `📊 *نسبة التنفيذ:* ${buildTelegramProgressBar(summary.progressPct)}\n`
+          : `📊 *الكمية المطلوبة:* \`${order.quantity.toLocaleString('en-US')}\`\n`;
+      const currentLine =
+        summary.currentCount !== null
+          ? `📈 *العدد الحالي المتوقع:* \`${summary.currentCount.toLocaleString('en-US')}\`\n`
+          : '';
+      await this.sendOrEdit(
         chatId,
+        msgId,
         `🔄 *تحديث حالة طلب ${providerName} #${order.external_order_id}:*\n` +
-          `📌 الحالة: \`${statusRes.status || 'غير معروفة'}\`\n` +
-          `📉 المتبقي: \`${statusRes.remains ?? '-'}\`\n` +
-          `🎯 عدد البداية: \`${statusRes.startCount ?? '-'}\``,
-        undefined,
+          '━━━━━━━━━━━━━━━━━━\n' +
+          `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
+          `📌 *الحالة:* ${summary.statusLabelAr} (\`${statusRes.status || 'غير معروفة'}\`)\n` +
+          deliveredLine +
+          `📉 *الكمية المتبقية:* \`${statusRes.remains ?? summary.remainsText}\`\n` +
+          `🎯 *عدد البداية:* \`${statusRes.startCount ?? summary.startCountText}\`\n` +
+          currentLine,
+        [
+          [{ text: '🔄 إعادة فحص الوصول والمتبقي الآن', callback_data: `check_smm_${order.id}`, style: 'primary' }],
+          [
+            { text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' },
+            { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
+          ],
+        ],
         'Markdown'
       );
       return;
@@ -2655,10 +3049,11 @@ class TelegramBotBridge {
       }
 
       this.conversations.set(from.id, { type: 'order_link', serviceId: svc.id });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `📝 *إتمام طلب: ${svc.name}*\n━━━━━━━━━━━━━━━━━━\nأرسل الآن *الرابط* أو *المعرف* أو *الـ ID* المستهدف لتنفيذ الخدمة عليه:\n\n⚠️ لإلغاء الطلب أرسل /cancel`,
-        undefined,
+        msgId,
+        `📝 *إتمام طلب: ${svc.name}*\n━━━━━━━━━━━━━━━━━━\nأرسل الآن *الرابط* أو *المعرف* أو *الـ ID* المستهدف لتنفيذ الخدمة عليه:`,
+        [[{ text: '❌ إلغاء والرجوع للخدمة', callback_data: `cancel_conv_svc_${svc.id}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -2811,7 +3206,10 @@ class TelegramBotBridge {
           chatId,
           msgId,
           `⚠️ *تم إلغاء الرقم القديم واسترداد كامل الرصيد (#${orderId})*\n━━━━━━━━━━━━━━━━━━\n${result.error || 'لا تتوفر أرقام بديلة حالياً.'}\n\n💰 *المبلغ المسترد:* \`${this.fmtMoney(result.refundedAmount ?? 0, user)}\`\n💵 *رصيدك الحالي:* \`${this.fmtMoney(result.newBalance ?? 0, user)}\``,
-          [[{ text: '📱 تصفح برمجيات الأرقام', callback_data: 'all_api_providers' }]],
+          [
+            [{ text: '📱 تصفح برمجيات الأرقام', callback_data: 'all_api_providers', style: 'success' }],
+            ...this.getBackMainButtonRow(),
+          ],
           'Markdown'
         );
         return;
@@ -2852,7 +3250,10 @@ class TelegramBotBridge {
             `💵 *رصيد محفظتك الحالي:* \`${this.fmtMoney(result.newBalance ?? 0, user)}\`\n` +
             `🏦 *رسوم الإلغاء:* \`${this.fmtMoney(0, user)}\`` +
             bgNote,
-          [[{ text: '📱 شراء رقم جديد', callback_data: 'all_api_providers' }]],
+          [
+            [{ text: '📱 شراء رقم جديد', callback_data: 'all_api_providers', style: 'success' }],
+            ...this.getBackMainButtonRow(),
+          ],
           'Markdown'
         );
         return;
@@ -2972,10 +3373,11 @@ class TelegramBotBridge {
       await this.answerCallback(cq.id);
       this.pendingNewButtonLabel.delete(from.id);
       this.conversations.set(from.id, { type: 'adm_add_btn_label' });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        '➕ *إضافة زر جديد للقائمة الرئيسية (خطوة 1 من 2):*\n\n✏️ أرسل الآن *اسم الزر الجديد* كما تريد أن يظهر للمستخدمين (يمكنك إضافة إيموجي، مثال: `🔥 واتساب أمريكي فوري`)\n\nللإلغاء أرسل /cancel',
-        undefined,
+        msgId,
+        '➕ *إضافة زر جديد للقائمة الرئيسية (خطوة 1 من 2):*\n\n✏️ أرسل الآن *اسم الزر الجديد* كما تريد أن يظهر للمستخدمين (يمكنك إضافة إيموجي، مثال: `🔥 واتساب أمريكي فوري`)',
+        [[{ text: '❌ إلغاء والرجوع', callback_data: 'cancel_conv', style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3022,9 +3424,9 @@ class TelegramBotBridge {
       await this.answerCallback(cq.id);
       const cats = db.getAllCategoriesAdmin();
       const kb: InlineKeyboard = cats.map((c) => [
-        { text: `${c.icon} ${c.name}`, callback_data: `adm_addbtn_bind_cat_${c.id}` },
+        { text: `${c.icon} ${c.name}`, callback_data: `adm_addbtn_bind_cat_${c.id}`, style: 'success' as const },
       ]);
-      kb.push([{ text: '🔙 إلغاء والعودة لإدارة الأزرار', callback_data: 'adm_manage_buttons' }]);
+      kb.push([{ text: '🔙 إلغاء والعودة لإدارة الأزرار', callback_data: 'adm_manage_buttons', style: 'danger' }]);
       await this.editMessage(
         chatId,
         msgId,
@@ -3063,9 +3465,9 @@ class TelegramBotBridge {
       }
       await this.answerCallback(cq.id);
       const kb: InlineKeyboard = PROVIDER_REGISTRY.map((p) => [
-        { text: `${p.category === 'sms' ? '📱' : '🚀'} ${p.name}`, callback_data: `adm_addbtn_bind_prov_${p.id}` },
+        { text: `${p.category === 'sms' ? '📱' : '🚀'} ${p.name}`, callback_data: `adm_addbtn_bind_prov_${p.id}`, style: 'success' as const },
       ]);
-      kb.push([{ text: '🔙 إلغاء والعودة لإدارة الأزرار', callback_data: 'adm_manage_buttons' }]);
+      kb.push([{ text: '🔙 إلغاء والعودة لإدارة الأزرار', callback_data: 'adm_manage_buttons', style: 'danger' }]);
       await this.editMessage(
         chatId,
         msgId,
@@ -3104,10 +3506,11 @@ class TelegramBotBridge {
       }
       await this.answerCallback(cq.id);
       this.conversations.set(from.id, { type: 'adm_add_btn_text', label });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `📝 *أرسل النص الذي سيظهر للمستخدم عند الضغط على الزر (${label}):*\n\nللإلغاء أرسل /cancel`,
-        undefined,
+        msgId,
+        `📝 *أرسل النص الذي سيظهر للمستخدم عند الضغط على الزر (${label}):*`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: 'cancel_conv', style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3121,10 +3524,11 @@ class TelegramBotBridge {
       }
       await this.answerCallback(cq.id);
       this.conversations.set(from.id, { type: 'adm_add_btn_url', label });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `🔗 *أرسل الرابط الخارجي للزر (${label}):*\nيجب أن يبدأ بـ \`https://\` (مثال: \`https://t.me/numberservicbot\`)\n\nللإلغاء أرسل /cancel`,
-        undefined,
+        msgId,
+        `🔗 *أرسل الرابط الخارجي للزر (${label}):*\nيجب أن يبدأ بـ \`https://\` (مثال: \`https://t.me/numberservicbot\`)`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: 'cancel_conv', style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3180,10 +3584,11 @@ class TelegramBotBridge {
       const btn = db.getBotButtonById(btnId);
       if (!btn) return;
       this.conversations.set(from.id, { type: 'adm_btn_rename', btnId });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `✏️ *تغيير اسم الزر:*\nالاسم الحالي: ${btn.label}\n\nأرسل الاسم الجديد الآن (أو /cancel للإلغاء):`,
-        undefined,
+        msgId,
+        `✏️ *تغيير اسم الزر:*\nالاسم الحالي: ${btn.label}\n\nأرسل الاسم الجديد الآن:`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `adm_btn_opts_${btnId}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3258,10 +3663,11 @@ class TelegramBotBridge {
       await this.answerCallback(cq.id);
       this.conversations.set(from.id, { type: 'adm_cats_menu_text' });
       const current = db.getSetting('categories_menu_text', '');
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `📝 *تعديل نص قائمة الأقسام الرئيسية:*\n\nالنص الحالي:\n${current}\n\nأرسل النص الجديد الآن (أو /cancel للإلغاء):`,
-        undefined,
+        msgId,
+        `📝 *تعديل نص قائمة الأقسام الرئيسية:*\n\nالنص الحالي:\n${current}\n\nأرسل النص الجديد الآن:`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: 'adm_manage_cats', style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3293,10 +3699,11 @@ class TelegramBotBridge {
       const sec = data === 'adm_edit_psec_label_herosms' ? 'herosms' : 'jap';
       const key = sec === 'herosms' ? 'herosms_section_label' : 'jap_section_label';
       this.conversations.set(from.id, { type: 'adm_edit_psec_label', section: sec });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `✏️ *تعديل اسم زر القسم:*\nالاسم الحالي: ${db.getSetting(key, '')}\n\nأرسل الاسم الجديد للزر الآن (أو /cancel للإلغاء):`,
-        undefined,
+        msgId,
+        `✏️ *تعديل اسم زر القسم:*\nالاسم الحالي: ${db.getSetting(key, '')}\n\nأرسل الاسم الجديد للزر الآن:`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `adm_psec_${sec}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3307,10 +3714,11 @@ class TelegramBotBridge {
       const sec = data === 'adm_edit_psec_text_herosms' ? 'herosms' : 'jap';
       const key = sec === 'herosms' ? 'herosms_section_text' : 'jap_section_text';
       this.conversations.set(from.id, { type: 'adm_edit_psec_text', section: sec });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `📝 *تعديل النص المكتوب داخل القسم:*\n\nالنص الحالي:\n${db.getSetting(key, '')}\n\nأرسل النص الجديد الآن (أو /cancel للإلغاء):`,
-        undefined,
+        msgId,
+        `📝 *تعديل النص المكتوب داخل القسم:*\n\nالنص الحالي:\n${db.getSetting(key, '')}\n\nأرسل النص الجديد الآن:`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `adm_psec_${sec}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3345,10 +3753,11 @@ class TelegramBotBridge {
       const cat = db.getCategoryById(catId);
       if (!cat) return;
       this.conversations.set(from.id, { type: 'adm_edit_cat_name', catId });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `✏️ *تعديل اسم وأيقونة القسم:*\nالاسم الحالي: ${cat.icon} ${cat.name}\n\nأرسل الاسم الجديد مع الأيقونة (مثال: \`💎 اشتراكات VIP\`) أو /cancel للإلغاء:`,
-        undefined,
+        msgId,
+        `✏️ *تعديل اسم وأيقونة القسم:*\nالاسم الحالي: ${cat.icon} ${cat.name}\n\nأرسل الاسم الجديد مع الأيقونة (مثال: \`💎 اشتراكات VIP\`):`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `adm_cat_opts_${catId}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3360,10 +3769,11 @@ class TelegramBotBridge {
       const cat = db.getCategoryById(catId);
       if (!cat) return;
       this.conversations.set(from.id, { type: 'adm_edit_cat_desc', catId });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `📝 *تعديل النص المكتوب داخل قسم (${cat.icon} ${cat.name}):*\n\nالنص الحالي:\n${cat.description}\n\nأرسل النص الجديد الآن (أو /cancel للإلغاء):`,
-        undefined,
+        msgId,
+        `📝 *تعديل النص المكتوب داخل قسم (${cat.icon} ${cat.name}):*\n\nالنص الحالي:\n${cat.description}\n\nأرسل النص الجديد الآن:`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `adm_cat_opts_${catId}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3387,10 +3797,11 @@ class TelegramBotBridge {
     if (data === 'adm_start_add_cat') {
       await this.answerCallback(cq.id);
       this.conversations.set(from.id, { type: 'adm_add_cat' });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        '➕ أرسل اسم القسم الجديد مع الأيقونة (مثال: `💎 اشتراكات بريميوم`)\n\n⚠️ للإلغاء أرسل /cancel',
-        undefined,
+        msgId,
+        '➕ أرسل اسم القسم الجديد مع الأيقونة (مثال: `💎 اشتراكات بريميوم`)',
+        [[{ text: '❌ إلغاء والرجوع', callback_data: 'adm_manage_cats', style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3438,10 +3849,11 @@ class TelegramBotBridge {
       const svc = db.getServiceById(svcId);
       if (!svc) return;
       this.conversations.set(from.id, { type: 'adm_edit_svc_name', serviceId: svcId });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `✏️ *تعديل اسم الخدمة:*\nالاسم الحالي: ${svc.name}\n\nأرسل الاسم الجديد للخدمة (أو /cancel للإلغاء):`,
-        undefined,
+        msgId,
+        `✏️ *تعديل اسم الخدمة:*\nالاسم الحالي: ${svc.name}\n\nأرسل الاسم الجديد للخدمة:`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `adm_svc_opts_${svcId}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3453,10 +3865,11 @@ class TelegramBotBridge {
       const svc = db.getServiceById(svcId);
       if (!svc) return;
       this.conversations.set(from.id, { type: 'adm_edit_svc_desc', serviceId: svcId });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `📝 *تعديل النص/الوصف المكتوب للخدمة:*\n${svc.name}\n\nالنص الحالي:\n${svc.description}\n\nأرسل النص الجديد الآن (أو /cancel للإلغاء):`,
-        undefined,
+        msgId,
+        `📝 *تعديل النص/الوصف المكتوب للخدمة:*\n${svc.name}\n\nالنص الحالي:\n${svc.description}\n\nأرسل النص الجديد الآن:`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `adm_svc_opts_${svcId}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3476,9 +3889,12 @@ class TelegramBotBridge {
       const svc = db.getServiceById(svcId);
       if (!svc) return;
       this.conversations.set(from.id, { type: 'adm_edit_price', serviceId: svcId });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `💵 تعديل سعر: ${svc.name}\nالسعر الحالي: $${svc.price.toFixed(2)}\nأرسل السعر الجديد بالدولار (أو /cancel للإلغاء):`
+        msgId,
+        `💵 *تعديل سعر:* ${svc.name}\nالسعر الحالي: \`$${svc.price.toFixed(2)}\`\n\nأرسل السعر الجديد بالدولار:`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `adm_svc_opts_${svcId}`, style: 'danger' }]],
+        'Markdown'
       );
       return;
     }
@@ -3487,7 +3903,12 @@ class TelegramBotBridge {
       await this.answerCallback(cq.id);
       const cats = db.getAllCategoriesAdmin();
       if (cats.length === 0) {
-        await this.sendMessage(chatId, '⚠️ لا توجد أقسام حالياً. أضف قسماً أولاً.');
+        await this.sendOrEdit(
+          chatId,
+          msgId,
+          '⚠️ لا توجد أقسام حالياً. أضف قسماً أولاً.',
+          [[{ text: '🔙 العودة لإدارة الخدمات', callback_data: 'adm_manage_services', style: 'danger' }]]
+        );
         return;
       }
       const kb: InlineKeyboard = [
@@ -3495,9 +3916,10 @@ class TelegramBotBridge {
           {
             text: `${c.is_active ? '🟢' : '🔴'} ${c.icon} ${c.name}`,
             callback_data: `adm_addsvc_cat_${c.id}`,
+            style: 'success' as const,
           },
         ]),
-        [{ text: '🔙 العودة لإدارة الخدمات', callback_data: 'adm_manage_services' }],
+        [{ text: '🔙 العودة لإدارة الخدمات', callback_data: 'adm_manage_services', style: 'danger' }],
       ];
       await this.editMessage(
         chatId,
@@ -3515,10 +3937,11 @@ class TelegramBotBridge {
       const cat = db.getCategoryById(catId);
       if (!cat) return;
       this.conversations.set(from.id, { type: 'adm_add_svc_name', catId });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `➕ *إضافة خدمة في قسم (${cat.icon} ${cat.name}) — خطوة 2 من 4:*\n\n✏️ أرسل الآن *اسم الخدمة* الجديدة:\n(للإلغاء أرسل /cancel)`,
-        undefined,
+        msgId,
+        `➕ *إضافة خدمة في قسم (${cat.icon} ${cat.name}) — خطوة 2 من 4:*\n\n✏️ أرسل الآن *اسم الخدمة* الجديدة:`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: 'adm_manage_services', style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3529,7 +3952,12 @@ class TelegramBotBridge {
       const apiTypeRaw = data.replace('adm_addsvc_type_', '');
       const draft = this.pendingNewServices.get(from.id);
       if (!draft) {
-        await this.sendMessage(chatId, '⚠️ انتهت جلسة إضافة الخدمة. اضغط إضافة خدمة جديدة للبدء مجدداً.');
+        await this.sendOrEdit(
+          chatId,
+          msgId,
+          '⚠️ انتهت جلسة إضافة الخدمة. اضغط إضافة خدمة جديدة للبدء مجدداً.',
+          [[{ text: '🔙 العودة لإدارة الخدمات', callback_data: 'adm_manage_services', style: 'danger' }]]
+        );
         return;
       }
       const apiType: ServiceApiType =
@@ -3551,8 +3979,8 @@ class TelegramBotBridge {
         msgId,
         `✅ *تمت إضافة الخدمة الجديدة بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 رقم الخدمة: \`#${id}\`\n🏷️ الاسم: *${draft.name}*\n💰 السعر: \`$${draft.price.toFixed(2)}\`\n⚙️ النوع: \`${apiType}\``,
         [
-          [{ text: '⚙️ فتح إعدادات الخدمة', callback_data: `adm_svc_opts_${id}` }],
-          [{ text: '🏷️ العودة لكل الخدمات', callback_data: 'adm_manage_services' }],
+          [{ text: '⚙️ فتح إعدادات الخدمة', callback_data: `adm_svc_opts_${id}`, style: 'primary' }],
+          [{ text: '🏷️ العودة لكل الخدمات', callback_data: 'adm_manage_services', style: 'danger' }],
         ],
         'Markdown'
       );
@@ -3570,10 +3998,11 @@ class TelegramBotBridge {
     if (data === 'adm_search_herosms_ctrl') {
       await this.answerCallback(cq.id);
       this.conversations.set(from.id, { type: 'adm_hero_search_ctrl' });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        '🔍 *البحث في برمجيات Hero-SMS للتحكم بها:*\nأرسل اسم البرنامج أو رمزه (مثلاً: واتساب أو wa أو تليجرام أو tg أو openai)\n\nللإلغاء أرسل /cancel',
-        undefined,
+        msgId,
+        '🔍 *البحث في برمجيات Hero-SMS للتحكم بها:*\nأرسل اسم البرنامج أو رمزه (مثلاً: واتساب أو wa أو تليجرام أو tg أو openai)',
+        [[{ text: '❌ إلغاء والرجوع', callback_data: 'adm_ctrl_herosms_p_0', style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3604,10 +4033,11 @@ class TelegramBotBridge {
       await this.answerCallback(cq.id);
       const code = data.replace('adm_hero_rename_', '').trim();
       this.conversations.set(from.id, { type: 'adm_hero_rename', code });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `✏️ *تعديل اسم برنامج Hero-SMS (\`${code}\`):*\nأرسل الاسم الجديد الذي سيظهر للمستخدمين (أو /cancel للإلغاء):`,
-        undefined,
+        msgId,
+        `✏️ *تعديل اسم برنامج Hero-SMS (\`${code}\`):*\nأرسل الاسم الجديد الذي سيظهر للمستخدمين:`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `adm_hero_item_${code}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3617,10 +4047,11 @@ class TelegramBotBridge {
       await this.answerCallback(cq.id);
       const code = data.replace('adm_hero_price_', '').trim();
       this.conversations.set(from.id, { type: 'adm_hero_price', code });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `💵 *تحديد سعر مخصص لبرنامج Hero-SMS (\`${code}\`):*\nأرسل السعر الثابت بالدولار (مثلاً: \`0.85\`) أو /cancel للإلغاء:`,
-        undefined,
+        msgId,
+        `💵 *تحديد سعر مخصص لبرنامج Hero-SMS (\`${code}\`):*\nأرسل السعر الثابت بالدولار (مثلاً: \`0.85\`):`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `adm_hero_item_${code}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3645,10 +4076,11 @@ class TelegramBotBridge {
     if (data === 'adm_search_jap_ctrl') {
       await this.answerCallback(cq.id);
       this.conversations.set(from.id, { type: 'adm_jap_search_ctrl' });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        '🔍 *البحث في خدمات JustAnotherPanel للتحكم بها:*\nأرسل رقم الخدمة أو اسمها (مثلاً: Instagram أو TikTok أو 1234)\n\nللإلغاء أرسل /cancel',
-        undefined,
+        msgId,
+        '🔍 *البحث في خدمات JustAnotherPanel للتحكم بها:*\nأرسل رقم الخدمة أو اسمها (مثلاً: Instagram أو TikTok أو 1234)',
+        [[{ text: '❌ إلغاء والرجوع', callback_data: 'adm_ctrl_jap_p_0', style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3679,10 +4111,11 @@ class TelegramBotBridge {
       await this.answerCallback(cq.id);
       const serviceId = data.replace('adm_jap_rename_', '').trim();
       this.conversations.set(from.id, { type: 'adm_jap_rename', serviceId });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `✏️ *تعديل اسم خدمة JAP (#${serviceId}):*\nأرسل الاسم الجديد الذي سيظهر للمستخدمين (أو /cancel للإلغاء):`,
-        undefined,
+        msgId,
+        `✏️ *تعديل اسم خدمة JAP (#${serviceId}):*\nأرسل الاسم الجديد الذي سيظهر للمستخدمين:`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `adm_jap_item_${serviceId}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3692,10 +4125,11 @@ class TelegramBotBridge {
       await this.answerCallback(cq.id);
       const serviceId = data.replace('adm_jap_price_', '').trim();
       this.conversations.set(from.id, { type: 'adm_jap_price', serviceId });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `💵 *تعديل سعر خدمة JAP (#${serviceId}) لكل 1000:*\nأرسل السعر الجديد بالدولار (مثلاً: \`1.50\`) أو /cancel للإلغاء:`,
-        undefined,
+        msgId,
+        `💵 *تعديل سعر خدمة JAP (#${serviceId}) لكل 1000:*\nأرسل السعر الجديد بالدولار (مثلاً: \`1.50\`):`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: `adm_jap_item_${serviceId}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -3713,9 +4147,9 @@ class TelegramBotBridge {
       await this.answerCallback(cq.id);
       const methods = db.getPaymentMethods();
       const kb: InlineKeyboard = Object.entries(methods).map(([k, v]) => [
-        { text: `✏️ تعديل: ${v.title}`, callback_data: `adm_edit_pm_${k}` },
+        { text: `✏️ تعديل: ${v.title}`, callback_data: `adm_edit_pm_${k}`, style: 'primary' as const },
       ]);
-      kb.push([{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard' }]);
+      kb.push([{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard', style: 'danger' }]);
       await this.editMessage(
         chatId,
         msgId,
@@ -3732,9 +4166,12 @@ class TelegramBotBridge {
       const pm = db.getPaymentMethods()[pmKey];
       if (!pm) return;
       this.conversations.set(from.id, { type: 'adm_edit_pm', pmKey });
-      await this.sendMessage(
+      await this.sendOrEdit(
         chatId,
-        `✏️ تعديل بيانات: ${pm.title}\nالبيانات الحالية:\n${pm.details}\n\nأرسل البيانات الجديدة بالكامل (أو /cancel للإلغاء):`
+        msgId,
+        `✏️ *تعديل بيانات:* ${pm.title}\nالبيانات الحالية:\n${pm.details}\n\nأرسل البيانات الجديدة بالكامل:`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: 'adm_manage_payments', style: 'danger' }]],
+        'Markdown'
       );
       return;
     }
@@ -3746,68 +4183,80 @@ class TelegramBotBridge {
         msgId,
         '📝 *لوحة إدارة وتخصيص نصوص ورسائل البوت:*',
         [
-          [{ text: '👋 الرسالة الترحيبية (/start)', callback_data: 'adm_start_edit_welcome' }],
-          [{ text: '📢 رسالة الاشتراك الإجباري', callback_data: 'adm_start_edit_sub_text' }],
-          [{ text: '🔗 إدارة قنوات ومجموعات الاشتراك', callback_data: 'adm_manage_channels' }],
-          [{ text: '💳 رسالة شحن الرصيد', callback_data: 'adm_start_edit_dep_text' }],
-          [{ text: '💬 رسالة الدعم الفني', callback_data: 'adm_start_edit_sup_text' }],
-          [{ text: '👥 رسالة الإحالة', callback_data: 'adm_start_edit_ref_text' }],
-          [{ text: '🎁 تعديل قيمة مكافأة الإحالة ($)', callback_data: 'adm_start_edit_reward' }],
-          [{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard' }],
+          [{ text: '👋 الرسالة الترحيبية (/start)', callback_data: 'adm_start_edit_welcome', style: 'primary' }],
+          [{ text: '📢 رسالة الاشتراك الإجباري', callback_data: 'adm_start_edit_sub_text', style: 'primary' }],
+          [{ text: '🔗 إدارة قنوات ومجموعات الاشتراك', callback_data: 'adm_manage_channels', style: 'success' }],
+          [{ text: '💳 رسالة شحن الرصيد', callback_data: 'adm_start_edit_dep_text', style: 'primary' }],
+          [{ text: '💬 رسالة الدعم الفني', callback_data: 'adm_start_edit_sup_text', style: 'primary' }],
+          [{ text: '👥 رسالة الإحالة', callback_data: 'adm_start_edit_ref_text', style: 'primary' }],
+          [{ text: '🎁 تعديل قيمة مكافأة الإحالة ($)', callback_data: 'adm_start_edit_reward', style: 'primary' }],
+          [{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard', style: 'danger' }],
         ],
         'Markdown'
       );
       return;
     }
 
-    const textPromptMap: Record<string, { state: ConversationState; prompt: string }> = {
+    const textPromptMap: Record<string, { state: ConversationState; prompt: string; cancelCb?: string }> = {
       adm_start_edit_welcome: {
         state: { type: 'adm_welcome_text' },
-        prompt: 'أرسل نص الرسالة الترحيبية الجديدة (المتغيرات: {name}, {id}, {balance}, {tg_id}) أو /cancel:',
+        prompt: 'أرسل نص الرسالة الترحيبية الجديدة (المتغيرات: {name}, {id}, {balance}, {tg_id}):',
+        cancelCb: 'adm_manage_texts',
       },
       adm_start_edit_sub_text: {
         state: { type: 'adm_sub_text' },
-        prompt: 'أرسل نص رسالة الاشتراك الإجباري الجديد أو /cancel:',
+        prompt: 'أرسل نص رسالة الاشتراك الإجباري الجديد:',
+        cancelCb: 'adm_manage_texts',
       },
       adm_start_edit_dep_text: {
         state: { type: 'adm_dep_text' },
-        prompt: 'أرسل نص تعليمات شحن الرصيد الجديد أو /cancel:',
+        prompt: 'أرسل نص تعليمات شحن الرصيد الجديد:',
+        cancelCb: 'adm_manage_texts',
       },
       adm_start_edit_sup_text: {
         state: { type: 'adm_sup_text' },
-        prompt: 'أرسل نص الدعم الفني الجديد (يمكن استخدام {admin_id}) أو /cancel:',
+        prompt: 'أرسل نص الدعم الفني الجديد (يمكن استخدام {admin_id}):',
+        cancelCb: 'adm_manage_texts',
       },
       adm_start_edit_ref_text: {
         state: { type: 'adm_ref_text' },
-        prompt: 'أرسل نص الإحالة الجديد (المتغيرات: {link}, {reward}, {count}, {earnings}) أو /cancel:',
+        prompt: 'أرسل نص الإحالة الجديد (المتغيرات: {link}, {reward}, {count}, {earnings}):',
+        cancelCb: 'adm_manage_texts',
       },
       adm_start_edit_reward: {
         state: { type: 'adm_reward_val' },
-        prompt: `القيمة الحالية لمكافأة الإحالة: $${db.getReferralReward().toFixed(2)}\nأرسل القيمة الجديدة بالدولار (أو /cancel):`,
+        prompt: `القيمة الحالية لمكافأة الإحالة: $${db.getReferralReward().toFixed(2)}\nأرسل القيمة الجديدة بالدولار:`,
+        cancelCb: 'adm_manage_texts',
       },
       adm_start_lookup_user: {
         state: { type: 'adm_lookup_user' },
-        prompt: '🔍 أرسل آيدي البوت (Account ID مثل 1001) أو آيدي تيليجرام للاستعلام (أو /cancel):',
+        prompt: '🔍 أرسل آيدي البوت (Account ID مثل 1001) أو آيدي تيليجرام للاستعلام:',
+        cancelCb: 'admin_dashboard',
       },
       adm_start_edit_bal: {
         state: { type: 'adm_balance_edit' },
-        prompt: '💰 أرسل المعطيات بالصيغة: <ID> <المبلغ> (مثال: 1001 5 أو 1001 -2) أو /cancel:',
+        prompt: '💰 أرسل المعطيات بالصيغة: <ID> <المبلغ> (مثال: 1001 5 أو 1001 -2):',
+        cancelCb: 'admin_dashboard',
       },
       adm_start_broadcast: {
         state: { type: 'adm_broadcast' },
-        prompt: '📢 أرسل رسالة الإذاعة العامة المراد إرسالها لجميع المستخدمين (أو /cancel):',
+        prompt: '📢 أرسل رسالة الإذاعة العامة المراد إرسالها لجميع المستخدمين:',
+        cancelCb: 'admin_dashboard',
       },
       adm_start_set_herosms_key: {
         state: { type: 'adm_herosms_key' },
-        prompt: '🔑 أرسل مفتاح API Key الخاص بحسابك في hero-sms.com (أو /cancel):',
+        prompt: '🔑 أرسل مفتاح API Key الخاص بحسابك في hero-sms.com:',
+        cancelCb: 'adm_herosms_menu',
       },
       adm_start_set_jap_key: {
         state: { type: 'adm_jap_key' },
-        prompt: '🔑 أرسل مفتاح API Key الخاص بحسابك في justanotherpanel.com (أو /cancel):',
+        prompt: '🔑 أرسل مفتاح API Key الخاص بحسابك في justanotherpanel.com:',
+        cancelCb: 'adm_jap_menu',
       },
       adm_start_add_chan: {
         state: { type: 'adm_add_channel' },
-        prompt: '➕ أرسل بيانات القناة مفصولة بـ |:\nايدي_القناة | اسم_القناة | رابط_الدعوة\n(أو /cancel للإلغاء)',
+        prompt: '➕ أرسل بيانات القناة مفصولة بـ |:\nايدي_القناة | اسم_القناة | رابط_الدعوة',
+        cancelCb: 'adm_manage_channels',
       },
     };
 
@@ -3815,7 +4264,12 @@ class TelegramBotBridge {
       await this.answerCallback(cq.id);
       const cfg = textPromptMap[data];
       this.conversations.set(from.id, cfg.state);
-      await this.sendMessage(chatId, cfg.prompt);
+      await this.sendOrEdit(
+        chatId,
+        msgId,
+        cfg.prompt,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: cfg.cancelCb || 'cancel_conv', style: 'danger' }]]
+      );
       return;
     }
 
@@ -3840,9 +4294,9 @@ class TelegramBotBridge {
         msgId,
         `🔌 *إعدادات مزود الأرقام الافتراضية (Hero-SMS):*\n🔑 المفتاح الحالي: \`${preview}\``,
         [
-          [{ text: '🔑 إدخال / تحديث API Key', callback_data: 'adm_start_set_herosms_key' }],
-          [{ text: '💰 فحص رصيد حساب Hero-SMS', callback_data: 'adm_check_herosms_bal' }],
-          [{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard' }],
+          [{ text: '🔑 إدخال / تحديث API Key', callback_data: 'adm_start_set_herosms_key', style: 'primary' }],
+          [{ text: '💰 فحص رصيد حساب Hero-SMS', callback_data: 'adm_check_herosms_bal', style: 'success' }],
+          [{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard', style: 'danger' }],
         ],
         'Markdown'
       );
@@ -3870,9 +4324,9 @@ class TelegramBotBridge {
         msgId,
         `🚀 *إعدادات مزود السوشيال ميديا (JustAnotherPanel):*\n🔑 المفتاح الحالي: \`${preview}\``,
         [
-          [{ text: '🔑 إدخال / تحديث API Key', callback_data: 'adm_start_set_jap_key' }],
-          [{ text: '💰 فحص رصيد حساب JAP', callback_data: 'adm_check_jap_bal' }],
-          [{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard' }],
+          [{ text: '🔑 إدخال / تحديث API Key', callback_data: 'adm_start_set_jap_key', style: 'primary' }],
+          [{ text: '💰 فحص رصيد حساب JAP', callback_data: 'adm_check_jap_bal', style: 'success' }],
+          [{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard', style: 'danger' }],
         ],
         'Markdown'
       );
@@ -3893,6 +4347,21 @@ class TelegramBotBridge {
 
     if (data === 'adm_manage_channels') {
       await this.answerCallback(cq.id);
+      await this.showManageChannels(chatId, msgId);
+      return;
+    }
+
+    if (data === 'adm_toggle_human_verify') {
+      const current = db.getSetting('human_verification_enabled', '1') === '1';
+      const nextVal = current ? '0' : '1';
+      db.setSetting('human_verification_enabled', nextVal);
+      await this.answerCallback(
+        cq.id,
+        nextVal === '1'
+          ? '✅ تم تفعيل التحقق أنك لست روبوت للمستخدمين الجدد.'
+          : '⚠️ تم إيقاف التحقق أنك لست روبوت مؤقتاً.',
+        true
+      );
       await this.showManageChannels(chatId, msgId);
       return;
     }
@@ -3938,23 +4407,26 @@ class TelegramBotBridge {
         {
           text: `${heroOn ? '🟢' : '🔴'} ${heroLabel}`,
           callback_data: 'adm_psec_herosms',
+          style: heroOn ? 'success' : 'primary',
         },
       ],
       [
         {
           text: `${japOn ? '🟢' : '🔴'} ${japLabel}`,
           callback_data: 'adm_psec_jap',
+          style: japOn ? 'success' : 'primary',
         },
       ],
       ...categories.map((c) => [
         {
           text: `${c.is_active ? '🟢' : '🔴'} ${c.icon} ${c.name}`,
           callback_data: `adm_cat_opts_${c.id}`,
+          style: (c.is_active ? 'success' : 'primary') as 'success' | 'primary',
         },
       ]),
-      [{ text: '📝 تعديل نص قائمة الأقسام الرئيسية', callback_data: 'adm_edit_cats_menu_text' }],
-      [{ text: '➕ إضافة قسم جديد', callback_data: 'adm_start_add_cat' }],
-      [{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard' }],
+      [{ text: '📝 تعديل نص قائمة الأقسام الرئيسية', callback_data: 'adm_edit_cats_menu_text', style: 'primary' }],
+      [{ text: '➕ إضافة قسم جديد', callback_data: 'adm_start_add_cat', style: 'success' }],
+      [{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard', style: 'danger' }],
     ];
     await this.editMessage(chatId, msgId, text, kb, 'Markdown');
   }
@@ -3985,20 +4457,22 @@ class TelegramBotBridge {
         {
           text: cat.is_active ? '🙈 إخفاء القسم عن المستخدمين' : '👁️ إظهار القسم للمستخدمين',
           callback_data: `adm_toggle_cat_${cat.id}`,
+          style: 'primary',
         },
       ],
       [
-        { text: '📝 تعديل النص المكتوب في القسم', callback_data: `adm_edit_cat_desc_${cat.id}` },
-        { text: '✏️ تعديل الاسم والأيقونة', callback_data: `adm_edit_cat_name_${cat.id}` },
+        { text: '📝 تعديل النص المكتوب في القسم', callback_data: `adm_edit_cat_desc_${cat.id}`, style: 'primary' },
+        { text: '✏️ تعديل الاسم والأيقونة', callback_data: `adm_edit_cat_name_${cat.id}`, style: 'primary' },
       ],
       [
         {
           text: `🏷️ إظهار/إخفاء وتعديل خدمات القسم (${allSvcs.length})`,
           callback_data: `adm_cat_svcs_${cat.id}`,
+          style: 'success',
         },
       ],
-      [{ text: '🗑️ حذف القسم نهائياً', callback_data: `adm_del_cat_${cat.id}` }],
-      [{ text: '🔙 العودة لإدارة الأقسام', callback_data: 'adm_manage_cats' }],
+      [{ text: '🗑️ حذف القسم نهائياً', callback_data: `adm_del_cat_${cat.id}`, style: 'danger' }],
+      [{ text: '🔙 العودة لإدارة الأقسام', callback_data: 'adm_manage_cats', style: 'danger' }],
     ];
 
     if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
@@ -4034,13 +4508,14 @@ class TelegramBotBridge {
         {
           text: isVisible ? '🙈 إخفاء القسم عن المستخدمين' : '👁️ إظهار القسم للمستخدمين',
           callback_data: `adm_toggle_psec_${section}`,
+          style: 'primary',
         },
       ],
       [
-        { text: '📝 تعديل النص المكتوب في القسم', callback_data: `adm_edit_psec_text_${section}` },
-        { text: '✏️ تعديل اسم الزر', callback_data: `adm_edit_psec_label_${section}` },
+        { text: '📝 تعديل النص المكتوب في القسم', callback_data: `adm_edit_psec_text_${section}`, style: 'primary' },
+        { text: '✏️ تعديل اسم الزر', callback_data: `adm_edit_psec_label_${section}`, style: 'primary' },
       ],
-      [{ text: '🔙 العودة لإدارة الأقسام', callback_data: 'adm_manage_cats' }],
+      [{ text: '🔙 العودة لإدارة الأقسام', callback_data: 'adm_manage_cats', style: 'danger' }],
     ];
 
     if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
@@ -4064,10 +4539,11 @@ class TelegramBotBridge {
       {
         text: `${s.is_active ? '🟢' : '🔴'} ${s.name} ($${s.price.toFixed(2)})`,
         callback_data: `adm_svc_opts_${s.id}`,
+        style: (s.is_active ? 'success' : 'primary') as 'success' | 'primary',
       },
     ]);
-    kb.push([{ text: '➕ إضافة خدمة جديدة', callback_data: 'adm_start_add_svc' }]);
-    kb.push([{ text: `🔙 العودة لإعدادات قسم ${cat.name}`, callback_data: `adm_cat_opts_${catId}` }]);
+    kb.push([{ text: '➕ إضافة خدمة جديدة', callback_data: 'adm_start_add_svc', style: 'success' }]);
+    kb.push([{ text: `🔙 العودة لإعدادات قسم ${cat.name}`, callback_data: `adm_cat_opts_${catId}`, style: 'danger' }]);
 
     const text =
       `🏷️ *خدمات قسم: ${cat.icon} ${cat.name}*\n` +
@@ -4101,19 +4577,20 @@ class TelegramBotBridge {
         {
           text: svc.is_active ? '🙈 إخفاء الخدمة عن المستخدمين' : '👁️ إظهار الخدمة للمستخدمين',
           callback_data: `adm_toggle_svc_${svc.id}`,
+          style: 'primary',
         },
       ],
       [
-        { text: '📝 تعديل نص/وصف الخدمة', callback_data: `adm_edit_svc_desc_${svc.id}` },
-        { text: '✏️ تعديل اسم الخدمة', callback_data: `adm_edit_svc_name_${svc.id}` },
+        { text: '📝 تعديل نص/وصف الخدمة', callback_data: `adm_edit_svc_desc_${svc.id}`, style: 'primary' },
+        { text: '✏️ تعديل اسم الخدمة', callback_data: `adm_edit_svc_name_${svc.id}`, style: 'primary' },
       ],
       [
-        { text: '💵 تعديل السعر', callback_data: `adm_start_edit_price_${svc.id}` },
-        { text: '🗑️ حذف نهائي', callback_data: `adm_del_svc_${svc.id}` },
+        { text: '💵 تعديل السعر', callback_data: `adm_start_edit_price_${svc.id}`, style: 'primary' },
+        { text: '🗑️ حذف نهائي', callback_data: `adm_del_svc_${svc.id}`, style: 'danger' },
       ],
       [
-        { text: '📂 العودة لخدمات القسم', callback_data: `adm_cat_svcs_${svc.category_id}` },
-        { text: '🏷️ كل الخدمات', callback_data: 'adm_manage_services' },
+        { text: '📂 العودة لخدمات القسم', callback_data: `adm_cat_svcs_${svc.category_id}`, style: 'danger' },
+        { text: '🏷️ كل الخدمات', callback_data: 'adm_manage_services', style: 'danger' },
       ],
     ];
 
@@ -4130,33 +4607,35 @@ class TelegramBotBridge {
     const slice = services.slice(safePage * perPage, (safePage + 1) * perPage);
 
     const kb: InlineKeyboard = [
-      [{ text: '➕ إضافة خدمة جديدة (خطوة بخطوة)', callback_data: 'adm_start_add_svc' }],
+      [{ text: '➕ إضافة خدمة جديدة (خطوة بخطوة)', callback_data: 'adm_start_add_svc', style: 'success' }],
       [
-        { text: '📱 خدمات Hero-SMS (اسم/سعر/إلغاء)', callback_data: 'adm_ctrl_herosms_p_0' },
-        { text: '🚀 خدمات JAP (اسم/سعر/إلغاء)', callback_data: 'adm_ctrl_jap_p_0' },
+        { text: '📱 خدمات Hero-SMS (اسم/سعر/إلغاء)', callback_data: 'adm_ctrl_herosms_p_0', style: 'primary' },
+        { text: '🚀 خدمات JAP (اسم/سعر/إلغاء)', callback_data: 'adm_ctrl_jap_p_0', style: 'primary' },
       ],
       ...slice.map((s) => [
         {
           text: `${s.is_active ? '🟢' : '🔴'} ${s.category_icon} ${s.name} ($${s.price.toFixed(2)})`,
           callback_data: `adm_svc_opts_${s.id}`,
+          style: (s.is_active ? 'success' : 'primary') as 'success' | 'primary',
         },
       ]),
     ];
     if (totalPages > 1) {
-      const navRow = [];
+      const navRow: InlineKeyboardButton[] = [];
       if (safePage > 0) {
-        navRow.push({ text: '➡️ السابق', callback_data: `adm_manage_services_p_${safePage - 1}` });
+        navRow.push({ text: '➡️ السابق', callback_data: `adm_manage_services_p_${safePage - 1}`, style: 'primary' });
       }
       navRow.push({
         text: `${safePage + 1}/${totalPages}`,
         callback_data: `adm_manage_services_p_${safePage}`,
+        style: 'primary',
       });
       if (safePage < totalPages - 1) {
-        navRow.push({ text: 'التالي ⬅️', callback_data: `adm_manage_services_p_${safePage + 1}` });
+        navRow.push({ text: 'التالي ⬅️', callback_data: `adm_manage_services_p_${safePage + 1}`, style: 'primary' });
       }
       kb.push(navRow);
     }
-    kb.push([{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard' }]);
+    kb.push([{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard', style: 'danger' }]);
     await this.editMessage(
       chatId,
       msgId,
@@ -4190,15 +4669,16 @@ class TelegramBotBridge {
     const slice = filtered.slice(safePage * perPage, (safePage + 1) * perPage);
 
     const kb: InlineKeyboard = [
-      [{ text: '🔍 بحث عن برنامج في Hero-SMS', callback_data: 'adm_search_herosms_ctrl' }],
+      [{ text: '🔍 بحث عن برنامج في Hero-SMS', callback_data: 'adm_search_herosms_ctrl', style: 'primary' }],
     ];
     for (let i = 0; i < slice.length; i += 2) {
       const a1 = slice[i];
       const ov1 = db.getProviderOverride('herosms', a1.code);
-      const row = [
+      const row: InlineKeyboardButton[] = [
         {
           text: `${ov1?.isDisabled ? '🔴' : '🟢'} ${a1.arabicName.slice(0, 22)}${ov1?.customPrice !== undefined ? ` ($${ov1.customPrice.toFixed(2)})` : ''}`,
           callback_data: `adm_hero_item_${a1.code}`,
+          style: ov1?.isDisabled ? 'primary' : 'success',
         },
       ];
       if (slice[i + 1]) {
@@ -4207,21 +4687,22 @@ class TelegramBotBridge {
         row.push({
           text: `${ov2?.isDisabled ? '🔴' : '🟢'} ${a2.arabicName.slice(0, 22)}${ov2?.customPrice !== undefined ? ` ($${ov2.customPrice.toFixed(2)})` : ''}`,
           callback_data: `adm_hero_item_${a2.code}`,
+          style: ov2?.isDisabled ? 'primary' : 'success',
         });
       }
       kb.push(row);
     }
 
     if (!query && totalPages > 1) {
-      const navRow = [];
-      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `adm_ctrl_herosms_p_${safePage - 1}` });
-      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `adm_ctrl_herosms_p_${safePage}` });
+      const navRow: InlineKeyboardButton[] = [];
+      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `adm_ctrl_herosms_p_${safePage - 1}`, style: 'primary' });
+      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `adm_ctrl_herosms_p_${safePage}`, style: 'primary' });
       if (safePage < totalPages - 1) {
-        navRow.push({ text: 'التالي ⬅️', callback_data: `adm_ctrl_herosms_p_${safePage + 1}` });
+        navRow.push({ text: 'التالي ⬅️', callback_data: `adm_ctrl_herosms_p_${safePage + 1}`, style: 'primary' });
       }
       kb.push(navRow);
     }
-    kb.push([{ text: '🔙 العودة لإدارة الخدمات', callback_data: 'adm_manage_services' }]);
+    kb.push([{ text: '🔙 العودة لإدارة الخدمات', callback_data: 'adm_manage_services', style: 'danger' }]);
 
     const header = query
       ? `🔍 *نتائج البحث الإداري في Hero-SMS عن "${query}" (${filtered.length}):*`
@@ -4259,16 +4740,17 @@ class TelegramBotBridge {
         {
           text: ov?.isDisabled ? '✅ تفعيل وإظهار الخدمة' : '🚫 إلغاء/إخفاء الخدمة',
           callback_data: `adm_hero_toggle_${code}`,
+          style: ov?.isDisabled ? 'success' : 'danger',
         },
       ],
       [
-        { text: '✏️ تعديل اسم الخدمة', callback_data: `adm_hero_rename_${code}` },
-        { text: '💵 تحديد سعر مخصص', callback_data: `adm_hero_price_${code}` },
+        { text: '✏️ تعديل اسم الخدمة', callback_data: `adm_hero_rename_${code}`, style: 'primary' },
+        { text: '💵 تحديد سعر مخصص', callback_data: `adm_hero_price_${code}`, style: 'primary' },
       ],
       ...(ov?.customPrice !== undefined
-        ? [[{ text: '♻️ إرجاع السعر التلقائي', callback_data: `adm_hero_resetprice_${code}` }]]
+        ? [[{ text: '♻️ إرجاع السعر التلقائي', callback_data: `adm_hero_resetprice_${code}`, style: 'primary' as const }]]
         : []),
-      [{ text: '🔙 العودة لبرمجيات Hero-SMS', callback_data: 'adm_ctrl_herosms_p_0' }],
+      [{ text: '🔙 العودة لبرمجيات Hero-SMS', callback_data: 'adm_ctrl_herosms_p_0', style: 'danger' }],
     ];
 
     if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
@@ -4296,28 +4778,29 @@ class TelegramBotBridge {
     const slice = filtered.slice(safePage * perPage, (safePage + 1) * perPage);
 
     const kb: InlineKeyboard = [
-      [{ text: '🔍 بحث برقم أو اسم خدمة JAP', callback_data: 'adm_search_jap_ctrl' }],
+      [{ text: '🔍 بحث برقم أو اسم خدمة JAP', callback_data: 'adm_search_jap_ctrl', style: 'primary' }],
       ...slice.map((s) => {
         const ov = db.getProviderOverride('jap', s.service);
         return [
           {
             text: `${ov?.isDisabled ? '🔴' : '🟢'} #${s.service} ${s.name.slice(0, 28)} ($${s.sellRate.toFixed(2)})`,
             callback_data: `adm_jap_item_${s.service}`,
+            style: (ov?.isDisabled ? 'primary' : 'success') as 'success' | 'primary',
           },
         ];
       }),
     ];
 
     if (!query && totalPages > 1) {
-      const navRow = [];
-      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `adm_ctrl_jap_p_${safePage - 1}` });
-      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `adm_ctrl_jap_p_${safePage}` });
+      const navRow: InlineKeyboardButton[] = [];
+      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `adm_ctrl_jap_p_${safePage - 1}`, style: 'primary' });
+      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `adm_ctrl_jap_p_${safePage}`, style: 'primary' });
       if (safePage < totalPages - 1) {
-        navRow.push({ text: 'التالي ⬅️', callback_data: `adm_ctrl_jap_p_${safePage + 1}` });
+        navRow.push({ text: 'التالي ⬅️', callback_data: `adm_ctrl_jap_p_${safePage + 1}`, style: 'primary' });
       }
       kb.push(navRow);
     }
-    kb.push([{ text: '🔙 العودة لإدارة الخدمات', callback_data: 'adm_manage_services' }]);
+    kb.push([{ text: '🔙 العودة لإدارة الخدمات', callback_data: 'adm_manage_services', style: 'danger' }]);
 
     const header = query
       ? `🔍 *نتائج البحث الإداري في JAP عن "${query}" (${filtered.length}):*`
@@ -4356,16 +4839,17 @@ class TelegramBotBridge {
         {
           text: ov?.isDisabled ? '✅ تفعيل وإظهار الخدمة' : '🚫 إلغاء/إخفاء الخدمة',
           callback_data: `adm_jap_toggle_${serviceId}`,
+          style: ov?.isDisabled ? 'success' : 'danger',
         },
       ],
       [
-        { text: '✏️ تعديل اسم الخدمة', callback_data: `adm_jap_rename_${serviceId}` },
-        { text: '💵 تعديل السعر لكل 1000', callback_data: `adm_jap_price_${serviceId}` },
+        { text: '✏️ تعديل اسم الخدمة', callback_data: `adm_jap_rename_${serviceId}`, style: 'primary' },
+        { text: '💵 تعديل السعر لكل 1000', callback_data: `adm_jap_price_${serviceId}`, style: 'primary' },
       ],
       ...(ov?.customPrice !== undefined
-        ? [[{ text: '♻️ إرجاع السعر التلقائي', callback_data: `adm_jap_resetprice_${serviceId}` }]]
+        ? [[{ text: '♻️ إرجاع السعر التلقائي', callback_data: `adm_jap_resetprice_${serviceId}`, style: 'primary' as const }]]
         : []),
-      [{ text: '🔙 العودة لخدمات JAP', callback_data: 'adm_ctrl_jap_p_0' }],
+      [{ text: '🔙 العودة لخدمات JAP', callback_data: 'adm_ctrl_jap_p_0', style: 'danger' }],
     ];
 
     if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
@@ -4374,7 +4858,9 @@ class TelegramBotBridge {
 
   private async showManageChannels(chatId: number, msgId: number): Promise<void> {
     const channels = db.getRequiredChannels();
-    let text = '📢 *إدارة قنوات ومجموعات الاشتراك الإجباري:*\n━━━━━━━━━━━━━━━━━━\n';
+    const hvEnabled = db.getSetting('human_verification_enabled', '1') === '1';
+    let text = '📢 *إدارة قنوات الاشتراك الإجباري والحماية من الروبوتات:*\n━━━━━━━━━━━━━━━━━━\n';
+    text += `🛡️ *التحقق أنك لست روبوت (للمستخدمين الجدد):* ${hvEnabled ? '🟢 مفعّل' : '🔴 معطّل'}\n\n`;
     if (channels.length === 0) {
       text += '⚠️ لا توجد قنوات اشتراك إجباري حالياً.\n';
     } else {
@@ -4382,11 +4868,20 @@ class TelegramBotBridge {
         text += `${idx + 1}. *${ch.title}*\n   🆔 المعرّف: \`${ch.channel_id}\`\n   🔗 ${ch.invite_link}\n\n`;
       });
     }
-    const kb: InlineKeyboard = channels.map((ch) => [
-      { text: `❌ حذف: ${ch.title.slice(0, 25)}`, callback_data: `adm_del_chan_${ch.id}` },
-    ]);
-    kb.push([{ text: '➕ إضافة قناة أو مجموعة جديدة', callback_data: 'adm_start_add_chan' }]);
-    kb.push([{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard' }]);
+    const kb: InlineKeyboard = [
+      [
+        {
+          text: hvEnabled ? '🛡️ إيقاف التحقق أنك لست روبوت' : '🛡️ تفعيل التحقق أنك لست روبوت',
+          callback_data: 'adm_toggle_human_verify',
+          style: hvEnabled ? 'danger' : 'success',
+        },
+      ],
+      ...channels.map((ch) => [
+        { text: `❌ حذف: ${ch.title.slice(0, 25)}`, callback_data: `adm_del_chan_${ch.id}`, style: 'danger' as const },
+      ]),
+    ];
+    kb.push([{ text: '➕ إضافة قناة أو مجموعة جديدة', callback_data: 'adm_start_add_chan', style: 'success' }]);
+    kb.push([{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard', style: 'danger' }]);
     await this.editMessage(chatId, msgId, text, kb, 'Markdown');
   }
 
@@ -4423,7 +4918,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `✅ *تم استلام طلب شحن الرصيد بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 *رقم الطلب:* \`#${dep.id}\`\n💳 *الطريقة:* ${methodTitle}\n💰 *المبلغ التقريبي:* \`$${amount.toFixed(2)}\`\n⏳ طلبك قيد المراجعة لدى الإدارة.`,
-        undefined,
+        [[{ text: '🔙 العودة للقائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }]],
         'Markdown'
       );
 
@@ -4432,8 +4927,8 @@ class TelegramBotBridge {
 
       const adminKb: InlineKeyboard = [
         [
-          { text: '✅ موافقة وإيداع الرصيد', callback_data: `adm_appr_dep_${dep.id}` },
-          { text: '❌ رفض الطلب', callback_data: `adm_rejc_dep_${dep.id}` },
+          { text: '✅ موافقة وإيداع الرصيد', callback_data: `adm_appr_dep_${dep.id}`, style: 'success' },
+          { text: '❌ رفض الطلب', callback_data: `adm_rejc_dep_${dep.id}`, style: 'danger' },
         ],
       ];
 
@@ -4452,13 +4947,17 @@ class TelegramBotBridge {
 
     if (state.type === 'order_link') {
       if (!text) {
-        await this.sendMessage(chatId, 'يرجى إرسال الرابط أو المعرف المطلوب.');
+        await this.sendMessage(chatId, 'يرجى إرسال الرابط أو المعرف المطلوب.', [
+          [{ text: '❌ إلغاء والرجوع', callback_data: `cancel_conv_svc_${state.serviceId}`, style: 'danger' }],
+        ]);
         return;
       }
       const svc = db.getServiceById(state.serviceId);
       if (!svc) {
         this.conversations.delete(from.id);
-        await this.sendMessage(chatId, 'حدث خطأ في الطلب.');
+        await this.sendMessage(chatId, 'حدث خطأ في الطلب.', [
+          [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }],
+        ]);
         return;
       }
 
@@ -4466,8 +4965,8 @@ class TelegramBotBridge {
         this.conversations.set(from.id, { type: 'order_qty', serviceId: svc.id, targetLink: text });
         await this.sendMessage(
           chatId,
-          `🔢 *تحديد كمية الطلبية:*\n🏷️ *الخدمة:* ${svc.name}\n🎯 *الرابط:* \`${text}\`\n📊 *الحد:* \`${svc.min_amount}\` — \`${svc.max_amount}\`\n💰 *سعر كل ${svc.min_amount}:* \`${this.fmtMoney(svc.price, from.id)}\`\n\nأرسل الآن الكمية المطلوبة (أو /cancel للإلغاء):`,
-          undefined,
+          `🔢 *تحديد كمية الطلبية:*\n🏷️ *الخدمة:* ${svc.name}\n🎯 *الرابط:* \`${text}\`\n📊 *الحد:* \`${svc.min_amount}\` — \`${svc.max_amount}\`\n💰 *سعر كل ${svc.min_amount}:* \`${this.fmtMoney(svc.price, from.id)}\`\n\nأرسل الآن الكمية المطلوبة:`,
+          [[{ text: '❌ إلغاء والرجوع للخدمة', callback_data: `cancel_conv_svc_${svc.id}`, style: 'danger' }]],
           'Markdown'
         );
         return;
@@ -4480,7 +4979,9 @@ class TelegramBotBridge {
 
     if (state.type === 'order_qty') {
       if (!/^\d+$/.test(text)) {
-        await this.sendMessage(chatId, '⚠️ يرجى إدخال رقم صحيح للكمية.');
+        await this.sendMessage(chatId, '⚠️ يرجى إدخال رقم صحيح للكمية.', [
+          [{ text: '❌ إلغاء والرجوع للخدمة', callback_data: `cancel_conv_svc_${state.serviceId}`, style: 'danger' }],
+        ]);
         return;
       }
       const qty = Number.parseInt(text, 10);
@@ -4492,7 +4993,8 @@ class TelegramBotBridge {
       if (qty < svc.min_amount || qty > svc.max_amount) {
         await this.sendMessage(
           chatId,
-          `⚠️ الكمية خارج الحدود المسموحة (${svc.min_amount} — ${svc.max_amount}). أرسل كمية صالحة:`
+          `⚠️ الكمية خارج الحدود المسموحة (${svc.min_amount} — ${svc.max_amount}). أرسل كمية صالحة:`,
+          [[{ text: '❌ إلغاء والرجوع للخدمة', callback_data: `cancel_conv_svc_${svc.id}`, style: 'danger' }]]
         );
         return;
       }
@@ -4502,7 +5004,11 @@ class TelegramBotBridge {
         this.conversations.delete(from.id);
         await this.sendMessage(
           chatId,
-          `⚠️ رصيدك غير كافٍ! التكلفة المطلوبة ${this.fmtMoney(totalCost, from.id)} ورصيدك ${this.fmtMoney(user?.balance ?? 0, from.id)}.`
+          `⚠️ رصيدك غير كافٍ! التكلفة المطلوبة ${this.fmtMoney(totalCost, from.id)} ورصيدك ${this.fmtMoney(user?.balance ?? 0, from.id)}.`,
+          [
+            [{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu', style: 'success' }],
+            [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }],
+          ]
         );
         return;
       }
@@ -4585,7 +5091,10 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `✅ تمت إضافة القسم #${id}: ${icon} ${name}`,
-        [[{ text: '⚙️ فتح إعدادات القسم', callback_data: `adm_cat_opts_${id}` }]]
+        [
+          [{ text: '⚙️ فتح إعدادات القسم', callback_data: `adm_cat_opts_${id}`, style: 'primary' }],
+          [{ text: '📁 إدارة الأقسام', callback_data: 'adm_manage_cats', style: 'danger' }],
+        ]
       );
       return;
     }
@@ -4615,7 +5124,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `✅ تم تحديث اسم القسم بنجاح إلى: ${icon} ${name}`,
-        [[{ text: '📂 العودة لإعدادات القسم', callback_data: `adm_cat_opts_${state.catId}` }]]
+        [[{ text: '📂 العودة لإعدادات القسم', callback_data: `adm_cat_opts_${state.catId}`, style: 'danger' }]]
       );
       return;
     }
@@ -4629,7 +5138,7 @@ class TelegramBotBridge {
         updated
           ? `✅ تم تحديث النص المكتوب داخل قسم (${updated.icon} ${updated.name}) بنجاح!`
           : '⚠️ القسم غير موجود.',
-        [[{ text: '📂 العودة لإعدادات القسم', callback_data: `adm_cat_opts_${state.catId}` }]]
+        [[{ text: '📂 العودة لإعدادات القسم', callback_data: `adm_cat_opts_${state.catId}`, style: 'danger' }]]
       );
       return;
     }
@@ -4646,14 +5155,14 @@ class TelegramBotBridge {
         chatId,
         `✅ *تم حفظ اسم الزر:* ${text}\n\n🔗 *خطوة 2 من 2:* اختر الخدمة أو الوجهة التي تريد ربط هذا الزر بها:`,
         [
-          [{ text: '🏷️ ربط بخدمة محددة من البوت', callback_data: 'adm_addbtn_pick_svc_p_0' }],
-          [{ text: '📂 ربط بقسم خدمات كامل', callback_data: 'adm_addbtn_pick_cat' }],
-          [{ text: '🌐 ربط بمزود API مباشر', callback_data: 'adm_addbtn_pick_prov' }],
+          [{ text: '🏷️ ربط بخدمة محددة من البوت', callback_data: 'adm_addbtn_pick_svc_p_0', style: 'success' }],
+          [{ text: '📂 ربط بقسم خدمات كامل', callback_data: 'adm_addbtn_pick_cat', style: 'success' }],
+          [{ text: '🌐 ربط بمزود API مباشر', callback_data: 'adm_addbtn_pick_prov', style: 'success' }],
           [
-            { text: '📝 رسالة نصية مخصصة', callback_data: 'adm_addbtn_type_text' },
-            { text: '🔗 رابط خارجي (URL)', callback_data: 'adm_addbtn_type_url' },
+            { text: '📝 رسالة نصية مخصصة', callback_data: 'adm_addbtn_type_text', style: 'primary' },
+            { text: '🔗 رابط خارجي (URL)', callback_data: 'adm_addbtn_type_url', style: 'primary' },
           ],
-          [{ text: '🔙 إلغاء والعودة لإدارة الأزرار', callback_data: 'adm_manage_buttons' }],
+          [{ text: '🔙 إلغاء والعودة لإدارة الأزرار', callback_data: 'adm_manage_buttons', style: 'danger' }],
         ],
         'Markdown'
       );
@@ -4673,14 +5182,14 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `✅ تم إنشاء الزر (${created.label}) وربطه بالرسالة النصية بنجاح!`,
-        [[{ text: '🎛️ العودة لإدارة أزرار البوت', callback_data: 'adm_manage_buttons' }]]
+        [[{ text: '🎛️ العودة لإدارة أزرار البوت', callback_data: 'adm_manage_buttons', style: 'danger' }]]
       );
       return;
     }
 
     if (state.type === 'adm_add_btn_url') {
       if (!isValidExternalButtonUrl(text)) {
-        await this.sendMessage(chatId, '⚠️ يرجى إرسال رابط صحيح يبدأ بـ https:// أو http:// (أو /cancel للإلغاء).');
+        await this.sendMessage(chatId, '⚠️ يرجى إرسال رابط صحيح يبدأ بـ https:// أو http://.');
         return;
       }
       const created = db.addBotButton({
@@ -4694,7 +5203,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `✅ تم إنشاء زر الرابط (${created.label}) وإضافته للقائمة الرئيسية بنجاح!`,
-        [[{ text: '🎛️ العودة لإدارة أزرار البوت', callback_data: 'adm_manage_buttons' }]]
+        [[{ text: '🎛️ العودة لإدارة أزرار البوت', callback_data: 'adm_manage_buttons', style: 'danger' }]]
       );
       return;
     }
@@ -4711,7 +5220,7 @@ class TelegramBotBridge {
         updated
           ? `✅ تم تغيير اسم الزر بنجاح إلى: ${updated.label}`
           : '⚠️ الزر غير موجود.',
-        [[{ text: '🎛️ العودة لإعدادات الزر', callback_data: `adm_btn_opts_${state.btnId}` }]]
+        [[{ text: '🎛️ العودة لإعدادات الزر', callback_data: `adm_btn_opts_${state.btnId}`, style: 'danger' }]]
       );
       return;
     }
@@ -4723,7 +5232,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         '✅ تم تحديث نص قائمة الأقسام الرئيسية بنجاح!',
-        [[{ text: '📁 العودة لإدارة الأقسام', callback_data: 'adm_manage_cats' }]]
+        [[{ text: '📁 العودة لإدارة الأقسام', callback_data: 'adm_manage_cats', style: 'danger' }]]
       );
       return;
     }
@@ -4736,7 +5245,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `✅ تم تحديث اسم الزر بنجاح إلى: ${text}`,
-        [[{ text: '⚙️ العودة لإعدادات القسم', callback_data: `adm_psec_${state.section}` }]]
+        [[{ text: '⚙️ العودة لإعدادات القسم', callback_data: `adm_psec_${state.section}`, style: 'danger' }]]
       );
       return;
     }
@@ -4749,7 +5258,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         '✅ تم تحديث النص المكتوب في القسم بنجاح!',
-        [[{ text: '⚙️ العودة لإعدادات القسم', callback_data: `adm_psec_${state.section}` }]]
+        [[{ text: '⚙️ العودة لإعدادات القسم', callback_data: `adm_psec_${state.section}`, style: 'danger' }]]
       );
       return;
     }
@@ -4804,9 +5313,10 @@ class TelegramBotBridge {
         chatId,
         `⚙️ *اختر نوع التنفيذ لخدمة (${state.name}):*`,
         [
-          [{ text: '⚡ تنفيذ مباشر / يدوي (Manual)', callback_data: 'adm_addsvc_type_manual' }],
-          [{ text: '📱 رقم افتراضي Hero-SMS (SMS)', callback_data: 'adm_addsvc_type_sms' }],
-          [{ text: '🚀 خدمات سوشيال ميديا (SMM)', callback_data: 'adm_addsvc_type_smm' }],
+          [{ text: '⚡ تنفيذ مباشر / يدوي (Manual)', callback_data: 'adm_addsvc_type_manual', style: 'success' }],
+          [{ text: '📱 رقم افتراضي Hero-SMS (SMS)', callback_data: 'adm_addsvc_type_sms', style: 'success' }],
+          [{ text: '🚀 خدمات سوشيال ميديا (SMM)', callback_data: 'adm_addsvc_type_smm', style: 'success' }],
+          [{ text: '❌ إلغاء والرجوع', callback_data: 'adm_manage_services', style: 'danger' }],
         ],
         'Markdown'
       );
@@ -4826,7 +5336,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `✅ تم تعديل اسم برنامج Hero-SMS (\`${state.code}\`) إلى: *${text}*`,
-        [[{ text: '⚙️ العودة لإعدادات البرنامج', callback_data: `adm_hero_item_${state.code}` }]],
+        [[{ text: '⚙️ العودة لإعدادات البرنامج', callback_data: `adm_hero_item_${state.code}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -4843,7 +5353,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `✅ تم تحديد سعر برنامج Hero-SMS (\`${state.code}\`) إلى \`$${price.toFixed(2)}\` بنجاح!`,
-        [[{ text: '⚙️ العودة لإعدادات البرنامج', callback_data: `adm_hero_item_${state.code}` }]],
+        [[{ text: '⚙️ العودة لإعدادات البرنامج', callback_data: `adm_hero_item_${state.code}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -4862,7 +5372,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `✅ تم تعديل اسم خدمة JAP (#${state.serviceId}) إلى: *${text}*`,
-        [[{ text: '⚙️ العودة لإعدادات الخدمة', callback_data: `adm_jap_item_${state.serviceId}` }]],
+        [[{ text: '⚙️ العودة لإعدادات الخدمة', callback_data: `adm_jap_item_${state.serviceId}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -4879,7 +5389,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `✅ تم تعديل سعر خدمة JAP (#${state.serviceId}) إلى \`$${price.toFixed(2)}\` لكل 1000!`,
-        [[{ text: '⚙️ العودة لإعدادات الخدمة', callback_data: `adm_jap_item_${state.serviceId}` }]],
+        [[{ text: '⚙️ العودة لإعدادات الخدمة', callback_data: `adm_jap_item_${state.serviceId}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -4904,7 +5414,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `✅ تمت إضافة الخدمة #${id}: ${name} ($${price.toFixed(2)})`,
-        [[{ text: '🏷️ فتح إعدادات الخدمة', callback_data: `adm_svc_opts_${id}` }]]
+        [[{ text: '🏷️ فتح إعدادات الخدمة', callback_data: `adm_svc_opts_${id}`, style: 'primary' }]]
       );
       return;
     }
@@ -4920,7 +5430,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `✅ تم تحديث سعر الخدمة إلى $${price.toFixed(2)} بنجاح!`,
-        [[{ text: '🏷️ العودة لإعدادات الخدمة', callback_data: `adm_svc_opts_${state.serviceId}` }]]
+        [[{ text: '🏷️ العودة لإعدادات الخدمة', callback_data: `adm_svc_opts_${state.serviceId}`, style: 'danger' }]]
       );
       return;
     }
@@ -4932,7 +5442,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         updated ? `✅ تم تحديث اسم الخدمة بنجاح إلى: ${updated.name}` : '⚠️ الخدمة غير موجودة.',
-        [[{ text: '🏷️ العودة لإعدادات الخدمة', callback_data: `adm_svc_opts_${state.serviceId}` }]]
+        [[{ text: '🏷️ العودة لإعدادات الخدمة', callback_data: `adm_svc_opts_${state.serviceId}`, style: 'danger' }]]
       );
       return;
     }
@@ -4944,7 +5454,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         updated ? `✅ تم تحديث نص/وصف الخدمة (${updated.name}) بنجاح!` : '⚠️ الخدمة غير موجودة.',
-        [[{ text: '🏷️ العودة لإعدادات الخدمة', callback_data: `adm_svc_opts_${state.serviceId}` }]]
+        [[{ text: '🏷️ العودة لإعدادات الخدمة', callback_data: `adm_svc_opts_${state.serviceId}`, style: 'danger' }]]
       );
       return;
     }
@@ -4955,7 +5465,8 @@ class TelegramBotBridge {
       this.conversations.delete(from.id);
       await this.sendMessage(
         chatId,
-        updated ? `✅ تم تحديث بيانات التحويل لـ (${updated.title}) بنجاح!` : '⚠️ طريقة الدفع غير موجودة.'
+        updated ? `✅ تم تحديث بيانات التحويل لـ (${updated.title}) بنجاح!` : '⚠️ طريقة الدفع غير موجودة.',
+        [[{ text: '🔙 العودة لطرق الدفع', callback_data: 'adm_manage_payments', style: 'danger' }]]
       );
       return;
     }
@@ -4968,7 +5479,9 @@ class TelegramBotBridge {
       this.conversations.delete(from.id);
       const target = db.findUserByIdOrAccount(Number.parseInt(text, 10));
       if (!target) {
-        await this.sendMessage(chatId, '❌ لم يتم العثور على أي مستخدم بهذا المعرف.');
+        await this.sendMessage(chatId, '❌ لم يتم العثور على أي مستخدم بهذا المعرف.', [
+          [{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard', style: 'danger' }],
+        ]);
         return;
       }
       const refStats = db.getReferralStats(target.telegram_id);
@@ -4977,9 +5490,9 @@ class TelegramBotBridge {
         chatId,
         `👤 *بيانات المستخدم:*\n🆔 Account ID: \`${target.account_id}\`\n🆔 TG ID: \`${target.telegram_id}\`\n👤 الاسم: ${target.first_name}\n💵 الرصيد: \`$${target.balance.toFixed(2)}\`\n👥 الإحالات: \`${refStats.count}\` | 📦 الطلبات: \`${orders.length}\`\n🛡️ الحالة: ${target.is_banned ? '⛔ محظور' : '✅ نشط'}`,
         [
-          [{ text: target.is_banned ? '🟢 إلغاء الحظر' : '🔴 حظر المستخدم', callback_data: `adm_toggle_ban_${target.telegram_id}` }],
-          [{ text: '💰 تعديل رصيده', callback_data: 'adm_start_edit_bal' }],
-          [{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard' }],
+          [{ text: target.is_banned ? '🟢 إلغاء الحظر' : '🔴 حظر المستخدم', callback_data: `adm_toggle_ban_${target.telegram_id}`, style: target.is_banned ? 'success' : 'danger' }],
+          [{ text: '💰 تعديل رصيده', callback_data: 'adm_start_edit_bal', style: 'primary' }],
+          [{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard', style: 'danger' }],
         ],
         'Markdown'
       );
@@ -5075,7 +5588,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `✅ تمت إضافة القناة بنجاح: ${parts[1]} (${parts[0]})`,
-        [[{ text: '📢 عرض قنوات الاشتراك الإجباري', callback_data: 'adm_manage_channels' }]]
+        [[{ text: '📢 عرض قنوات الاشتراك الإجباري', callback_data: 'adm_manage_channels', style: 'primary' }]]
       );
       return;
     }
@@ -5092,7 +5605,9 @@ class TelegramBotBridge {
       this.conversations.delete(from.id);
       const res = await smmClient.getServices();
       if (!res.ok) {
-        await this.sendMessage(chatId, `⚠️ ${res.error || 'تعذر جلب خدمات JustAnotherPanel.'}`);
+        await this.sendMessage(chatId, `⚠️ ${res.error || 'تعذر جلب خدمات JustAnotherPanel.'}`, [
+          [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }],
+        ]);
         return;
       }
       const matches = filterJapServices(res.services, 'all', text).slice(0, 12);
@@ -5101,8 +5616,9 @@ class TelegramBotBridge {
           chatId,
           `لم يتم العثور على خدمات مطابقة لـ "${text}" في JustAnotherPanel.`,
           [
-            [{ text: '🔍 بحث جديد في JAP', callback_data: 'jap_search_services' }],
-            [{ text: '🚀 تصفح جميع أقسام JAP', callback_data: 'jap_cats_p_0' }],
+            [{ text: '🔍 بحث جديد في JAP', callback_data: 'jap_search_services', style: 'primary' }],
+            [{ text: '🚀 تصفح جميع أقسام JAP', callback_data: 'jap_cats_p_0', style: 'success' }],
+            [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }],
           ]
         );
         return;
@@ -5111,11 +5627,12 @@ class TelegramBotBridge {
         {
           text: `#${s.service} | ${s.name.slice(0, 34)} — ${this.fmtMoney(s.sellRate, from.id)}/1K`,
           callback_data: `jap_svc_${s.service}`,
+          style: 'success' as const,
         },
       ]);
       kb.push([
-        { text: '🔍 بحث جديد', callback_data: 'jap_search_services' },
-        { text: '🔙 أقسام JAP', callback_data: 'jap_cats_p_0' },
+        { text: '🔍 بحث جديد', callback_data: 'jap_search_services', style: 'primary' },
+        { text: '🔙 أقسام JAP', callback_data: 'jap_cats_p_0', style: 'danger' },
       ]);
       await this.sendMessage(
         chatId,
@@ -5143,9 +5660,8 @@ class TelegramBotBridge {
         chatId,
         `📊 *أرسل الآن الكمية المطلوبة:*\n` +
           `الحد الأدنى: \`${svc.min}\` | الحد الأقصى: \`${svc.max}\`\n` +
-          `السعر لكل 1000: \`${this.fmtMoney(svc.sellRate, from.id)}\`\n\n` +
-          '⚠️ للإلغاء أرسل /cancel',
-        undefined,
+          `السعر لكل 1000: \`${this.fmtMoney(svc.sellRate, from.id)}\``,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: 'cancel_conv', style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -5161,7 +5677,9 @@ class TelegramBotBridge {
         return;
       }
       if (!Number.isFinite(qty) || qty < svc.min || qty > svc.max) {
-        await this.sendMessage(chatId, `⚠️ الكمية يجب أن تكون بين ${svc.min} و ${svc.max}.`);
+        await this.sendMessage(chatId, `⚠️ الكمية يجب أن تكون بين ${svc.min} و ${svc.max}.`, [
+          [{ text: '❌ إلغاء والرجوع', callback_data: 'cancel_conv', style: 'danger' }],
+        ]);
         return;
       }
       const totalCost = calculateSmmTotalCost(svc.rate, qty, smmClient.getProfitMargin());
@@ -5171,7 +5689,10 @@ class TelegramBotBridge {
         await this.sendMessage(
           chatId,
           `⚠️ رصيدك غير كافٍ! التكلفة المطلوبة \`${this.fmtMoney(totalCost, from.id)}\` ورصيدك \`${this.fmtMoney(user?.balance ?? 0, from.id)}\`.`,
-          undefined,
+          [
+            [{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu', style: 'success' }],
+            [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }],
+          ],
           'Markdown'
         );
         return;
@@ -5182,7 +5703,8 @@ class TelegramBotBridge {
       if (!japRes.ok || !japRes.orderId) {
         await this.sendMessage(
           chatId,
-          `⚠️ ${japRes.error || 'تعذر تنفيذ الطلب في JustAnotherPanel.'}\nلم يتم خصم أي رصيد من حسابك.`
+          `⚠️ ${japRes.error || 'تعذر تنفيذ الطلب في JustAnotherPanel.'}\nلم يتم خصم أي رصيد من حسابك.`,
+          [[{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }]]
         );
         return;
       }
@@ -5218,7 +5740,13 @@ class TelegramBotBridge {
           `📊 *الكمية:* \`${qty}\`\n` +
           `💰 *المبلغ المخصوم:* \`${this.fmtMoney(totalCost, from.id)}\`\n` +
           `💵 *الرصيد المتبقي:* \`${this.fmtMoney(remaining, from.id)}\``,
-        [[{ text: '🔄 فحص حالة الطلب في JAP', callback_data: `check_smm_${order.id}` }]],
+        [
+          [{ text: '🔍 متابعة كمية الوصول والمتبقي في JAP', callback_data: `check_smm_${order.id}`, style: 'primary' }],
+          [
+            { text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' },
+            { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
+          ],
+        ],
         'Markdown'
       );
       return;
@@ -5238,7 +5766,9 @@ class TelegramBotBridge {
       const provName = provDef?.name ?? state.providerId;
       const catalog = await fetchProviderFullCatalog(state.providerId, false);
       if (!catalog.ok) {
-        await this.sendMessage(chatId, `⚠️ ${catalog.error || `تعذر جلب خدمات ${provName}.`}`);
+        await this.sendMessage(chatId, `⚠️ ${catalog.error || `تعذر جلب خدمات ${provName}.`}`, [
+          [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }],
+        ]);
         return;
       }
       const q = text.trim().toLowerCase();
@@ -5255,13 +5785,15 @@ class TelegramBotBridge {
           chatId,
           `لم يتم العثور على خدمات مطابقة لـ "${text}" في ${provName}.`,
           [
-            [{ text: `🔍 بحث جديد في ${provName}`, callback_data: `mp_smm_s_${state.providerId}` }],
+            [{ text: `🔍 بحث جديد في ${provName}`, callback_data: `mp_smm_s_${state.providerId}`, style: 'primary' }],
             [
               {
                 text: `👑 تصفح جميع أقسام ${provName}`,
                 callback_data: `mp_smm_${state.providerId}_cats_p_0`,
+                style: 'success',
               },
             ],
+            [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }],
           ]
         );
         return;
@@ -5270,11 +5802,12 @@ class TelegramBotBridge {
         {
           text: `#${s.id} | ${s.name.slice(0, 34)} — ${this.fmtMoney(s.sellPrice, from.id)}/1K`,
           callback_data: `mp_smm_v_${state.providerId}|${s.id}`.slice(0, 64),
+          style: 'success' as const,
         },
       ]);
       kb.push([
-        { text: '🔍 بحث جديد', callback_data: `mp_smm_s_${state.providerId}` },
-        { text: `🔙 أقسام ${provName}`, callback_data: `mp_smm_${state.providerId}_cats_p_0` },
+        { text: '🔍 بحث جديد', callback_data: `mp_smm_s_${state.providerId}`, style: 'primary' },
+        { text: `🔙 أقسام ${provName}`, callback_data: `mp_smm_${state.providerId}_cats_p_0`, style: 'danger' },
       ]);
       await this.sendMessage(
         chatId,
@@ -5306,9 +5839,8 @@ class TelegramBotBridge {
         chatId,
         `📊 *أرسل الآن الكمية المطلوبة (${provName}):*\n` +
           `الحد الأدنى: \`${svc.min ?? 10}\` | الحد الأقصى: \`${svc.max ?? 100000}\`\n` +
-          `السعر لكل 1000: \`${this.fmtMoney(svc.sellPrice, from.id)}\`\n\n` +
-          '⚠️ للإلغاء أرسل /cancel',
-        undefined,
+          `السعر لكل 1000: \`${this.fmtMoney(svc.sellPrice, from.id)}\``,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: 'cancel_conv', style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -5329,7 +5861,9 @@ class TelegramBotBridge {
       const minQty = svc.min ?? 10;
       const maxQty = svc.max ?? 100000;
       if (!Number.isFinite(qty) || qty < minQty || qty > maxQty) {
-        await this.sendMessage(chatId, `⚠️ الكمية يجب أن تكون بين ${minQty} و ${maxQty}.`);
+        await this.sendMessage(chatId, `⚠️ الكمية يجب أن تكون بين ${minQty} و ${maxQty}.`, [
+          [{ text: '❌ إلغاء والرجوع', callback_data: 'cancel_conv', style: 'danger' }],
+        ]);
         return;
       }
       const marginRaw = Number.parseFloat(db.getSetting('provider_profit_margin', '20'));
@@ -5341,7 +5875,10 @@ class TelegramBotBridge {
         await this.sendMessage(
           chatId,
           `⚠️ رصيدك غير كافٍ! التكلفة المطلوبة \`${this.fmtMoney(totalCost, from.id)}\` ورصيدك \`${this.fmtMoney(user?.balance ?? 0, from.id)}\`.`,
-          undefined,
+          [
+            [{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu', style: 'success' }],
+            [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }],
+          ],
           'Markdown'
         );
         return;
@@ -5358,7 +5895,8 @@ class TelegramBotBridge {
       if (!apiRes.ok || !apiRes.externalOrderId) {
         await this.sendMessage(
           chatId,
-          `⚠️ ${apiRes.error || `تعذر تنفيذ الطلب في ${provName}.`}\nلم يتم خصم أي رصيد من حسابك.`
+          `⚠️ ${apiRes.error || `تعذر تنفيذ الطلب في ${provName}.`}\nلم يتم خصم أي رصيد من حسابك.`,
+          [[{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }]]
         );
         return;
       }
@@ -5394,7 +5932,13 @@ class TelegramBotBridge {
           `📊 *الكمية:* \`${qty}\`\n` +
           `💰 *المبلغ المخصوم:* \`${this.fmtMoney(totalCost, from.id)}\`\n` +
           `💵 *الرصيد المتبقي:* \`${this.fmtMoney(remaining, from.id)}\``,
-        [[{ text: `🔄 فحص حالة الطلب في ${provName}`, callback_data: `check_smm_${order.id}` }]],
+        [
+          [{ text: `🔍 متابعة كمية الوصول والمتبقي (${provName})`, callback_data: `check_smm_${order.id}`, style: 'primary' }],
+          [
+            { text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' },
+            { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
+          ],
+        ],
         'Markdown'
       );
       await this.sendMessage(
@@ -5430,27 +5974,28 @@ class TelegramBotBridge {
     const slice = list.slice(safePage * perPage, (safePage + 1) * perPage);
 
     const kb: InlineKeyboard = [
-      [{ text: '🔍 بحث عن برنامج في Hero-SMS', callback_data: 'herosms_search_apps' }],
+      [{ text: '🔍 بحث عن برنامج في Hero-SMS', callback_data: 'herosms_search_apps', style: 'primary' }],
     ];
     for (let i = 0; i < slice.length; i += 2) {
-      const row = [
-        { text: slice[i].arabicName.slice(0, 26), callback_data: `herosms_app_${slice[i].code}_p_0` },
+      const row: InlineKeyboardButton[] = [
+        { text: slice[i].arabicName.slice(0, 26), callback_data: `herosms_app_${slice[i].code}_p_0`, style: 'success' },
       ];
       if (slice[i + 1]) {
         row.push({
           text: slice[i + 1].arabicName.slice(0, 26),
           callback_data: `herosms_app_${slice[i + 1].code}_p_0`,
+          style: 'success',
         });
       }
       kb.push(row);
     }
 
     if (!searchQuery && totalPages > 1) {
-      const navRow = [];
-      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `herosms_apps_p_${safePage - 1}` });
-      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `herosms_apps_p_${safePage}` });
+      const navRow: InlineKeyboardButton[] = [];
+      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `herosms_apps_p_${safePage - 1}`, style: 'primary' });
+      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `herosms_apps_p_${safePage}`, style: 'primary' });
       if (safePage < totalPages - 1) {
-        navRow.push({ text: 'التالي ⬅️', callback_data: `herosms_apps_p_${safePage + 1}` });
+        navRow.push({ text: 'التالي ⬅️', callback_data: `herosms_apps_p_${safePage + 1}`, style: 'primary' });
       }
       kb.push(navRow);
     }
@@ -5488,7 +6033,7 @@ class TelegramBotBridge {
 
     if (!countriesRes.ok || visibleCountries.length === 0) {
       const errText = `⚠️ ${countriesRes.error || 'لا تتوفر دول مفعّلة حالياً لهذا البرنامج في Hero-SMS.'}`;
-      const kb: InlineKeyboard = [[{ text: '🔙 العودة لقائمة البرمجيات', callback_data: 'herosms_apps_p_0' }]];
+      const kb: InlineKeyboard = [[{ text: '🔙 العودة لقائمة البرمجيات', callback_data: 'herosms_apps_p_0', style: 'danger' }]];
       if (msgId) await this.editMessage(chatId, msgId, errText, kb);
       else await this.sendMessage(chatId, errText, kb);
       return;
@@ -5503,19 +6048,20 @@ class TelegramBotBridge {
       {
         text: `${c.arabicCountryName} — ${this.fmtMoney(c.sellPrice, chatId)} (متاح: ${c.count})`,
         callback_data: `herosms_buy_${code}_${c.countryId}`,
+        style: 'success' as const,
       },
     ]);
 
     if (totalPages > 1) {
-      const navRow = [];
-      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `herosms_app_${code}_p_${safePage - 1}` });
-      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `herosms_app_${code}_p_${safePage}` });
+      const navRow: InlineKeyboardButton[] = [];
+      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `herosms_app_${code}_p_${safePage - 1}`, style: 'primary' });
+      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `herosms_app_${code}_p_${safePage}`, style: 'primary' });
       if (safePage < totalPages - 1) {
-        navRow.push({ text: 'التالي ⬅️', callback_data: `herosms_app_${code}_p_${safePage + 1}` });
+        navRow.push({ text: 'التالي ⬅️', callback_data: `herosms_app_${code}_p_${safePage + 1}`, style: 'primary' });
       }
       kb.push(navRow);
     }
-    kb.push([{ text: '🔙 العودة لجميع برمجيات Hero-SMS', callback_data: 'herosms_apps_p_0' }]);
+    kb.push([{ text: '🔙 العودة لجميع برمجيات Hero-SMS', callback_data: 'herosms_apps_p_0', style: 'danger' }]);
 
     const text =
       `📱 *البرنامج:* ${appLabel} (\`${code}\`)\n` +
@@ -5636,17 +6182,17 @@ class TelegramBotBridge {
     const slice = res.categories.slice(startIdx, startIdx + perPage);
 
     const kb: InlineKeyboard = [
-      [{ text: '🔍 بحث مباشر في جميع خدمات JAP', callback_data: 'jap_search_services' }],
+      [{ text: '🔍 بحث مباشر في جميع خدمات JAP', callback_data: 'jap_search_services', style: 'primary' }],
       ...slice.map((cat, idx) => [
-        { text: `📂 ${cat.slice(0, 48)}`, callback_data: `jap_cat_${startIdx + idx}_p_0` },
+        { text: `📂 ${cat.slice(0, 48)}`, callback_data: `jap_cat_${startIdx + idx}_p_0`, style: 'success' as const },
       ]),
     ];
 
     if (totalPages > 1) {
-      const navRow = [];
-      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `jap_cats_p_${safePage - 1}` });
-      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `jap_cats_p_${safePage}` });
-      if (safePage < totalPages - 1) navRow.push({ text: 'التالي ⬅️', callback_data: `jap_cats_p_${safePage + 1}` });
+      const navRow: InlineKeyboardButton[] = [];
+      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `jap_cats_p_${safePage - 1}`, style: 'primary' });
+      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `jap_cats_p_${safePage}`, style: 'primary' });
+      if (safePage < totalPages - 1) navRow.push({ text: 'التالي ⬅️', callback_data: `jap_cats_p_${safePage + 1}`, style: 'primary' });
       kb.push(navRow);
     }
     kb.push(...this.getBackMainButtonRow());
@@ -5687,19 +6233,20 @@ class TelegramBotBridge {
       {
         text: `#${s.service} | ${s.name.slice(0, 32)} — ${this.fmtMoney(s.sellRate, chatId)}/1K`,
         callback_data: `jap_svc_${s.service}`,
+        style: 'success' as const,
       },
     ]);
 
     if (totalPages > 1) {
-      const navRow = [];
-      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `jap_cat_${catIdx}_p_${safePage - 1}` });
-      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `jap_cat_${catIdx}_p_${safePage}` });
+      const navRow: InlineKeyboardButton[] = [];
+      if (safePage > 0) navRow.push({ text: '➡️ السابق', callback_data: `jap_cat_${catIdx}_p_${safePage - 1}`, style: 'primary' });
+      navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: `jap_cat_${catIdx}_p_${safePage}`, style: 'primary' });
       if (safePage < totalPages - 1) {
-        navRow.push({ text: 'التالي ⬅️', callback_data: `jap_cat_${catIdx}_p_${safePage + 1}` });
+        navRow.push({ text: 'التالي ⬅️', callback_data: `jap_cat_${catIdx}_p_${safePage + 1}`, style: 'primary' });
       }
       kb.push(navRow);
     }
-    kb.push([{ text: '🔙 العودة لأقسام JAP', callback_data: 'jap_cats_p_0' }]);
+    kb.push([{ text: '🔙 العودة لأقسام JAP', callback_data: 'jap_cats_p_0', style: 'danger' }]);
 
     const text =
       `📂 *قسم JAP:* ${catName}\n` +
@@ -5734,8 +6281,8 @@ class TelegramBotBridge {
       `🛡️ *الضمان (Refill):* ${svc.refill ? 'نعم' : 'لا'} | *الإلغاء:* ${svc.cancel ? 'متاح' : 'غير متاح'}`;
 
     const kb: InlineKeyboard = [
-      [{ text: '✅ طلب هذه الخدمة الآن', callback_data: `jap_order_start_${svc.service}` }],
-      [{ text: '🔙 العودة لأقسام JAP', callback_data: 'jap_cats_p_0' }],
+      [{ text: '✅ طلب هذه الخدمة الآن', callback_data: `jap_order_start_${svc.service}`, style: 'success' }],
+      [{ text: '🔙 العودة لأقسام JAP', callback_data: 'jap_cats_p_0', style: 'danger' }],
     ];
 
     if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
@@ -5773,7 +6320,8 @@ class TelegramBotBridge {
         if (!smmRes.ok) {
           await this.sendMessage(
             chatId,
-            `⚠️ ${smmRes.error || `تعذر إرسال الطلب إلى ${providerName}.`}\nلم يتم خصم أي رصيد من حسابك.`
+            `⚠️ ${smmRes.error || `تعذر إرسال الطلب إلى ${providerName}.`}\nلم يتم خصم أي رصيد من حسابك.`,
+            [[{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }]]
           );
           return;
         }
@@ -5793,7 +6341,10 @@ class TelegramBotBridge {
     });
 
     if (!order) {
-      await this.sendMessage(chatId, '⚠️ فشل تنفيذ الطلب: رصيدك غير كافٍ أو حدث خطأ.');
+      await this.sendMessage(chatId, '⚠️ فشل تنفيذ الطلب: رصيدك غير كافٍ أو حدث خطأ.', [
+        [{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu', style: 'success' }],
+        [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }],
+      ]);
       return;
     }
 
@@ -5814,7 +6365,22 @@ class TelegramBotBridge {
     if (externalOrderId) {
       successText += `🌐 *${providerName || 'API'} Order ID:* \`#${externalOrderId}\`\n`;
     }
-    await this.sendMessage(chatId, successText, undefined, 'Markdown');
+    const orderKb: InlineKeyboard = [];
+    if (order.api_type === 'smm' || order.external_order_id) {
+      orderKb.push([
+        { text: '🔍 متابعة كمية الوصول والمتبقي', callback_data: `check_smm_${order.id}`, style: 'primary' },
+      ]);
+    } else if (order.api_type === 'sms' && order.status === 'processing') {
+      orderKb.push([
+        { text: '📩 استلام الكود', callback_data: `chk_sms_${order.id}`, style: 'success' },
+        { text: '🔄 تغيير الرقم', callback_data: `swap_sms_${order.id}`, style: 'primary' },
+      ]);
+    }
+    orderKb.push([
+      { text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' },
+      { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
+    ]);
+    await this.sendMessage(chatId, successText, orderKb, 'Markdown');
 
     // Notify Admin
     await this.sendMessage(
@@ -5851,7 +6417,7 @@ class TelegramBotBridge {
   private async showManageBotButtons(chatId: number, editMessageId?: number): Promise<void> {
     const buttons = db.getBotButtons(true);
     const kb: InlineKeyboard = [
-      [{ text: '➕ إضافة زر جديد وربطه بخدمة', callback_data: 'adm_add_btn_start' }],
+      [{ text: '➕ إضافة زر جديد وربطه بخدمة', callback_data: 'adm_add_btn_start', style: 'success' }],
     ];
 
     for (const btn of buttons) {
@@ -5861,19 +6427,20 @@ class TelegramBotBridge {
         {
           text: `${badge} ${widthIcon} ${btn.label}`,
           callback_data: `adm_btn_opts_${btn.id}`,
+          style: btn.is_active ? 'success' : 'primary',
         },
       ]);
     }
 
     if (buttons.length > 0) {
       kb.push([
-        { text: '🗑️ إلغاء وحذف جميع الأزرار (البدء من الصفر)', callback_data: 'adm_btn_clear_all' },
+        { text: '🗑️ إلغاء وحذف جميع الأزرار (البدء من الصفر)', callback_data: 'adm_btn_clear_all', style: 'danger' },
       ]);
     }
     kb.push([
-      { text: '🔄 استعادة الأزرار الافتراضية', callback_data: 'adm_btn_reset_defaults' },
+      { text: '🔄 استعادة الأزرار الافتراضية', callback_data: 'adm_btn_reset_defaults', style: 'primary' },
     ]);
-    kb.push([{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard' }]);
+    kb.push([{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard', style: 'danger' }]);
 
     const text =
       '🎛️ *إدارة أزرار القائمة الرئيسية للبوت*\n' +
@@ -5909,25 +6476,27 @@ class TelegramBotBridge {
 
     const kb: InlineKeyboard = [
       [
-        { text: '✏️ تغيير اسم الزر', callback_data: `adm_btn_rename_${btn.id}` },
-        { text: '🔗 ربط بخدمة أخرى', callback_data: `adm_btn_relink_svc_${btn.id}_p_0` },
+        { text: '✏️ تغيير اسم الزر', callback_data: `adm_btn_rename_${btn.id}`, style: 'primary' },
+        { text: '🔗 ربط بخدمة أخرى', callback_data: `adm_btn_relink_svc_${btn.id}_p_0`, style: 'success' },
       ],
       [
         {
           text: btn.is_active ? '🙈 إخفاء الزر' : '👁️ إظهار الزر',
           callback_data: `adm_btn_toggle_${btn.id}`,
+          style: 'primary',
         },
         {
           text: btn.row_width === 'full' ? '↔️ جعله نصف صف' : '↔️ جعله عرض كامل',
           callback_data: `adm_btn_width_${btn.id}`,
+          style: 'primary',
         },
       ],
       [
-        { text: '⬆️ تحريك لأعلى', callback_data: `adm_btn_up_${btn.id}` },
-        { text: '⬇️ تحريك لأسفل', callback_data: `adm_btn_down_${btn.id}` },
+        { text: '⬆️ تحريك لأعلى', callback_data: `adm_btn_up_${btn.id}`, style: 'primary' },
+        { text: '⬇️ تحريك لأسفل', callback_data: `adm_btn_down_${btn.id}`, style: 'primary' },
       ],
-      [{ text: '🗑️ حذف الزر نهائياً', callback_data: `adm_btn_del_${btn.id}` }],
-      [{ text: '🔙 العودة لإدارة الأزرار', callback_data: 'adm_manage_buttons' }],
+      [{ text: '🗑️ حذف الزر نهائياً', callback_data: `adm_btn_del_${btn.id}`, style: 'danger' }],
+      [{ text: '🔙 العودة لإدارة الأزرار', callback_data: 'adm_manage_buttons', style: 'danger' }],
     ];
 
     await this.editMessage(chatId, editMessageId, text, kb, 'Markdown');
@@ -5951,6 +6520,7 @@ class TelegramBotBridge {
           opts.mode === 'create'
             ? `adm_addbtn_bind_svc_${s.id}`
             : `adm_relink_bind_svc_${opts.btnId}_${s.id}`,
+        style: 'success' as const,
       },
     ]);
 
@@ -5962,6 +6532,7 @@ class TelegramBotBridge {
           opts.mode === 'create'
             ? `adm_addbtn_pick_svc_p_${safePage - 1}`
             : `adm_btn_relink_svc_${opts.btnId}_p_${safePage - 1}`,
+        style: 'primary',
       });
     }
     if (safePage < totalPages - 1) {
@@ -5971,6 +6542,7 @@ class TelegramBotBridge {
           opts.mode === 'create'
             ? `adm_addbtn_pick_svc_p_${safePage + 1}`
             : `adm_btn_relink_svc_${opts.btnId}_p_${safePage + 1}`,
+        style: 'primary',
       });
     }
     if (navRow.length > 0) kb.push(navRow);
@@ -5979,6 +6551,7 @@ class TelegramBotBridge {
       {
         text: '🔙 رجوع',
         callback_data: opts.mode === 'create' ? 'adm_manage_buttons' : `adm_btn_opts_${opts.btnId}`,
+        style: 'danger',
       },
     ]);
 
@@ -6010,8 +6583,8 @@ class TelegramBotBridge {
         `⚠️ *${provName}*\n` +
         `${catalog.error || 'تعذر جلب قائمة البرمجيات من المزود حالياً.'}`;
       const kb: InlineKeyboard = [
-        [{ text: '🌐 جميع المزودين', callback_data: 'all_api_providers' }],
-        [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu' }],
+        [{ text: '🌐 جميع المزودين', callback_data: 'all_api_providers', style: 'primary' }],
+        [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }],
       ];
       if (msgId) await this.editMessage(chatId, msgId, errText, kb, 'Markdown');
       else await this.sendMessage(chatId, errText, kb, 'Markdown');
@@ -6034,7 +6607,7 @@ class TelegramBotBridge {
     const slice = filtered.slice(safePage * perPage, (safePage + 1) * perPage);
 
     const kb: InlineKeyboard = [
-      [{ text: `🔍 بحث سريع في برمجيات ${provName}`, callback_data: `mp_sms_s_${providerId}` }],
+      [{ text: `🔍 بحث سريع في برمجيات ${provName}`, callback_data: `mp_sms_s_${providerId}`, style: 'primary' }],
     ];
 
     for (let i = 0; i < slice.length; i += 2) {
@@ -6042,13 +6615,13 @@ class TelegramBotBridge {
       const first = slice[i];
       const cb1 = `mp_sms_a_${providerId}|${first.id}|0`;
       if (Buffer.byteLength(cb1, 'utf8') <= 64) {
-        row.push({ text: first.name.slice(0, 26), callback_data: cb1 });
+        row.push({ text: first.name.slice(0, 26), callback_data: cb1, style: 'success' });
       }
       const second = slice[i + 1];
       if (second) {
         const cb2 = `mp_sms_a_${providerId}|${second.id}|0`;
         if (Buffer.byteLength(cb2, 'utf8') <= 64) {
-          row.push({ text: second.name.slice(0, 26), callback_data: cb2 });
+          row.push({ text: second.name.slice(0, 26), callback_data: cb2, style: 'success' });
         }
       }
       if (row.length > 0) kb.push(row);
@@ -6057,21 +6630,22 @@ class TelegramBotBridge {
     if (!searchQuery && totalPages > 1) {
       const navRow: InlineKeyboardButton[] = [];
       if (safePage > 0) {
-        navRow.push({ text: '➡️ السابق', callback_data: `mp_sms_${providerId}_p_${safePage - 1}` });
+        navRow.push({ text: '➡️ السابق', callback_data: `mp_sms_${providerId}_p_${safePage - 1}`, style: 'primary' });
       }
       navRow.push({
         text: `${safePage + 1}/${totalPages}`,
         callback_data: `mp_sms_${providerId}_p_${safePage}`,
+        style: 'primary',
       });
       if (safePage < totalPages - 1) {
-        navRow.push({ text: 'التالي ⬅️', callback_data: `mp_sms_${providerId}_p_${safePage + 1}` });
+        navRow.push({ text: 'التالي ⬅️', callback_data: `mp_sms_${providerId}_p_${safePage + 1}`, style: 'primary' });
       }
       kb.push(navRow);
     }
 
     kb.push([
-      { text: '🌐 جميع المزودين', callback_data: 'all_api_providers' },
-      { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu' },
+      { text: '🌐 جميع المزودين', callback_data: 'all_api_providers', style: 'primary' },
+      { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
     ]);
 
     const header = searchQuery
@@ -6102,7 +6676,7 @@ class TelegramBotBridge {
     const res = await fetchProviderServiceCountries(providerId, appId, false);
     if (!res.ok || res.countries.length === 0) {
       const kb: InlineKeyboard = [
-        [{ text: `🔙 العودة لبرمجيات ${provName}`, callback_data: `mp_sms_${providerId}_p_0` }],
+        [{ text: `🔙 العودة لبرمجيات ${provName}`, callback_data: `mp_sms_${providerId}_p_0`, style: 'danger' }],
       ];
       const msg =
         `⚠️ *${provName} — ${appLabel}*\n` +
@@ -6126,6 +6700,7 @@ class TelegramBotBridge {
         {
           text: `${c.countryName.slice(0, 26)}${stockTxt} — ${this.fmtMoney(c.sellPrice, chatId)}`,
           callback_data: cb,
+          style: 'success',
         },
       ]);
     }
@@ -6136,18 +6711,18 @@ class TelegramBotBridge {
       const currCb = `mp_sms_a_${providerId}|${appId}|${safePage}`;
       const nextCb = `mp_sms_a_${providerId}|${appId}|${safePage + 1}`;
       if (safePage > 0 && Buffer.byteLength(prevCb, 'utf8') <= 64) {
-        navRow.push({ text: '➡️ السابق', callback_data: prevCb });
+        navRow.push({ text: '➡️ السابق', callback_data: prevCb, style: 'primary' });
       }
       if (Buffer.byteLength(currCb, 'utf8') <= 64) {
-        navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: currCb });
+        navRow.push({ text: `${safePage + 1}/${totalPages}`, callback_data: currCb, style: 'primary' });
       }
       if (safePage < totalPages - 1 && Buffer.byteLength(nextCb, 'utf8') <= 64) {
-        navRow.push({ text: 'التالي ⬅️', callback_data: nextCb });
+        navRow.push({ text: 'التالي ⬅️', callback_data: nextCb, style: 'primary' });
       }
       if (navRow.length > 0) kb.push(navRow);
     }
 
-    kb.push([{ text: `🔙 العودة لبرمجيات ${provName}`, callback_data: `mp_sms_${providerId}_p_0` }]);
+    kb.push([{ text: `🔙 العودة لبرمجيات ${provName}`, callback_data: `mp_sms_${providerId}_p_0`, style: 'danger' }]);
 
     const text =
       `📱 *تطبيق:* ${appLabel} (${provName})\n` +
@@ -6194,7 +6769,10 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         `⚠️ *رصيدك غير كافٍ!*\nالسعر المطلوب: \`${this.fmtMoney(sellPrice, user)}\`\nرصيدك الحالي: \`${this.fmtMoney(user.balance, user)}\``,
-        [[{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu' }]],
+        [
+          [{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu', style: 'success' }],
+          [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }],
+        ],
         'Markdown'
       );
       return;
@@ -6277,8 +6855,8 @@ class TelegramBotBridge {
         `⚠️ *${provName}*\n` +
         `${catalog.error || 'تعذر جلب الخدمات من المزود حالياً.'}`;
       const kb: InlineKeyboard = [
-        [{ text: '🌐 جميع المزودين', callback_data: 'all_api_providers' }],
-        [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu' }],
+        [{ text: '🌐 جميع المزودين', callback_data: 'all_api_providers', style: 'primary' }],
+        [{ text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }],
       ];
       if (msgId) await this.editMessage(chatId, msgId, msg, kb, 'Markdown');
       else await this.sendMessage(chatId, msg, kb, 'Markdown');
@@ -6292,7 +6870,7 @@ class TelegramBotBridge {
     const slice = categories.slice(safePage * perPage, (safePage + 1) * perPage);
 
     const kb: InlineKeyboard = [
-      [{ text: `🔍 بحث في جميع خدمات ${provName}`, callback_data: `mp_smm_s_${providerId}` }],
+      [{ text: `🔍 بحث في جميع خدمات ${provName}`, callback_data: `mp_smm_s_${providerId}`, style: 'primary' }],
     ];
 
     slice.forEach((cat, idx) => {
@@ -6301,6 +6879,7 @@ class TelegramBotBridge {
         {
           text: `📂 ${cat.slice(0, 44)}`,
           callback_data: `mp_smm_c_${providerId}|${globalIdx}|0`,
+          style: 'success',
         },
       ]);
     });
@@ -6311,24 +6890,27 @@ class TelegramBotBridge {
         navRow.push({
           text: '➡️ السابق',
           callback_data: `mp_smm_${providerId}_cats_p_${safePage - 1}`,
+          style: 'primary',
         });
       }
       navRow.push({
         text: `${safePage + 1}/${totalPages}`,
         callback_data: `mp_smm_${providerId}_cats_p_${safePage}`,
+        style: 'primary',
       });
       if (safePage < totalPages - 1) {
         navRow.push({
           text: 'التالي ⬅️',
           callback_data: `mp_smm_${providerId}_cats_p_${safePage + 1}`,
+          style: 'primary',
         });
       }
       kb.push(navRow);
     }
 
     kb.push([
-      { text: '🌐 جميع المزودين', callback_data: 'all_api_providers' },
-      { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu' },
+      { text: '🌐 جميع المزودين', callback_data: 'all_api_providers', style: 'primary' },
+      { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
     ]);
 
     const text =
@@ -6374,6 +6956,7 @@ class TelegramBotBridge {
       {
         text: `#${s.id} | ${s.name.slice(0, 32)} — ${this.fmtMoney(s.sellPrice, chatId)}/1K`,
         callback_data: `mp_smm_v_${providerId}|${s.id}`.slice(0, 64),
+        style: 'success' as const,
       },
     ]);
 
@@ -6383,23 +6966,26 @@ class TelegramBotBridge {
         navRow.push({
           text: '➡️ السابق',
           callback_data: `mp_smm_c_${providerId}|${catIdx}|${safePage - 1}`,
+          style: 'primary',
         });
       }
       navRow.push({
         text: `${safePage + 1}/${totalPages}`,
         callback_data: `mp_smm_c_${providerId}|${catIdx}|${safePage}`,
+        style: 'primary',
       });
       if (safePage < totalPages - 1) {
         navRow.push({
           text: 'التالي ⬅️',
           callback_data: `mp_smm_c_${providerId}|${catIdx}|${safePage + 1}`,
+          style: 'primary',
         });
       }
       kb.push(navRow);
     }
 
     kb.push([
-      { text: `🔙 العودة لأقسام ${provName}`, callback_data: `mp_smm_${providerId}_cats_p_0` },
+      { text: `🔙 العودة لأقسام ${provName}`, callback_data: `mp_smm_${providerId}_cats_p_0`, style: 'danger' },
     ]);
 
     const text =
@@ -6439,8 +7025,8 @@ class TelegramBotBridge {
       `🛡️ *الضمان (Refill):* ${svc.refill ? 'نعم' : 'لا'} | *الإلغاء:* ${svc.cancel ? 'متاح' : 'غير متاح'}`;
 
     const kb: InlineKeyboard = [
-      [{ text: '✅ طلب هذه الخدمة الآن', callback_data: `mp_smm_o_${providerId}|${svc.id}` }],
-      [{ text: `🔙 العودة لأقسام ${provName}`, callback_data: `mp_smm_${providerId}_cats_p_0` }],
+      [{ text: '✅ طلب هذه الخدمة الآن', callback_data: `mp_smm_o_${providerId}|${svc.id}`, style: 'success' }],
+      [{ text: `🔙 العودة لأقسام ${provName}`, callback_data: `mp_smm_${providerId}_cats_p_0`, style: 'danger' }],
     ];
 
     if (msgId) await this.editMessage(chatId, msgId, text, kb, 'Markdown');
@@ -6500,7 +7086,7 @@ class TelegramBotBridge {
             `${event.error || `لا تتوفر أرقام بديلة حالياً في ${event.providerName}.`}\n` +
             `💵 *المبلغ المسترد:* \`${this.fmtMoney(event.refundedAmount ?? 0, chatId)}\`\n` +
             `💳 *رصيدك الحالي:* \`${this.fmtMoney(event.newBalance ?? 0, chatId)}\``,
-          [[{ text: '📱 تصفح برمجيات الأرقام', callback_data: 'all_api_providers' }]],
+          [[{ text: '📱 تصفح برمجيات الأرقام', callback_data: 'all_api_providers', style: 'success' }]],
           'Markdown'
         );
       }

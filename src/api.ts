@@ -4,6 +4,7 @@ import type {
   AdminOverviewData,
   BootstrapData,
   BotButtonRowWidth,
+  BotButtonStyle,
   BotButtonTargetType,
   BotCommandActionType,
   BotCommandRecord,
@@ -285,6 +286,7 @@ export const api = {
     reply_message?: string | null;
     parent_button_id?: number | null;
     row_width: BotButtonRowWidth;
+    button_style?: BotButtonStyle;
     is_active?: boolean;
   }) =>
     request<{ button: BotMenuButtonRecord; botButtons: BotMenuButtonRecord[] }>(
@@ -303,6 +305,7 @@ export const api = {
       reply_message?: string | null;
       parent_button_id?: number | null;
       row_width: BotButtonRowWidth;
+      button_style?: BotButtonStyle;
       is_active?: boolean;
     }>,
     parentButtonId?: number | null
@@ -329,6 +332,7 @@ export const api = {
       reply_message?: string | null;
       parent_button_id?: number | null;
       row_width?: BotButtonRowWidth;
+      button_style?: BotButtonStyle;
       is_active?: boolean;
     }
   ) =>
@@ -387,6 +391,7 @@ export const api = {
     key: string;
     label?: string;
     is_active?: boolean;
+    button_style?: BotButtonStyle;
   }) =>
     request<{ ok: boolean; defaultSystemButtons: DefaultSystemButtonsConfig }>(
       '/api/admin/default-buttons/system',
@@ -782,8 +787,21 @@ export const api = {
       charge?: string;
       startCount?: string;
       remains?: string;
+      delivered?: number | null;
+      remainsCount?: number | null;
+      progressPct?: number;
+      currentCount?: number | null;
+      statusLabelAr?: string;
       order: OrderRecord;
     }>(`/api/orders/${orderId}/check-smm`, { method: 'POST' }),
+
+  checkActiveSmmOrders: () =>
+    request<{
+      ok: boolean;
+      checkedCount: number;
+      updatedCount: number;
+      failedCount: number;
+    }>('/api/admin/orders/check-smm-active', { method: 'POST' }),
 
   syncProviders: (profitMargin?: number) =>
     request<{

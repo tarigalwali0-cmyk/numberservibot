@@ -64,6 +64,35 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
   const [quantity, setQuantity] = useState<number>(1);
   const [submitting, setSubmitting] = useState(false);
   const [busySmsOrderId, setBusySmsOrderId] = useState<number | null>(null);
+  const [busySmmCheckId, setBusySmmCheckId] = useState<number | null>(null);
+  const [smmLiveStatus, setSmmLiveStatus] = useState<
+    Record<number, { status?: string; startCount?: string; remains?: string }>
+  >({});
+
+  const handleCheckSmmStatus = async (orderId: number) => {
+    setBusySmmCheckId(orderId);
+    try {
+      const res = await api.checkSmmOrderStatus(orderId);
+      await onRefresh();
+      setSmmLiveStatus((prev) => ({
+        ...prev,
+        [orderId]: {
+          status: res.status,
+          startCount: res.startCount,
+          remains: res.remains,
+        },
+      }));
+      onNotify(
+        `حالة المزود: ${res.status || 'محدثة'}${res.remains !== undefined ? ` · المتبقي: ${res.remains}` : ''}`,
+        'success',
+        { title: 'تحديث طلب SMM', duration: 4000 }
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر فحص حالة SMM.', 'error');
+    } finally {
+      setBusySmmCheckId(null);
+    }
+  };
 
   // Deposit form state
   const paymentKeys = Object.keys(data.paymentMethods);
@@ -175,6 +204,12 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
       setSection('orders');
       if (res.order.phone_number) {
         onNotify(`تم حجز الرقم ${res.order.phone_number} بنجاح! يمكنك فحص الكود من قائمة طلباتي.`);
+      } else if (res.order.api_type === 'smm') {
+        onNotify(
+          `🚀 تم إرسال طلب SMM #${res.order.id} بنجاح!\nالهدف: ${res.order.target_link}\nالكمية: ${res.order.quantity}\nالتكلفة: ${fmtMoney(res.order.cost)}\nتم الانتقال لقائمة طلباتي لتتبع حالة الوصول والمتبقي.`,
+          'success',
+          { title: 'نجاح طلب سوشيال ميديا (SMM)', duration: 7000 }
+        );
       } else {
         onNotify(`تم تأكيد الطلب #${res.order.id} وخصم ${fmtMoney(res.order.cost)} بنجاح.`);
       }
@@ -856,21 +891,32 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                       <span className="font-mono text-xs text-slate-400">#{order.id}</span>
                       <span className="font-bold text-white">{order.service_name}</span>
                     </div>
-                    <span
-                      className={`rounded-md px-2.5 py-0.5 text-xs font-semibold ${
-                        order.status === 'completed'
-                          ? 'bg-emerald-500/15 text-emerald-300'
-                          : order.status === 'cancelled'
-                            ? 'bg-rose-500/15 text-rose-300'
-                            : 'bg-sky-500/15 text-sky-300'
-                      }`}
-                    >
-                      {order.status === 'completed'
-                        ? 'مكتمل'
-                        : order.status === 'cancelled'
-                          ? 'ملغي ومسترد'
-                          : 'قيد التنفيذ'}
-                    </span>
+                    {(() => {
+                      const st = order.status;
+                      const badgeCls =
+                        st === 'completed'
+                          ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-300'
+                          : st === 'cancelled'
+                            ? 'border-rose-500/30 bg-rose-500/15 text-rose-300'
+                            : st === 'processing'
+                              ? 'border-sky-500/30 bg-sky-500/15 text-sky-300'
+                              : 'border-amber-500/30 bg-amber-500/15 text-amber-300';
+                      const stLabel =
+                        st === 'completed'
+                          ? 'مكتمل'
+                          : st === 'cancelled'
+                            ? 'ملغي ومسترد'
+                            : st === 'processing'
+                              ? 'قيد التنفيذ'
+                              : 'معلق';
+                      const Icon = st === 'completed' ? CheckCircle2 : st === 'cancelled' ? XCircle : RefreshCw;
+                      return (
+                        <span className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-bold ${badgeCls}`}>
+                          <Icon className={`h-3.5 w-3.5 ${st === 'processing' || st === 'pending' ? 'animate-spin' : ''}`} />
+                          <span>{stLabel}</span>
+                        </span>
+                      );
+                    })()}
                   </div>
 
                   <div className="grid gap-2 text-xs text-slate-300 sm:grid-cols-3">
@@ -904,6 +950,54 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                       >
                         <Copy className="h-3.5 w-3.5" /> نسخ الكود
                       </button>
+                    </div>
+                  )}
+
+                  {(order.api_type === 'smm' || order.external_order_id) && (
+                    <div className="space-y-2.5 pt-1" data-testid={`smm-tracking-${order.id}`}>
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-3 text-xs">
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2 text-sky-200 font-bold">
+                            <span>🚀 متابعة طلب SMM الفورية من المزود</span>
+                            {order.external_order_id && (
+                              <span className="rounded bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-sky-300" dir="ltr">
+                                #{order.external_order_id}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-slate-300 text-xs">
+                            {smmLiveStatus[order.id]?.startCount !== undefined && (
+                              <div>
+                                عدد البداية (Start): <span className="font-mono font-bold text-white">{smmLiveStatus[order.id]?.startCount}</span>
+                              </div>
+                            )}
+                            {smmLiveStatus[order.id]?.remains !== undefined && (
+                              <div>
+                                الكمية المتبقية (Remains): <span className="font-mono font-bold text-amber-300">{smmLiveStatus[order.id]?.remains}</span>
+                              </div>
+                            )}
+                            {smmLiveStatus[order.id]?.status && (
+                              <div>
+                                حالة المزود الخارجي: <span className="font-mono font-bold text-emerald-300">{smmLiveStatus[order.id]?.status}</span>
+                              </div>
+                            )}
+                            {!smmLiveStatus[order.id] && (
+                              <div className="text-slate-400">
+                                اضغط على زر «تحقق وفحص الحالة» لجلب كمية الوصول والمتبقي الحالية من المزود.
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busySmmCheckId === order.id}
+                          onClick={() => void handleCheckSmmStatus(order.id)}
+                          className="flex items-center gap-1.5 rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400 transition disabled:opacity-50"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${busySmmCheckId === order.id ? 'animate-spin' : ''}`} />
+                          {busySmmCheckId === order.id ? 'جاري الفحص...' : '🔍 تحقق وفحص الحالة'}
+                        </button>
+                      </div>
                     </div>
                   )}
 

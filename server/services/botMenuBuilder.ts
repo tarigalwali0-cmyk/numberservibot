@@ -165,7 +165,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     is_system: true,
   },
   {
-    label: '📦 طلباتي الأخيرة',
+    label: '📦 طلباتي',
     target_type: 'builtin',
     target_value: 'my_orders',
     parent_button_id: null,
@@ -187,7 +187,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     is_system: true,
   },
   {
-    label: '💬 الدعم الفني والاستفسارات',
+    label: '💬 الاستفسارات والدعم الفني',
     target_type: 'builtin',
     target_value: 'contact_support',
     parent_button_id: null,

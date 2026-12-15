@@ -692,28 +692,35 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                 return (
                   <div
                     key={svc.id}
-                    className="storefront-service-card flex flex-col justify-between rounded-2xl p-5"
+                    className="storefront-service-card group flex flex-col justify-between rounded-2xl p-5 transition-all duration-300 hover:-translate-y-1.5 hover:border-sky-500/50 hover:shadow-2xl hover:shadow-sky-500/15"
                   >
                     <div className="space-y-3">
                       <div className="flex items-start justify-between gap-2">
-                        <span className="text-xs text-slate-400">
-                          {data.isAdmin ? `${svc.category_icon} ${svc.category_name}` : '🏷️ خدمة متوفرة'}
+                        <span className="inline-flex items-center gap-1.5 text-xs text-slate-400 group-hover:text-sky-300 transition-colors">
+                          <span className="inline-block transition-transform duration-300 group-hover:scale-125 group-hover:rotate-6">
+                            {svc.category_icon || '🏷️'}
+                          </span>
+                          <span>
+                            {data.isAdmin ? `${svc.category_name}` : 'خدمة متوفرة عالية السرعة'}
+                          </span>
                         </span>
-                        <span className={`shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${badge.cls}`}>
+                        <span className={`shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-transform duration-300 group-hover:scale-105 ${badge.cls}`}>
                           {badge.label}
                         </span>
                       </div>
-                      <h3 className="text-base font-bold text-white leading-snug">{svc.name}</h3>
-                      <p className="text-xs text-slate-400 leading-relaxed">{svc.description}</p>
+                      <h3 className="text-base font-bold text-white leading-snug group-hover:text-sky-200 transition-colors">
+                        {svc.name}
+                      </h3>
+                      <p className="text-xs text-slate-400 leading-relaxed line-clamp-2">{svc.description}</p>
                     </div>
 
-                    <div className="mt-5 space-y-3 border-t border-slate-800 pt-4">
+                    <div className="mt-5 space-y-3 border-t border-slate-800/80 pt-4">
                       <div className="flex items-center justify-between text-xs">
                         <span className="text-slate-400">
                           الحد: <span className="font-mono text-slate-200">{svc.min_amount}</span> —{' '}
                           <span className="font-mono text-slate-200">{svc.max_amount}</span>
                         </span>
-                        <span className="font-mono text-lg font-bold tabular-nums text-emerald-400">
+                        <span className="font-mono text-lg font-bold tabular-nums text-emerald-400 group-hover:scale-105 transition-transform">
                           {fmtMoney(svc.price)}
                         </span>
                       </div>
@@ -721,9 +728,9 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                         type="button"
                         onClick={() => openOrderModal(svc)}
                         disabled={data.currentUser.is_banned}
-                        className="w-full rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-bold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+                        className="w-full rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-md shadow-sky-500/20 transition-all duration-300 hover:bg-sky-400 hover:shadow-lg hover:shadow-sky-500/40 hover:scale-[1.02] disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        طلب الخدمة الآن
+                        طلب الخدمة الآن 🚀
                       </button>
                     </div>
                   </div>

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-14T00:54:39.647Z",
+  "updatedAt": "2026-12-14T23:32:32.658Z",
   "botButtonsClearedIntentionally": false,
   "botButtons": [
     {
@@ -223,214 +223,6 @@
       "is_active": true,
       "is_system": false,
       "created_at": "2026-12-13T22:29:37.863Z"
-    },
-    {
-      "id": 18,
-      "label": "مشاهدات انستقرام فوريه وسريعة",
-      "target_type": "service",
-      "target_value": "30",
-      "reply_message": "اهلا  {user_name}\n\nالخدمه: {service_name}\n\nالسعر لكل 1000 مشاهدة:  {price}\n\nالحد الادنى للطلب :  {min}",
-      "parent_button_id": 10,
-      "row_width": "full",
-      "sort_order": 180,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T22:37:55.435Z"
-    },
-    {
-      "id": 19,
-      "label": "فيتنام (Vietnam)",
-      "target_type": "service",
-      "target_value": "31",
-      "reply_message": null,
-      "parent_button_id": 2,
-      "row_width": "full",
-      "sort_order": 190,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T22:39:21.401Z"
-    },
-    {
-      "id": 20,
-      "label": "الولايات المتحدة الأمريكية",
-      "target_type": "service",
-      "target_value": "32",
-      "reply_message": null,
-      "parent_button_id": 2,
-      "row_width": "full",
-      "sort_order": 200,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T22:40:03.401Z"
-    },
-    {
-      "id": 21,
-      "label": "🇾🇪 اليمن",
-      "target_type": "service",
-      "target_value": "33",
-      "reply_message": null,
-      "parent_button_id": 2,
-      "row_width": "full",
-      "sort_order": 210,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T22:40:47.116Z"
-    },
-    {
-      "id": 22,
-      "label": "💲 تغيير العملة",
-      "target_type": "builtin",
-      "target_value": "currency_menu",
-      "reply_message": null,
-      "parent_button_id": null,
-      "row_width": "half",
-      "sort_order": 220,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T22:44:34.625Z"
-    },
-    {
-      "id": 23,
-      "label": "مشاهدات جميع الفيديوهات وصول سريع",
-      "target_type": "service",
-      "target_value": "34",
-      "reply_message": "اهلا  {user_name}\n\nالخدمه: {service_name}\n\nالسعر:  {price}\n\nالحد الادنى {min}",
-      "parent_button_id": 11,
-      "row_width": "full",
-      "sort_order": 230,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T22:57:33.835Z"
-    },
-    {
-      "id": 24,
-      "label": "تشغيل فديوهات فيسبوك وصول سريع",
-      "target_type": "service",
-      "target_value": "35",
-      "reply_message": null,
-      "parent_button_id": 11,
-      "row_width": "full",
-      "sort_order": 240,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T22:58:19.874Z"
-    },
-    {
-      "id": 25,
-      "label": "مشاهدات ريلزات فيسبوك فوري وصول سريع",
-      "target_type": "service",
-      "target_value": "36",
-      "reply_message": null,
-      "parent_button_id": 11,
-      "row_width": "full",
-      "sort_order": 250,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T22:58:57.209Z"
-    },
-    {
-      "id": 26,
-      "label": "مشاهدات الستوري فيسبوك",
-      "target_type": "service",
-      "target_value": "37",
-      "reply_message": "اهلا  {user_name}\n\nالخدمه: {service_name}\n\nالسعر لكل 1000مشاهدة:  {price}\n\nالحد الادنى {min}",
-      "parent_button_id": 11,
-      "row_width": "full",
-      "sort_order": 260,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T23:01:45.834Z"
-    },
-    {
-      "id": 27,
-      "label": "مشاهدات الستوري +زيارات الملف الشخصي",
-      "target_type": "service",
-      "target_value": "38",
-      "reply_message": "اهلا  {user_name}\n\nالخدمه: {service_name}\n\nالسعر:  {price}\n\nالحد الادنى  {min}",
-      "parent_button_id": 10,
-      "row_width": "full",
-      "sort_order": 270,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T23:04:41.770Z"
-    },
-    {
-      "id": 28,
-      "label": "مشاهدات الستوري انستقرام سريع",
-      "target_type": "service",
-      "target_value": "39",
-      "reply_message": null,
-      "parent_button_id": 10,
-      "row_width": "full",
-      "sort_order": 280,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T23:05:47.019Z"
-    },
-    {
-      "id": 29,
-      "label": "متابعين فيسبوك[LQ] [Refill: 30D] [Max: 1M] [Start Time: 0 - 3 H",
-      "target_type": "service",
-      "target_value": "40",
-      "reply_message": "اهلا  {user_name}\n\nالخدمه: {service_name}\n\nالسعر:  {price}",
-      "parent_button_id": 11,
-      "row_width": "full",
-      "sort_order": 290,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T23:16:22.477Z"
-    },
-    {
-      "id": 30,
-      "label": "متابعين فيسبوك",
-      "target_type": "service",
-      "target_value": "41",
-      "reply_message": null,
-      "parent_button_id": 11,
-      "row_width": "full",
-      "sort_order": 300,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T23:17:24.030Z"
-    },
-    {
-      "id": 31,
-      "label": "مشاهدات وصول سريع بدون ضمان",
-      "target_type": "service",
-      "target_value": "42",
-      "reply_message": "اهلا  {user_name}\n\nالخدمه: {service_name}\n\nالسعر:  {price}",
-      "parent_button_id": 13,
-      "row_width": "full",
-      "sort_order": 310,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T23:23:10.383Z"
-    },
-    {
-      "id": 32,
-      "label": "مشاهدات تيك توك سريعه مع ضمان 30 يوم",
-      "target_type": "service",
-      "target_value": "43",
-      "reply_message": "{service_name}",
-      "parent_button_id": 13,
-      "row_width": "full",
-      "sort_order": 320,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-13T23:24:33.510Z"
-    },
-    {
-      "id": 33,
-      "label": "📦 طلباتي",
-      "target_type": "builtin",
-      "target_value": "my_orders",
-      "reply_message": null,
-      "parent_button_id": null,
-      "row_width": "half",
-      "sort_order": 221,
-      "is_active": true,
-      "is_system": false,
-      "created_at": "2026-12-14T00:54:22.298Z"
     }
   ],
   "categories": [
@@ -911,202 +703,6 @@
       "api_service_id": "Wa:110",
       "provider_name": "Hero-SMS",
       "is_active": true
-    },
-    {
-      "id": 30,
-      "category_id": 0,
-      "name": "مشاهدات انستقرام فوريه وسريعة",
-      "description": "تنفيذ تلقائي فوري",
-      "reply_message": "اهلا  {user_name}\n\nالخدمه: {service_name}\n\nالسعر لكل 1000 مشاهدة:  {price}\n\nالحد الادنى للطلب :  {min}",
-      "price": 0.5,
-      "min_amount": 1000,
-      "max_amount": 1000000,
-      "api_type": "smm",
-      "api_service_id": "5994",
-      "provider_name": "JustAnotherPanel (JAP)",
-      "is_active": true
-    },
-    {
-      "id": 31,
-      "category_id": 0,
-      "name": "فيتنام (Vietnam)",
-      "description": "تنفيذ تلقائي فوري",
-      "reply_message": null,
-      "price": 0.5,
-      "min_amount": 1,
-      "max_amount": 1,
-      "api_type": "sms",
-      "api_service_id": "Wa:10",
-      "provider_name": "GrizzlySMS",
-      "is_active": true
-    },
-    {
-      "id": 32,
-      "category_id": 0,
-      "name": "الولايات المتحدة الأمريكية",
-      "description": "تنفيذ تلقائي فوري",
-      "reply_message": null,
-      "price": 0.5,
-      "min_amount": 1,
-      "max_amount": 1,
-      "api_type": "sms",
-      "api_service_id": "Wa:10",
-      "provider_name": "GrizzlySMS",
-      "is_active": true
-    },
-    {
-      "id": 33,
-      "category_id": 0,
-      "name": "🇾🇪 اليمن",
-      "description": "تنفيذ تلقائي فوري",
-      "reply_message": null,
-      "price": 1.5,
-      "min_amount": 1,
-      "max_amount": 1,
-      "api_type": "sms",
-      "api_service_id": "Wa:30",
-      "provider_name": "GrizzlySMS",
-      "is_active": true
-    },
-    {
-      "id": 34,
-      "category_id": 0,
-      "name": "مشاهدات جميع الفيديوهات وصول سريع",
-      "description": "تنفيذ تلقائي فوري",
-      "reply_message": "اهلا  {user_name}\n\nالخدمه: {service_name}\n\nالسعر:  {price}\n\nالحد الادنى {min}",
-      "price": 0.1,
-      "min_amount": 1000,
-      "max_amount": 1000000,
-      "api_type": "smm",
-      "api_service_id": "8953",
-      "provider_name": "JustAnotherPanel (JAP)",
-      "is_active": true
-    },
-    {
-      "id": 35,
-      "category_id": 0,
-      "name": "تشغيل فديوهات فيسبوك وصول سريع",
-      "description": "تنفيذ تلقائي فوري",
-      "reply_message": null,
-      "price": 0.1,
-      "min_amount": 1000,
-      "max_amount": 1000000,
-      "api_type": "smm",
-      "api_service_id": "9101",
-      "provider_name": "JustAnotherPanel (JAP)",
-      "is_active": true
-    },
-    {
-      "id": 36,
-      "category_id": 0,
-      "name": "مشاهدات ريلزات فيسبوك فوري وصول سريع",
-      "description": "تنفيذ تلقائي فوري",
-      "reply_message": null,
-      "price": 0.1,
-      "min_amount": 1000,
-      "max_amount": 1000000,
-      "api_type": "smm",
-      "api_service_id": "9604",
-      "provider_name": "JustAnotherPanel (JAP)",
-      "is_active": true
-    },
-    {
-      "id": 37,
-      "category_id": 0,
-      "name": "مشاهدات الستوري فيسبوك",
-      "description": "تنفيذ تلقائي فوري",
-      "reply_message": "اهلا  {user_name}\n\nالخدمه: {service_name}\n\nالسعر لكل 1000مشاهدة:  {price}\n\nالحد الادنى {min}",
-      "price": 0.7,
-      "min_amount": 100,
-      "max_amount": 100000,
-      "api_type": "smm",
-      "api_service_id": "646",
-      "provider_name": "JustAnotherPanel (JAP)",
-      "is_active": true
-    },
-    {
-      "id": 38,
-      "category_id": 0,
-      "name": "مشاهدات الستوري +زيارات الملف الشخصي",
-      "description": "تنفيذ تلقائي فوري",
-      "reply_message": "اهلا  {user_name}\n\nالخدمه: {service_name}\n\nالسعر:  {price}\n\nالحد الادنى  {min}",
-      "price": 0.6,
-      "min_amount": 100,
-      "max_amount": 1000000,
-      "api_type": "smm",
-      "api_service_id": "617",
-      "provider_name": "JustAnotherPanel (JAP)",
-      "is_active": true
-    },
-    {
-      "id": 39,
-      "category_id": 0,
-      "name": "مشاهدات الستوري انستقرام سريع",
-      "description": "تنفيذ تلقائي فوري",
-      "reply_message": null,
-      "price": 0.2,
-      "min_amount": 100,
-      "max_amount": 1000000,
-      "api_type": "smm",
-      "api_service_id": "312",
-      "provider_name": "JustAnotherPanel (JAP)",
-      "is_active": true
-    },
-    {
-      "id": 40,
-      "category_id": 0,
-      "name": "متابعين فيسبوك[LQ] [Refill: 30D] [Max: 1M] [Start Time: 0 - 3 H",
-      "description": "تنفيذ تلقائي فوري",
-      "reply_message": "اهلا  {user_name}\n\nالخدمه: {service_name}\n\nالسعر:  {price}",
-      "price": 0.4,
-      "min_amount": 10,
-      "max_amount": 100000,
-      "api_type": "smm",
-      "api_service_id": "9548",
-      "provider_name": "JustAnotherPanel (JAP)",
-      "is_active": true
-    },
-    {
-      "id": 41,
-      "category_id": 0,
-      "name": "متابعين فيسبوك",
-      "description": "تنفيذ تلقائي فوري",
-      "reply_message": null,
-      "price": 0.25,
-      "min_amount": 10,
-      "max_amount": 100000,
-      "api_type": "smm",
-      "api_service_id": "216",
-      "provider_name": "JustAnotherPanel (JAP)",
-      "is_active": true
-    },
-    {
-      "id": 42,
-      "category_id": 0,
-      "name": "مشاهدات وصول سريع بدون ضمان",
-      "description": "تنفيذ تلقائي فوري",
-      "reply_message": "اهلا  {user_name}\n\nالخدمه: {service_name}\n\nالسعر:  {price}",
-      "price": 0.15,
-      "min_amount": 100,
-      "max_amount": 30000000,
-      "api_type": "smm",
-      "api_service_id": "2260",
-      "provider_name": "JustAnotherPanel (JAP)",
-      "is_active": true
-    },
-    {
-      "id": 43,
-      "category_id": 0,
-      "name": "مشاهدات تيك توك سريعه مع ضمان 30 يوم",
-      "description": "تنفيذ تلقائي فوري",
-      "reply_message": "{service_name}",
-      "price": 0.2,
-      "min_amount": 100,
-      "max_amount": 30000000,
-      "api_type": "smm",
-      "api_service_id": "10334",
-      "provider_name": "JustAnotherPanel (JAP)",
-      "is_active": true
     }
   ],
   "botCommands": [
@@ -1387,6 +983,34 @@
       "-1006030566028"
     ],
     [
+      "channel_broadcast_enabled",
+      "1"
+    ],
+    [
+      "channel_broadcast_template",
+      "🛒 عملية شراء جديدة في البوت!\n━━━━━━━━━━━━━━━━━━\n🔢 رقم الطلب: #{{order_id}}\n🏷️ نوع الخدمة: {{service_name}} ({{service_type}})\n💰 السعر: {{price}}\n📊 الكمية: {{quantity}}\n📌 الحالة: {{status}}\n━━━━━━━━━━━━━━━━━━\n⚡ تم التنفيذ عبر Number Servi Bot"
+    ],
+    [
+      "channel_order_button_enabled",
+      "1"
+    ],
+    [
+      "channel_order_button_label",
+      "🛒 اطلب الخدمة الآن"
+    ],
+    [
+      "channel_bot_button_enabled",
+      "1"
+    ],
+    [
+      "channel_bot_button_label",
+      "🤖 الانتقال للبوت"
+    ],
+    [
+      "channel_button_layout",
+      "row"
+    ],
+    [
       "provider_profit_margin",
       "20"
     ],
@@ -1419,39 +1043,15 @@
       "🚀 *جميع خدمات JustAnotherPanel المباشرة*\nاختر القسم لعرض الخدمات المتاحة:"
     ],
     [
-      "channel_broadcast_enabled",
-      "1"
-    ],
-    [
-      "channel_broadcast_template",
-      "🛒 عملية شراء جديدة في البوت!\n━━━━━━━━━━━━━━━━━━\n🔢 رقم الطلب: #{{order_id}}\n🏷️ نوع الخدمة: {{service_name}} ({{service_type}})\n💰 السعر: {{price}}\n📊 الكمية: {{quantity}}\n📌 الحالة: {{status}}\nالتاريخ والوقت:{{date}}\n\n━━━━━━━━━━━━━━━━━━\n⚡ تم التنفيذ عبر Number Servi Bot"
-    ],
-    [
-      "channel_order_button_enabled",
-      "1"
-    ],
-    [
-      "channel_order_button_label",
-      "🛒 اطلب الخدمة الآن"
-    ],
-    [
-      "channel_bot_button_enabled",
-      "1"
-    ],
-    [
-      "channel_bot_button_label",
-      "🤖 الانتقال للبوت"
-    ],
-    [
-      "channel_button_layout",
-      "stacked"
+      "currencies_json",
+      "[{\"code\":\"USD\",\"name\":\"دولار أمريكي ($)\",\"symbol\":\"$\",\"buttonLabel\":\"دولار أمريكي ($)\",\"ratePerUsd\":1,\"decimals\":2,\"symbolPosition\":\"prefix\",\"isActive\":true,\"isDefault\":true},{\"code\":\"SAR\",\"name\":\"ريال سعودي 🇸🇦\",\"symbol\":\"ريال 🇸🇦\",\"buttonLabel\":\"ريال سعودي 🇸🇦 (ريال 🇸🇦)\",\"ratePerUsd\":3.75,\"decimals\":2,\"symbolPosition\":\"suffix\",\"isActive\":true,\"isDefault\":false},{\"code\":\"YER_N\",\"name\":\"ريال يمني شمال 🇾🇪\",\"symbol\":\"ريال 🇾🇪\",\"buttonLabel\":\"ريال يمني شمال 🇾🇪 (ريال 🇾🇪)\",\"ratePerUsd\":535,\"decimals\":2,\"symbolPosition\":\"suffix\",\"isActive\":true,\"isDefault\":false},{\"code\":\"YER_S\",\"name\":\"ريال يمني جنوب 🇾🇪\",\"symbol\":\"ريال.ج\",\"buttonLabel\":\"ريال يمني جنوب 🇾🇪 (ريال.ج)\",\"ratePerUsd\":1620,\"decimals\":2,\"symbolPosition\":\"suffix\",\"isActive\":true,\"isDefault\":false}]"
     ]
   ],
   "counters": {
     "nextCategoryId": 11,
-    "nextServiceId": 44,
-    "nextBotButtonId": 34,
-    "nextBotCommandId": 13,
+    "nextServiceId": 30,
+    "nextBotButtonId": 18,
+    "nextBotCommandId": 14,
     "nextChannelId": 2
   }
 }

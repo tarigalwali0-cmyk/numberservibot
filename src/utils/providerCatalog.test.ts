@@ -15,9 +15,11 @@ import {
 
 test('applyProfitMargin and calculateSmmTotalCost apply profit margin accurately', () => {
   assert.equal(applyProfitMargin(1.0, 20), 1.2);
-  assert.equal(applyProfitMargin(0.45, 25), 0.56);
+  assert.equal(applyProfitMargin(0.45, 25), 0.5625);
+  assert.equal(applyProfitMargin(0.001, 11), 0.00111);
   assert.equal(calculateSmmTotalCost(2.0, 500, 20), 1.2);
-  assert.equal(calculateSmmTotalCost(0.05, 100, 10), 0.01);
+  assert.equal(calculateSmmTotalCost(0.05, 100, 10), 0.0055);
+  assert.equal(calculateSmmTotalCost(0.00111, 1000, 0), 0.00111);
 });
 
 test('parseHeroServicesList prioritizes popular apps and attaches Arabic labels', () => {

@@ -23,6 +23,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { formatUsdPrice, roundUsdPrecision } from '../../shared/currencies';
 import { api } from '../api';
 import type {
   AdminCatalogTestResult,
@@ -349,7 +350,7 @@ export default function MultiProviderCatalogView({
       item.categoryType === 'sms' ? `رقم ${item.name} (${item.providerName})` : item.name;
     setPublishCustomName(defaultTitle);
     setPublishCategoryId(importTargetCategoryId || '0');
-    setPublishPrice(item.sellPrice > 0 ? item.sellPrice.toFixed(2) : '0.75');
+    setPublishPrice(item.sellPrice > 0 ? formatUsdPrice(item.sellPrice) : '0.75');
     setPublishReplyMessage('');
     setPublishAddButton(true);
     setPublishButtonLabel(
@@ -365,7 +366,7 @@ export default function MultiProviderCatalogView({
         if (res.countries[0]) {
           const first = res.countries[0];
           setSelectedTestCountryId(first.countryId);
-          setPublishPrice(first.sellPrice > 0 ? first.sellPrice.toFixed(2) : '0.75');
+          setPublishPrice(first.sellPrice > 0 ? formatUsdPrice(first.sellPrice) : '0.75');
           setPublishCustomName(`رقم ${item.name} — ${first.countryName} (${item.providerName})`);
           setPublishButtonLabel(`📲 ${item.name} — ${first.countryName}`.slice(0, 42));
         }
@@ -382,7 +383,7 @@ export default function MultiProviderCatalogView({
   const handleSelectTestCountry = (country: AnnotatedCountryItem) => {
     if (!testItem) return;
     setSelectedTestCountryId(country.countryId);
-    setPublishPrice(country.sellPrice > 0 ? country.sellPrice.toFixed(2) : '0.75');
+    setPublishPrice(country.sellPrice > 0 ? formatUsdPrice(country.sellPrice) : '0.75');
     setPublishCustomName(`رقم ${testItem.name} — ${country.countryName} (${testItem.providerName})`);
     setPublishButtonLabel(`📲 ${testItem.name} — ${country.countryName}`.slice(0, 42));
   };
@@ -453,7 +454,7 @@ export default function MultiProviderCatalogView({
         onNotify(`تم تغيير الرقم إلى ${res.newPhone ?? 'رقم جديد'} بنجاح.`, 'success');
       } else if (action === 'cancel') {
         setTestActionLog(
-          `تم إلغاء الطلب التجريبي بنجاح${res.refundedAmount ? ` واسترداد $${res.refundedAmount.toFixed(2)}` : ''}.`
+          `تم إلغاء الطلب التجريبي بنجاح${res.refundedAmount ? ` واسترداد $${formatUsdPrice(res.refundedAmount)}` : ''}.`
         );
         onNotify('تم إلغاء الطلب التجريبي بنجاح.', 'info');
       } else if (action === 'check_smm') {
@@ -580,7 +581,7 @@ export default function MultiProviderCatalogView({
       onNotify(
         res.alreadyExists
           ? `خدمة ${activeSmsItem.name} — ${country.countryName} مضافة مسبقاً للبوت.`
-          : `تمت إضافة خدمة «${activeSmsItem.name} — ${country.countryName}» إلى البوت بسعر $${sellPrice.toFixed(2)} بنجاح!`,
+          : `تمت إضافة خدمة «${activeSmsItem.name} — ${country.countryName}» إلى البوت بسعر $${formatUsdPrice(sellPrice)} بنجاح!`,
         res.alreadyExists ? 'info' : 'success',
         { title: 'تمت إضافة الدولة للبوت' }
       );
@@ -833,19 +834,19 @@ export default function MultiProviderCatalogView({
 
   const smmComputedCost = activeSmmItem
     ? Math.max(
-        0.01,
-        Number(
-          ((activeSmmItem.sellPrice / 1000) * (Number.parseInt(smmQty, 10) || activeSmmItem.min || 100)).toFixed(2)
+        0.00001,
+        roundUsdPrecision(
+          (activeSmmItem.sellPrice / 1000) * (Number.parseInt(smmQty, 10) || activeSmmItem.min || 100)
         )
       )
     : 0;
 
   const testSmmEstimatedCost = testItem
     ? Math.max(
-        0.01,
-        Number(
-          (((testItem.sellPrice > 0 ? testItem.sellPrice : 0.8) / 1000) *
-            (Number.parseInt(testSmmQty, 10) || testItem.min || 100)).toFixed(2)
+        0.00001,
+        roundUsdPrecision(
+          ((testItem.sellPrice > 0 ? testItem.sellPrice : 0.8) / 1000) *
+            (Number.parseInt(testSmmQty, 10) || testItem.min || 100)
         )
       )
     : 0;
@@ -1209,7 +1210,7 @@ export default function MultiProviderCatalogView({
                         <td className="px-4 py-3 whitespace-nowrap">
                           {item.sellPrice > 0 ? (
                             <div className="font-mono text-sm font-bold text-emerald-400" dir="ltr">
-                              ${item.sellPrice.toFixed(2)}
+                              ${formatUsdPrice(item.sellPrice)}
                             </div>
                           ) : (
                             <div className="text-[11px] text-slate-400">حسب الدولة</div>
@@ -1429,7 +1430,7 @@ export default function MultiProviderCatalogView({
                                   ({c.count.toLocaleString()})
                                 </span>
                                 <span className="font-bold text-emerald-400" dir="ltr">
-                                  ${c.sellPrice.toFixed(2)}
+                                  ${formatUsdPrice(c.sellPrice)}
                                 </span>
                               </span>
                             </button>
@@ -1486,7 +1487,7 @@ export default function MultiProviderCatalogView({
                       <div className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-2">
                         <div className="text-[11px] text-slate-400">التكلفة للعميل</div>
                         <div className="font-mono text-sm font-bold text-emerald-400" dir="ltr">
-                          ${testSmmEstimatedCost.toFixed(2)}
+                          ${formatUsdPrice(testSmmEstimatedCost)}
                         </div>
                       </div>
                     </div>
@@ -1650,8 +1651,8 @@ export default function MultiProviderCatalogView({
                     </label>
                     <input
                       type="number"
-                      step="0.01"
-                      min="0.01"
+                      step="0.00001"
+                      min="0.00001"
                       required
                       value={publishPrice}
                       onChange={(e) => setPublishPrice(e.target.value)}
@@ -1828,8 +1829,8 @@ export default function MultiProviderCatalogView({
                     </label>
                     <input
                       type="number"
-                      step="0.01"
-                      min="0.01"
+                      step="0.00001"
+                      min="0.00001"
                       placeholder="اتركه فارغاً لاستخدام سعر المزود + هامش الربح"
                       value={customCountryPrice}
                       onChange={(e) => setCustomCountryPrice(e.target.value)}
@@ -1948,7 +1949,7 @@ export default function MultiProviderCatalogView({
 
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-sm font-bold text-emerald-400" dir="ltr">
-                          ${c.sellPrice.toFixed(2)}
+                          ${formatUsdPrice(c.sellPrice)}
                         </span>
 
                         {isAdmin && (
@@ -2133,10 +2134,10 @@ export default function MultiProviderCatalogView({
               </div>
               <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950 px-4 py-3 text-xs">
                 <span className="text-slate-400">
-                  التكلفة (رصيدك: <strong className="font-mono text-slate-200">${userBalance.toFixed(2)}</strong>)
+                  التكلفة (رصيدك: <strong className="font-mono text-slate-200">${formatUsdPrice(userBalance)}</strong>)
                 </span>
                 <span className="font-mono text-base font-bold text-emerald-400" dir="ltr">
-                  ${smmComputedCost.toFixed(2)}
+                  ${formatUsdPrice(smmComputedCost)}
                 </span>
               </div>
               <button

@@ -134,3 +134,38 @@ test('Database persists custom currencies and user preferred_currency across res
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+import {
+  formatUsdPrice,
+  parseLocalizedNumber,
+  roundUsdPrecision,
+} from './currencies.ts';
+
+test('roundUsdPrecision, formatUsdPrice, and parseLocalizedNumber support 5-decimal pricing accurately', () => {
+  assert.equal(roundUsdPrecision(0.00111), 0.00111);
+  assert.equal(roundUsdPrecision(0.001114), 0.00111);
+  assert.equal(roundUsdPrecision(0.001116), 0.00112);
+  assert.equal(formatUsdPrice(0.00111), '0.00111');
+  assert.equal(formatUsdPrice(0.00001), '0.00001');
+  assert.equal(formatUsdPrice(1.5), '1.50');
+  assert.equal(formatUsdPrice(0), '0.00');
+
+  assert.equal(parseLocalizedNumber('0.00111'), 0.00111);
+  assert.equal(parseLocalizedNumber('٠٫٠٠١١١'), 0.00111);
+  assert.equal(parseLocalizedNumber('٥٬٣٥٠'), 5350);
+
+  const cur5 = validateCurrencyInput({
+    code: 'MICRO',
+    name: 'دولار دقيق',
+    symbol: '$',
+    ratePerUsd: 1,
+    decimals: 5,
+    symbolPosition: 'prefix',
+  });
+  assert.equal(cur5.ok, true);
+  if (cur5.ok) {
+    assert.equal(cur5.normalized.decimals, 5);
+    assert.equal(formatCurrencyAmount(0.00111, cur5.normalized), '$0.00111');
+  }
+});
+

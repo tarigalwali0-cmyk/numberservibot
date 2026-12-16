@@ -13,6 +13,7 @@ import {
   executeProviderSmsOrder,
   type ProviderSmsBuyResult,
 } from './providerOrderRouter.ts';
+import { roundUsdPrecision } from '../../shared/currencies.ts';
 
 export type SmsButtonRowWidth = 'full' | 'half';
 
@@ -271,7 +272,7 @@ export function createSmsEndpointMapping(input: CreateSmsEndpointMappingInput): 
   }
 
   const priceUsd = Number.isFinite(Number(input.priceUsd))
-    ? Math.max(0.01, Number(Number(input.priceUsd).toFixed(2)))
+    ? Math.max(0.00001, roundUsdPrecision(Number(input.priceUsd)))
     : 1.0;
 
   const commandCallback = buildSmsBuyCallback(provider.id, service_id, country_id);
@@ -340,7 +341,7 @@ export function updateSmsEndpointMapping(
 
   const priceUsd =
     patch.priceUsd !== undefined && Number.isFinite(Number(patch.priceUsd))
-      ? Math.max(0.01, Number(Number(patch.priceUsd).toFixed(2)))
+      ? Math.max(0.00001, roundUsdPrecision(Number(patch.priceUsd)))
       : current.priceUsd;
 
   const updated: SmsEndpointMapping = {

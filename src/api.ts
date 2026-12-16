@@ -26,6 +26,7 @@ import type {
   SmsReplacementPolicy,
   TelegrafStatusInfo,
   UserRecord,
+  WebhookAuditRecord,
 } from './types';
 
 // Stored strictly in memory for the current session (never localStorage/sessionStorage).
@@ -108,6 +109,25 @@ export const api = {
     request<{ ok: boolean }>('/api/admin/auth/change-passcode', {
       method: 'POST',
       body: JSON.stringify({ newPasscode }),
+    }),
+
+  exportBackup: async () => {
+    const headers: Record<string, string> = {};
+    if (adminBearerToken) {
+      headers.Authorization = `Bearer ${adminBearerToken}`;
+    }
+    const res = await fetch('/api/admin/backup/export', { headers });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || 'فشل تصدير النسخة الاحتياطية.');
+    }
+    return await res.json();
+  },
+
+  importBackup: (backupData: any) =>
+    request<{ ok: boolean; message: string; summary: any }>('/api/admin/backup/import', {
+      method: 'POST',
+      body: JSON.stringify(backupData),
     }),
 
   getBootstrap: (userId?: number) =>
@@ -195,14 +215,26 @@ export const api = {
     methodKey: string;
     amount: number;
     receiptNote: string;
+    currencyCode?: string;
   }) =>
-    request<{ deposit: { id: number } }>('/api/deposits', {
+    request<{ deposit: { id: number; amount: number; currency_code?: string; original_amount?: number; currency_symbol?: string } }>('/api/deposits', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
   // Admin APIs
   getAdminOverview: () => request<AdminOverviewData>('/api/admin/overview'),
+
+  getWebhookAuditLogs: () =>
+    request<{
+      ok: boolean;
+      webhookLogs: WebhookAuditRecord[];
+      secretConfigured: boolean;
+      configuredSecretMasked: string;
+    }>('/api/admin/webhook-logs'),
+
+  clearWebhookAuditLogs: () =>
+    request<{ ok: boolean }>('/api/admin/webhook-logs/clear', { method: 'POST' }),
 
   approveDeposit: (id: number) =>
     request<{ deposit: unknown }>(`/api/admin/deposits/${id}/approve`, { method: 'POST' }),

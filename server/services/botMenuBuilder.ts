@@ -433,6 +433,9 @@ export interface ServiceReplyTemplateVars {
   maxAmount?: number;
   balance?: number;
   userName?: string;
+  accountId?: number | string;
+  telegramId?: number | string;
+  adminId?: number | string;
   currency?: CurrencyConfig;
 }
 
@@ -697,6 +700,7 @@ export function buildTelegramSubmenuKeyboard(
     heroLabel?: string;
     japLabel?: string;
     backLabel?: string;
+    parentParentLabel?: string;
     mainMenuLabel?: string;
     backStyle?: BotButtonStyle;
   }
@@ -728,9 +732,12 @@ export function buildTelegramSubmenuKeyboard(
   const backStyleObj = resolvedBackStyle ? { style: resolvedBackStyle } : {};
 
   if (parentButton.parent_button_id != null) {
+    const contextualLabel = opts?.parentParentLabel?.trim()
+      ? `⬅️ رجوع إلى ${opts.parentParentLabel.trim().slice(0, 24)}`
+      : opts?.backLabel?.trim() || '⬅️ رجوع';
     kb.push([
       {
-        text: opts?.backLabel?.trim() || '⬅️ رجوع',
+        text: contextualLabel,
         callback_data: `submenu_btn_${parentButton.parent_button_id}`,
         ...backStyleObj,
       },

@@ -11,6 +11,7 @@ import {
   parseHeroCountries,
   parseHeroServiceCountries,
 } from '../../src/utils/providerCatalog.ts';
+import { roundUsdPrecision } from '../../shared/currencies.ts';
 import {
   buildFallbackSmmCatalog,
   buildFallbackSmsAppsCatalog,
@@ -477,7 +478,7 @@ export async function fetchProviderFullCatalog(
             name: code.toUpperCase(),
             category: 'أرقام اقتصادية Vak-SMS',
             basePrice: price,
-            sellPrice: price > 0 ? Number((price * (1 + margin / 100)).toFixed(2)) : 0,
+            sellPrice: price > 0 ? roundUsdPrecision(price * (1 + margin / 100)) : 0,
             currency: 'RUB',
             quantityAvailable: count,
             liveApi: true,
@@ -978,8 +979,8 @@ export function importProviderServicesToBot(
     const rawRate = Number.isFinite(item.price) && item.price > 0 ? item.price : 0.5;
     const safePrice =
       def.category === 'smm'
-        ? Math.max(0.01, Number(((rawRate / 1000) * minAmount).toFixed(2)))
-        : Math.max(0.01, Number(rawRate.toFixed(2)));
+        ? Math.max(0.00001, roundUsdPrecision((rawRate / 1000) * minAmount))
+        : Math.max(0.00001, roundUsdPrecision(rawRate));
 
     const customNameSingle =
       servicesToImport.length === 1 && opts?.customName?.trim()
@@ -1120,7 +1121,7 @@ export function importSmsCountryServiceToBot(
 
   const safePrice =
     Number.isFinite(opts.price) && opts.price > 0
-      ? Math.max(0.01, Number(opts.price.toFixed(2)))
+      ? Math.max(0.00001, roundUsdPrecision(opts.price))
       : 0.75;
 
   const displayName =

@@ -12,6 +12,7 @@ import {
   Star,
   Wallet,
 } from 'lucide-react';
+import { formatUsdPrice } from '../../shared/currencies';
 import { api } from '../api';
 import type { CategoryRecord, ProviderDirectoryItem } from '../types';
 import type { NotifyFn } from '../utils/toastQueue';
@@ -102,8 +103,8 @@ export default function ProviderHubSection({
         const currencyLabel = res.currency === 'RUB' ? 'RUB' : '$';
         const formatted =
           res.currency === 'RUB'
-            ? `${res.balance.toFixed(2)} ${currencyLabel}`
-            : `${currencyLabel}${res.balance.toFixed(2)}`;
+            ? `${formatUsdPrice(res.balance)} ${currencyLabel}`
+            : `${currencyLabel}${formatUsdPrice(res.balance)}`;
         setBalanceResults((prev) => ({
           ...prev,
           [provider.id]: { ok: true, text: `الرصيد المتاح: ${formatted}` },

@@ -1,3 +1,4 @@
+import { formatUsdPrice, roundUsdPrecision } from '../../shared/currencies';
 import type { OrderRecord, ServiceApiType } from '../types';
 
 export type OrderProviderFilter = 'all' | ServiceApiType;
@@ -154,7 +155,7 @@ export function summarizeFilteredOrders(orders: OrderRecord[]): FilteredOrderSum
 
   return {
     count: orders.length,
-    totalRevenue: Number(totalRevenue.toFixed(2)),
+    totalRevenue: roundUsdPrecision(totalRevenue),
     completedCount,
     activeCount,
     cancelledCount,
@@ -221,7 +222,7 @@ export function buildOrdersCsv(orders: OrderRecord[]): string {
       provider,
       target,
       order.quantity,
-      order.cost.toFixed(2),
+      formatUsdPrice(order.cost),
       statusLabel,
       order.sms_code || '',
       externalRef,

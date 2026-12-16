@@ -53,6 +53,7 @@ import {
   normalizeCurrencyCode,
   parseCurrenciesJson,
   resolveCurrencyFromList,
+  roundUsdPrecision,
   validateCurrencyInput,
   type CurrencyConfig,
 } from '../shared/currencies.ts';
@@ -117,6 +118,11 @@ export interface DepositRecord {
   account_id?: number;
   method: string;
   amount: number;
+  currency_code?: string;
+  currency_name?: string;
+  currency_symbol?: string;
+  original_amount?: number;
+  exchange_rate?: number;
   receipt_note: string;
   receipt_file_id: string;
   status: 'pending' | 'approved' | 'rejected';
@@ -183,6 +189,19 @@ export interface BroadcastLogRecord {
   created_at: string;
 }
 
+export interface WebhookAuditRecord {
+  id: number;
+  timestamp: string;
+  ip: string;
+  method: string;
+  path: string;
+  secret_valid: boolean;
+  secret_configured: boolean;
+  update_id?: number | null;
+  status_code: number;
+  error?: string | null;
+}
+
 export type DeferredCancelStatus = 'pending' | 'cancelled' | 'expired' | 'failed';
 
 export interface DeferredCancelRecord {
@@ -235,6 +254,15 @@ class InMemoryDatabase {
   private nextBotCommandId = 1;
   private nextDeferredCancelId = 1;
 
+  // High-performance secondary in-memory indexes for fast order/SMS/SMM/user lookups
+  private userOrderIndex = new Map<number, number[]>(); // user_id -> order_id[] sorted descending (newest first)
+  private activeProcessingSmsOrders = new Set<number>(); // order_id set of active SMS orders
+  private activeProcessingSmmOrders = new Set<number>(); // order_id set of active SMM orders
+  private ordersByExternalId = new Map<string, number>(); // external_order_id (trimmed) -> order_id
+  private ordersByActivationId = new Map<string, number>(); // activation_id (trimmed) -> order_id
+  private avoidPhonesCache = new Set<string>(); // normalized phone digits
+  private usersByAccountId = new Map<number, number>(); // account_id -> telegram_id
+
   private persistence: SqliteDatabasePersistence;
   private persistSuspended = false;
 
@@ -252,8 +280,8 @@ class InMemoryDatabase {
       ) {
         this.applyWorkspaceBackup(workspaceBackup);
         this.persist();
-      } else if (!workspaceBackup) {
-        this.persistence.saveWorkspaceBackup(this.buildSnapshot());
+      } else if (!workspaceBackup || snapshot.lastSavedAt > workspaceBackup.updatedAt) {
+        this.persistence.saveWorkspaceBackup(this.buildSnapshot(), snapshot.lastSavedAt);
       }
     } else {
       this.persistSuspended = true;
@@ -301,6 +329,41 @@ class InMemoryDatabase {
         nextDeferredCancelId: this.nextDeferredCancelId,
       },
     };
+  }
+
+  exportWorkspaceConfig(): WorkspaceConfigBackup {
+    const snap = this.buildSnapshot();
+    return {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      botButtonsClearedIntentionally: Boolean(snap.botButtonsClearedIntentionally),
+      botButtons: snap.botButtons,
+      categories: snap.categories,
+      services: snap.services,
+      botCommands: snap.botCommands,
+      defaultSystemButtons: snap.defaultSystemButtons,
+      providerOverrides: snap.providerOverrides,
+      requiredChannels: snap.requiredChannels,
+      paymentMethods: snap.paymentMethods,
+      settings: snap.settings.filter(([key]) => !isSensitiveSettingKey(key)),
+      counters: {
+        nextCategoryId: snap.counters.nextCategoryId,
+        nextServiceId: snap.counters.nextServiceId,
+        nextBotButtonId: snap.counters.nextBotButtonId,
+        nextBotCommandId: snap.counters.nextBotCommandId,
+        nextChannelId: snap.counters.nextChannelId,
+      },
+    };
+  }
+
+  importWorkspaceConfig(backup: WorkspaceConfigBackup): void {
+    this.persistSuspended = true;
+    try {
+      this.applyWorkspaceBackup(backup);
+    } finally {
+      this.persistSuspended = false;
+    }
+    this.persist();
   }
 
   private applyWorkspaceBackup(backup: WorkspaceConfigBackup): void {
@@ -405,6 +468,91 @@ class InMemoryDatabase {
     this.nextBotButtonId = snapshot.counters.nextBotButtonId;
     this.nextBotCommandId = snapshot.counters.nextBotCommandId;
     this.nextDeferredCancelId = snapshot.counters.nextDeferredCancelId;
+    this.rebuildIndexes();
+  }
+
+  private rebuildIndexes(): void {
+    this.userOrderIndex.clear();
+    this.activeProcessingSmsOrders.clear();
+    this.activeProcessingSmmOrders.clear();
+    this.ordersByExternalId.clear();
+    this.ordersByActivationId.clear();
+    this.avoidPhonesCache.clear();
+    this.usersByAccountId.clear();
+
+    for (const u of this.users.values()) {
+      this.usersByAccountId.set(u.account_id, u.telegram_id);
+    }
+
+    for (const phone of this.rejectedPhones) {
+      const d = this.normalizeDigits(phone);
+      if (d.length >= 6) this.avoidPhonesCache.add(d);
+    }
+
+    const sortedOrders = Array.from(this.orders.values()).sort((a, b) => b.id - a.id);
+    for (const order of sortedOrders) {
+      this.indexOrder(order, false);
+    }
+  }
+
+  private indexOrder(order: OrderRecord, prependToUserList = false): void {
+    let userList = this.userOrderIndex.get(order.user_id);
+    if (!userList) {
+      userList = [];
+      this.userOrderIndex.set(order.user_id, userList);
+    }
+    if (prependToUserList) {
+      const existingIdx = userList.indexOf(order.id);
+      if (existingIdx !== -1) {
+        userList.splice(existingIdx, 1);
+      }
+      userList.unshift(order.id);
+    } else {
+      if (!userList.includes(order.id)) {
+        userList.push(order.id);
+      }
+    }
+
+    if (order.api_type === 'sms' && order.status === 'processing' && Boolean(order.activation_id)) {
+      this.activeProcessingSmsOrders.add(order.id);
+    } else {
+      this.activeProcessingSmsOrders.delete(order.id);
+    }
+
+    if (
+      (order.api_type === 'smm' || Boolean(order.external_order_id)) &&
+      Boolean(order.external_order_id) &&
+      (order.status === 'pending' || order.status === 'processing')
+    ) {
+      this.activeProcessingSmmOrders.add(order.id);
+    } else {
+      this.activeProcessingSmmOrders.delete(order.id);
+    }
+
+    if (order.external_order_id) {
+      const extKey = order.external_order_id.trim();
+      if (extKey) {
+        this.ordersByExternalId.set(extKey, order.id);
+      }
+    }
+
+    if (order.activation_id) {
+      const actKey = order.activation_id.trim();
+      if (actKey) {
+        this.ordersByActivationId.set(actKey, order.id);
+      }
+    }
+
+    if (order.phone_number) {
+      const d = this.normalizeDigits(order.phone_number);
+      if (d.length >= 6) this.avoidPhonesCache.add(d);
+    }
+    if (Array.isArray(order.replaced_phones)) {
+      for (const p of order.replaced_phones) {
+        const d = this.normalizeDigits(p);
+        if (d.length >= 6) this.avoidPhonesCache.add(d);
+      }
+    }
   }
 
   private persist(): string {
@@ -741,6 +889,7 @@ class InMemoryDatabase {
         created_at: orderDate.toISOString(),
       });
     }
+    this.rebuildIndexes();
   }
 
   private createSeedUser(data: {
@@ -810,12 +959,13 @@ class InMemoryDatabase {
       created_at: new Date().toISOString(),
     };
     this.users.set(telegramId, user);
+    this.usersByAccountId.set(user.account_id, user.telegram_id);
 
     if (validReferrer !== null && !requiresHumanVerification) {
       const reward = this.getReferralReward();
       const refUser = this.users.get(validReferrer);
       if (refUser) {
-        refUser.balance = Number((refUser.balance + reward).toFixed(2));
+        refUser.balance = roundUsdPrecision(refUser.balance + reward);
       }
       user.referral_rewarded = true;
     }
@@ -832,7 +982,7 @@ class InMemoryDatabase {
       const reward = this.getReferralReward();
       const refUser = this.users.get(user.referred_by);
       if (refUser) {
-        refUser.balance = Number((refUser.balance + reward).toFixed(2));
+        refUser.balance = roundUsdPrecision(refUser.balance + reward);
       }
       user.referral_rewarded = true;
     }
@@ -847,8 +997,10 @@ class InMemoryDatabase {
   findUserByIdOrAccount(identifier: number): UserRecord | null {
     const direct = this.users.get(identifier);
     if (direct) return direct;
-    for (const user of this.users.values()) {
-      if (user.account_id === identifier) return user;
+    const tgId = this.usersByAccountId.get(identifier);
+    if (tgId !== undefined) {
+      const user = this.users.get(tgId);
+      if (user) return user;
     }
     return null;
   }
@@ -860,7 +1012,7 @@ class InMemoryDatabase {
   updateBalance(identifier: number, delta: number): UserRecord | null {
     const user = this.findUserByIdOrAccount(identifier);
     if (!user) return null;
-    const nextBalance = Number((user.balance + delta).toFixed(2));
+    const nextBalance = roundUsdPrecision(user.balance + delta);
     if (nextBalance < 0) return null;
     user.balance = nextBalance;
     this.persist();
@@ -877,7 +1029,7 @@ class InMemoryDatabase {
 
   getReferralReward(): number {
     const raw = Number.parseFloat(this.getSetting('referral_reward', String(REFERRAL_REWARD)));
-    return Number.isFinite(raw) && raw >= 0 ? raw : REFERRAL_REWARD;
+    return Number.isFinite(raw) && raw >= 0 ? roundUsdPrecision(raw) : REFERRAL_REWARD;
   }
 
   getReferralStats(telegramId: number): { count: number; earnings: number } {
@@ -885,7 +1037,7 @@ class InMemoryDatabase {
     for (const user of this.users.values()) {
       if (user.referred_by === telegramId) count += 1;
     }
-    const earnings = Number((count * this.getReferralReward()).toFixed(2));
+    const earnings = roundUsdPrecision(count * this.getReferralReward());
     return { count, earnings };
   }
 
@@ -1057,7 +1209,7 @@ class InMemoryDatabase {
       name: name.trim(),
       description: description.trim() || 'تنفيذ تلقائي وسريع',
       reply_message: replyMessage?.trim() || null,
-      price: Number(price.toFixed(2)),
+      price: roundUsdPrecision(price),
       min_amount: minAmount,
       max_amount: maxAmount,
       api_type: apiType,
@@ -1072,7 +1224,7 @@ class InMemoryDatabase {
   updateServicePrice(serviceId: number, newPrice: number): ServiceRecord | null {
     const svc = this.services.get(serviceId);
     if (!svc) return null;
-    svc.price = Number(newPrice.toFixed(2));
+    svc.price = roundUsdPrecision(newPrice);
     this.persist();
     return svc;
   }
@@ -1109,7 +1261,7 @@ class InMemoryDatabase {
       svc.reply_message = updates.reply_message?.trim() || null;
     }
     if (updates.price !== undefined && Number.isFinite(updates.price) && updates.price >= 0) {
-      svc.price = Number(updates.price.toFixed(2));
+      svc.price = roundUsdPrecision(updates.price);
     }
     if (updates.is_active !== undefined) {
       svc.is_active = Boolean(updates.is_active);
@@ -1158,7 +1310,14 @@ class InMemoryDatabase {
     method: string,
     amount: number,
     receiptNote: string,
-    receiptFileId = 'web-receipt'
+    receiptFileId = 'web-receipt',
+    currencyMeta?: {
+      currencyCode?: string;
+      currencyName?: string;
+      currencySymbol?: string;
+      originalAmount?: number;
+      exchangeRate?: number;
+    }
   ): DepositRecord {
     const id = this.nextDepositId++;
     const user = this.users.get(userId);
@@ -1168,7 +1327,16 @@ class InMemoryDatabase {
       user_name: user?.first_name ?? `User ${userId}`,
       account_id: user?.account_id ?? userId,
       method,
-      amount: Number(amount.toFixed(2)),
+      amount: roundUsdPrecision(amount),
+      ...(currencyMeta?.currencyCode ? { currency_code: currencyMeta.currencyCode } : {}),
+      ...(currencyMeta?.currencyName ? { currency_name: currencyMeta.currencyName } : {}),
+      ...(currencyMeta?.currencySymbol ? { currency_symbol: currencyMeta.currencySymbol } : {}),
+      ...(currencyMeta?.originalAmount !== undefined && Number.isFinite(currencyMeta.originalAmount)
+        ? { original_amount: roundUsdPrecision(currencyMeta.originalAmount) }
+        : {}),
+      ...(currencyMeta?.exchangeRate !== undefined && Number.isFinite(currencyMeta.exchangeRate)
+        ? { exchange_rate: currencyMeta.exchangeRate }
+        : {}),
       receipt_note: receiptNote.trim(),
       receipt_file_id: receiptFileId,
       status: 'pending',
@@ -1195,7 +1363,7 @@ class InMemoryDatabase {
     dep.status = 'approved';
     const user = this.users.get(dep.user_id);
     if (user) {
-      user.balance = Number((user.balance + dep.amount).toFixed(2));
+      user.balance = roundUsdPrecision(user.balance + dep.amount);
     }
     this.persist();
     return dep;
@@ -1243,7 +1411,7 @@ class InMemoryDatabase {
       if (patch.customPrice === null || !Number.isFinite(patch.customPrice) || patch.customPrice < 0) {
         delete existing.customPrice;
       } else {
-        existing.customPrice = Number(patch.customPrice.toFixed(4));
+        existing.customPrice = roundUsdPrecision(patch.customPrice);
       }
     }
     if (patch.isDisabled !== undefined) {
@@ -1286,7 +1454,7 @@ class InMemoryDatabase {
       return null;
     }
 
-    user.balance = Number((user.balance - params.cost).toFixed(2));
+    user.balance = roundUsdPrecision(user.balance - params.cost);
     const id = this.nextOrderId++;
     const order: OrderRecord = {
       id,
@@ -1298,7 +1466,7 @@ class InMemoryDatabase {
       api_type: resolvedApiType,
       target_link: params.targetLink,
       quantity: params.quantity,
-      cost: Number(params.cost.toFixed(2)),
+      cost: roundUsdPrecision(params.cost),
       status: 'processing',
       activation_id: params.activationId ?? null,
       phone_number: params.phoneNumber ?? null,
@@ -1319,6 +1487,7 @@ class InMemoryDatabase {
       created_at: new Date().toISOString(),
     };
     this.orders.set(id, order);
+    this.indexOrder(order, true);
     if (order.phone_number) {
       this.recordRejectedPhone(order.phone_number);
     }
@@ -1332,26 +1501,17 @@ class InMemoryDatabase {
 
   recordRejectedPhone(phone: string | null | undefined): void {
     const digits = this.normalizeDigits(phone);
-    if (digits.length >= 6 && !this.rejectedPhones.has(digits)) {
-      this.rejectedPhones.add(digits);
-      this.persist();
+    if (digits.length >= 6) {
+      this.avoidPhonesCache.add(digits);
+      if (!this.rejectedPhones.has(digits)) {
+        this.rejectedPhones.add(digits);
+        this.persist();
+      }
     }
   }
 
   getAllAvoidPhones(extraPhones: ReadonlyArray<string | null | undefined> = []): Set<string> {
-    const set = new Set<string>(this.rejectedPhones);
-    for (const order of this.orders.values()) {
-      if (order.phone_number) {
-        const d = this.normalizeDigits(order.phone_number);
-        if (d.length >= 6) set.add(d);
-      }
-      if (Array.isArray(order.replaced_phones)) {
-        for (const p of order.replaced_phones) {
-          const d = this.normalizeDigits(p);
-          if (d.length >= 6) set.add(d);
-        }
-      }
-    }
+    const set = new Set<string>(this.avoidPhonesCache);
     for (const p of extraPhones) {
       const d = this.normalizeDigits(p);
       if (d.length >= 6) set.add(d);
@@ -1387,6 +1547,7 @@ class InMemoryDatabase {
     order.last_number_assigned_at = new Date().toISOString();
     order.pending_auto_replace = false;
     order.auto_replace_reason = reason ?? null;
+    this.indexOrder(order, true);
     this.persist();
     return order;
   }
@@ -1400,20 +1561,44 @@ class InMemoryDatabase {
     if (!order || order.status !== 'processing') return null;
     order.pending_auto_replace = pending;
     order.auto_replace_reason = pending ? (reason ?? 'banned') : null;
+    this.indexOrder(order, true);
     this.persist();
     return order;
   }
 
   getActiveProcessingSmsOrders(): OrderRecord[] {
-    return Array.from(this.orders.values()).filter(
-      (o) => o.api_type === 'sms' && o.status === 'processing' && Boolean(o.activation_id)
-    );
+    const results: OrderRecord[] = [];
+    for (const id of this.activeProcessingSmsOrders) {
+      const o = this.orders.get(id);
+      if (o && o.api_type === 'sms' && o.status === 'processing' && Boolean(o.activation_id)) {
+        results.push(o);
+      }
+    }
+    return results;
+  }
+
+  getActiveProcessingSmmOrders(limit = 50): OrderRecord[] {
+    const results: OrderRecord[] = [];
+    for (const id of this.activeProcessingSmmOrders) {
+      const o = this.orders.get(id);
+      if (
+        o &&
+        (o.api_type === 'smm' || Boolean(o.external_order_id)) &&
+        Boolean(o.external_order_id) &&
+        (o.status === 'pending' || o.status === 'processing')
+      ) {
+        results.push(o);
+        if (results.length >= limit) break;
+      }
+    }
+    return results;
   }
 
   updateOrderStatus(orderId: number, status: OrderRecord['status']): OrderRecord | null {
     const order = this.orders.get(orderId);
     if (!order) return null;
     order.status = status;
+    this.indexOrder(order, true);
     this.persist();
     return order;
   }
@@ -1438,6 +1623,7 @@ class InMemoryDatabase {
     if (tracking.providerStatus !== undefined) order.smm_provider_status = tracking.providerStatus;
     if (tracking.mappedStatus !== undefined) order.status = tracking.mappedStatus;
     order.smm_last_checked_at = new Date().toISOString();
+    this.indexOrder(order, true);
     this.persist();
     return order;
   }
@@ -1461,11 +1647,41 @@ class InMemoryDatabase {
     return this.orders.get(id) ?? null;
   }
 
+  getOrderByExternalId(externalOrderId: string | null | undefined): OrderRecord | null {
+    if (!externalOrderId) return null;
+    const key = externalOrderId.trim();
+    if (!key) return null;
+    const id = this.ordersByExternalId.get(key);
+    if (id !== undefined) {
+      const ord = this.orders.get(id);
+      if (ord) return ord;
+    }
+    return null;
+  }
+
+  getOrderByActivationId(activationId: string | null | undefined): OrderRecord | null {
+    if (!activationId) return null;
+    const key = activationId.trim();
+    if (!key) return null;
+    const id = this.ordersByActivationId.get(key);
+    if (id !== undefined) {
+      const ord = this.orders.get(id);
+      if (ord) return ord;
+    }
+    return null;
+  }
+
   getUserOrders(userId: number, limit = 25): OrderRecord[] {
-    return Array.from(this.orders.values())
-      .filter((o) => o.user_id === userId)
-      .sort((a, b) => b.id - a.id)
-      .slice(0, limit);
+    const list = this.userOrderIndex.get(userId);
+    if (!list || list.length === 0) return [];
+    const results: OrderRecord[] = [];
+    for (let i = 0; i < list.length && results.length < limit; i++) {
+      const ord = this.orders.get(list[i]);
+      if (ord) {
+        results.push(ord);
+      }
+    }
+    return results;
   }
 
   getAllOrders(limit = 50): OrderRecord[] {
@@ -1487,6 +1703,7 @@ class InMemoryDatabase {
     if (!order) return null;
     order.sms_code = code;
     order.status = 'completed';
+    this.indexOrder(order, true);
     this.persist();
     return order;
   }
@@ -1502,8 +1719,9 @@ class InMemoryDatabase {
     }
     const user = this.users.get(order.user_id);
     if (user) {
-      user.balance = Number((user.balance + order.cost).toFixed(2));
+      user.balance = roundUsdPrecision(user.balance + order.cost);
     }
+    this.indexOrder(order, true);
     this.persist();
     return order;
   }
@@ -1530,10 +1748,10 @@ class InMemoryDatabase {
     return {
       total_users: this.users.size,
       total_orders: this.orders.size,
-      orders_volume: Number(ordersVolume.toFixed(2)),
+      orders_volume: roundUsdPrecision(ordersVolume),
       approved_deposits: approvedDeposits,
       pending_deposits: pendingDeposits,
-      deposits_volume: Number(depositsVolume.toFixed(2)),
+      deposits_volume: roundUsdPrecision(depositsVolume),
     };
   }
 
@@ -1711,6 +1929,46 @@ class InMemoryDatabase {
 
   getBroadcastLogs(): BroadcastLogRecord[] {
     return this.broadcastLogs.slice(0, 20);
+  }
+
+  // ---- Webhook Audit Logs ----
+  private webhookAuditLogs: WebhookAuditRecord[] = [];
+
+  recordWebhookAudit(params: {
+    ip: string;
+    method: string;
+    path: string;
+    secretValid: boolean;
+    secretConfigured: boolean;
+    updateId?: number | null;
+    statusCode: number;
+    error?: string | null;
+  }): WebhookAuditRecord {
+    const record: WebhookAuditRecord = {
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      timestamp: new Date().toISOString(),
+      ip: params.ip || 'unknown',
+      method: params.method || 'POST',
+      path: params.path || '/api/telegram/webhook',
+      secret_valid: Boolean(params.secretValid),
+      secret_configured: Boolean(params.secretConfigured),
+      update_id: params.updateId ?? null,
+      status_code: params.statusCode,
+      error: params.error ?? null,
+    };
+    this.webhookAuditLogs.unshift(record);
+    if (this.webhookAuditLogs.length > 250) {
+      this.webhookAuditLogs = this.webhookAuditLogs.slice(0, 250);
+    }
+    return record;
+  }
+
+  getWebhookLogs(): WebhookAuditRecord[] {
+    return [...this.webhookAuditLogs];
+  }
+
+  clearWebhookLogs(): void {
+    this.webhookAuditLogs = [];
   }
 
   // ---- Custom & System Bot Menu Buttons ----

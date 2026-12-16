@@ -9,7 +9,7 @@ import {
 test('getOrderStatusLabel maps all order statuses to Arabic labels', () => {
   assert.equal(getOrderStatusLabel('pending'), '⏳ قيد الانتظار');
   assert.equal(getOrderStatusLabel('processing'), '⚙️ قيد التنفيذ');
-  assert.equal(getOrderStatusLabel('completed'), '✅ مكتمل');
+  assert.equal(getOrderStatusLabel('completed'), '✅ مكتملة');
   assert.equal(getOrderStatusLabel('cancelled'), '❌ ملغي ومسترد');
 });
 
@@ -29,11 +29,11 @@ test('formatPublicChannelPurchaseMessage includes service type, price, quantity,
     status: 'processing',
   });
 
-  assert.match(msg, /#42/);
-  assert.match(msg, /نوع الخدمة: متابعين إنستغرام مكس \[ضمان 30 يوم\] \(خدمات سوشيال ميديا \(SMM\)\)/);
-  assert.match(msg, /السعر: \$4\.00/);
-  assert.match(msg, /الكمية: 500/);
-  assert.match(msg, /الحالة: ⚙️ قيد التنفيذ/);
+  assert.match(msg, /رقم الطلب: 42/);
+  assert.match(msg, /الخدمة: متابعين إنستغرام مكس \[ضمان 30 يوم\]/);
+  assert.match(msg, /سعر الطلب: \$4\.00/);
+  assert.match(msg, /العدد المطلوب: 500/);
+  assert.match(msg, /حالة الطلب: ⚙️ قيد التنفيذ/);
 });
 
 test('formatPublicChannelPurchaseMessage formats SMS virtual number purchase cleanly', () => {
@@ -48,6 +48,6 @@ test('formatPublicChannelPurchaseMessage formats SMS virtual number purchase cle
 
   assert.match(msg, /أرقام افتراضية \(SMS\)/);
   assert.match(msg, /\$0\.50/);
-  assert.match(msg, /الكمية: 1/);
-  assert.match(msg, /✅ مكتمل/);
+  assert.match(msg, /العدد المطلوب: 1/);
+  assert.match(msg, /✅ مكتملة/);
 });

@@ -3,7 +3,7 @@ import {
   renderReplyTemplate,
   REPLY_TEMPLATE_VARIABLES,
 } from '../../shared/botMenuTemplates';
-import type { CurrencyConfig } from '../../shared/currencies';
+import { formatUsdPrice, type CurrencyConfig } from '../../shared/currencies';
 import type {
   BotButtonRowWidth,
   BotButtonStyle,
@@ -311,6 +311,9 @@ export interface ClientReplyTemplateVars {
   maxAmount?: number;
   balance?: number;
   userName?: string;
+  accountId?: number | string;
+  telegramId?: number | string;
+  adminId?: number | string;
   currency?: CurrencyConfig;
 }
 
@@ -320,7 +323,16 @@ export function renderClientServiceReply(
   template: string | null | undefined,
   vars: ClientReplyTemplateVars
 ): string | null {
-  return renderReplyTemplate(template, vars, 25);
+  return renderReplyTemplate(
+    template,
+    {
+      ...vars,
+      accountId: vars.accountId ?? 1001,
+      telegramId: vars.telegramId ?? 1001,
+      adminId: vars.adminId ?? 700000001,
+    },
+    25
+  );
 }
 
 export function packButtonPreviewRows(
@@ -713,7 +725,7 @@ export function planButtonsFromCatalog(params: {
     const idSet = new Set(params.selectedIds);
     for (const svc of params.services) {
       if (!idSet.has(svc.id)) continue;
-      const priceSuffix = params.includePriceInLabel ? ` ($${svc.price.toFixed(2)})` : '';
+      const priceSuffix = params.includePriceInLabel ? ` ($${formatUsdPrice(svc.price)})` : '';
       const rawLabel = `🏷️ ${svc.name}${priceSuffix}`;
       const label = rawLabel.length > 64 ? `${rawLabel.slice(0, 61)}...` : rawLabel;
       const targetValue = String(svc.id);
@@ -872,7 +884,7 @@ export function simulateTelegramBotStep(
     const catServices = state.services.filter((s) => s.category_id === cat.id && s.is_active);
     const keyboard: TelegramInlineButton[][] = catServices.map((s) => [
       {
-        text: `${s.name} — $${s.price.toFixed(2)}`,
+        text: `${s.name} — $${formatUsdPrice(s.price)}`,
         callback_data: `svc_${s.id}`,
         style: 'success',
       },
@@ -975,18 +987,18 @@ export function simulateTelegramBotStep(
         ? [
             ...customRendered.split('\n'),
             '━━━━━━━━━━━━━━━━━━',
-            `💰 السعر: $${svc.price.toFixed(2)} | 💵 رصيد تجريبي: $25.00`,
+            `💰 السعر: $${formatUsdPrice(svc.price)} | 💵 رصيد تجريبي: $25.00`,
           ]
         : [
             `🏷️ الخدمة: ${svc.name}`,
-            `💵 السعر: $${svc.price.toFixed(2)}`,
+            `💵 السعر: $${formatUsdPrice(svc.price)}`,
             `🔌 المزود: ${svc.provider_name || 'تنفيذ مباشر'} (${svc.api_type.toUpperCase()})`,
             ...(appCode ? [`🔑 كود الخدمة (API): ${appCode}`] : []),
             ...(countryCode ? [`🌍 الدولة المرتبطة: ${countryLabel}`] : []),
             `📝 الوصف: ${svc.description || 'تنفيذ فوري وتلقائي'}`,
           ],
       keyboard: [
-        [{ text: `✅ تجربة طلب الخدمة ($${svc.price.toFixed(2)})`, callback_data: `order_sim_${svc.id}`, style: 'success' }],
+        [{ text: `✅ تجربة طلب الخدمة ($${formatUsdPrice(svc.price)})`, callback_data: `order_sim_${svc.id}`, style: 'success' }],
         ...(parentSubmenuBtn
           ? [
               [
@@ -1016,7 +1028,7 @@ export function simulateTelegramBotStep(
       messageLines: svc
         ? [
             `✅ تم التحقق من جاهزية مسار الطلب للخدمة: ${svc.name}`,
-            `السعر الذي سيُخصم: $${svc.price.toFixed(2)}`,
+            `السعر الذي سيُخصم: $${formatUsdPrice(svc.price)}`,
             `مسار التنفيذ: ${svc.provider_name || 'تنفيذ مباشر'} ${svc.api_service_id ? `(${svc.api_service_id})` : ''}`,
             'ℹ️ هذه محاكاة لاختبار الهيكلة فقط ولم يتم خصم أي رصيد فعلي.',
           ]
@@ -1064,10 +1076,18 @@ export function simulateTelegramBotStep(
         userName: 'أحمد',
       }) || promptTemplate;
 
+    const parentBtn =
+      btn.parent_button_id != null
+        ? state.buttons.find((b) => b.id === btn.parent_button_id)
+        : undefined;
     const keyboard = [...childRows];
     if (btn.parent_button_id != null) {
       keyboard.push([
-        { text: '⬅️ رجوع', callback_data: `submenu_btn_${btn.parent_button_id}`, style: 'danger' },
+        {
+          text: parentBtn ? `⬅️ رجوع إلى ${parentBtn.label.slice(0, 24)}` : '⬅️ رجوع',
+          callback_data: `submenu_btn_${btn.parent_button_id}`,
+          style: 'danger',
+        },
         { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
       ]);
     } else {
@@ -1120,18 +1140,30 @@ export function simulateTelegramBotStep(
       btn.id,
       Boolean(state.asAdmin)
     );
+    const parentBtn =
+      btn.parent_button_id != null
+        ? state.buttons.find((b) => b.id === btn.parent_button_id)
+        : undefined;
+    const nestedBackRow: TelegramInlineButton[] =
+      btn.parent_button_id != null
+        ? [
+            {
+              text: parentBtn ? `⬅️ رجوع إلى ${parentBtn.label.slice(0, 24)}` : '⬅️ رجوع',
+              callback_data: `submenu_btn_${btn.parent_button_id}`,
+              style: 'danger',
+            },
+            { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
+          ]
+        : backRow;
     const keyboard =
       childRows.length > 0
         ? [
             ...childRows,
             btn.parent_button_id != null
-              ? [
-                  { text: '⬅️ رجوع', callback_data: `submenu_btn_${btn.parent_button_id}`, style: 'danger' as const },
-                  { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' as const },
-                ]
+              ? nestedBackRow
               : [{ text: '⬅️ رجوع', callback_data: 'main_menu', style: 'danger' as const }],
           ]
-        : [backRow];
+        : [nestedBackRow];
     return {
       screenId: cb,
       callbackData: cb,
@@ -1192,7 +1224,7 @@ export function simulateTelegramBotStep(
           (prov && (s.provider_name || '').toLowerCase() === prov.name.toLowerCase()))
     );
     const keyboard: TelegramInlineButton[][] = linkedServices.slice(0, 6).map((s) => [
-      { text: `${s.name} — $${s.price.toFixed(2)}`, callback_data: `svc_${s.id}`, style: 'success' },
+      { text: `${s.name} — $${formatUsdPrice(s.price)}`, callback_data: `svc_${s.id}`, style: 'success' },
     ]);
     keyboard.push([{ text: '🌐 كل المزودين', callback_data: 'all_api_providers', style: 'primary' }, ...backRow]);
 

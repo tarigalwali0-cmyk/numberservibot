@@ -16,6 +16,7 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
+import { formatUsdPrice, roundUsdPrecision } from '../../shared/currencies';
 import { api } from '../api';
 import type {
   BotButtonRowWidth,
@@ -228,7 +229,7 @@ export default function BotStepByStepBuilder({
     if (!targetCatId || !svcName.trim()) return;
     setAddingService(true);
     try {
-      const parsedPrice = Math.max(0.01, Number.parseFloat(svcPrice) || 1.0);
+      const parsedPrice = Math.max(0.00001, roundUsdPrecision(Number.parseFloat(svcPrice) || 1.0));
       await api.addService({
         categoryId: targetCatId,
         name: svcName.trim(),
@@ -261,7 +262,7 @@ export default function BotStepByStepBuilder({
       const nextPriceRaw = svcPriceDrafts[svc.id];
       const nextPrice =
         nextPriceRaw !== undefined && Number.isFinite(Number.parseFloat(nextPriceRaw))
-          ? Math.max(0.01, Number.parseFloat(nextPriceRaw))
+          ? Math.max(0.00001, roundUsdPrecision(Number.parseFloat(nextPriceRaw)))
           : svc.price;
 
       const provObj = providers.find(
@@ -831,8 +832,8 @@ export default function BotStepByStepBuilder({
                 <label className="mb-1 block text-xs text-slate-400">السعر ($):</label>
                 <input
                   type="number"
-                  step="0.01"
-                  min="0.01"
+                  step="0.00001"
+                  min="0.00001"
                   required
                   dir="ltr"
                   value={svcPrice}
@@ -890,7 +891,7 @@ export default function BotStepByStepBuilder({
                     {servicesInSelectedButton.map((svc) => {
                       const draftProv = svcProviderDrafts[svc.id] ?? svc.provider_name ?? 'Hero-SMS';
                       const draftCode = svcApiCodeDrafts[svc.id] ?? svc.api_service_id ?? '';
-                      const draftPrice = svcPriceDrafts[svc.id] ?? svc.price.toFixed(2);
+                      const draftPrice = svcPriceDrafts[svc.id] ?? formatUsdPrice(svc.price);
                       return (
                         <tr key={svc.id} className="hover:bg-slate-800/30">
                           <td className="px-4 py-3">
@@ -936,8 +937,8 @@ export default function BotStepByStepBuilder({
                           <td className="px-4 py-3">
                             <input
                               type="number"
-                              step="0.01"
-                              min="0.01"
+                              step="0.00001"
+                              min="0.00001"
                               dir="ltr"
                               value={draftPrice}
                               onChange={(e) =>

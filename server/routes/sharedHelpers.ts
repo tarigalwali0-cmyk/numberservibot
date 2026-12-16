@@ -12,6 +12,7 @@ import {
 import { getProviderApiKey, getProviderDefinition } from '../services/providerRegistry.ts';
 import { smsClient } from '../services/smsService.ts';
 import { telegramBot } from '../telegramBot.ts';
+import { roundUsdPrecision } from '../../shared/currencies.ts';
 
 export function parsePositiveInt(raw: unknown): number | null {
   if (typeof raw === 'number') {
@@ -303,7 +304,7 @@ export async function resolveServerCatalogUnitPrice(params: {
       const matched = countriesRes.countries.find((c) => c.countryId === params.countryId);
       if (matched && Number.isFinite(matched.sellPrice) && matched.sellPrice > 0) {
         return {
-          price: Number(matched.sellPrice.toFixed(2)),
+          price: roundUsdPrecision(matched.sellPrice),
           countryName: matched.countryName,
           source: 'live_country',
         };
@@ -320,7 +321,7 @@ export async function resolveServerCatalogUnitPrice(params: {
     );
     if (matchedItem && Number.isFinite(matchedItem.sellPrice) && matchedItem.sellPrice > 0) {
       return {
-        price: Number(matchedItem.sellPrice.toFixed(2)),
+        price: roundUsdPrecision(matchedItem.sellPrice),
         min: matchedItem.min,
         max: matchedItem.max,
         source: 'catalog',
@@ -331,9 +332,9 @@ export async function resolveServerCatalogUnitPrice(params: {
   }
 
   const parsedHint = Number(params.fallbackPriceHint);
-  const floor = params.categoryType === 'sms' ? 0.5 : 0.1;
+  const floor = params.categoryType === 'sms' ? 0.5 : 0.00001;
   const safeFallback =
-    Number.isFinite(parsedHint) && parsedHint >= floor ? Number(parsedHint.toFixed(2)) : floor;
+    Number.isFinite(parsedHint) && parsedHint >= floor ? roundUsdPrecision(parsedHint) : floor;
   return {
     price: safeFallback,
     source: 'minimum',

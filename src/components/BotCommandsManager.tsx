@@ -16,6 +16,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { formatUsdPrice } from '../../shared/currencies';
 import { api } from '../api';
 import type {
   BotCommandActionType,
@@ -372,7 +373,7 @@ export default function BotCommandsManager({
                 >
                   {services.map((svc) => (
                     <option key={svc.id} value={String(svc.id)}>
-                      #{svc.id} — {svc.name} (${svc.price.toFixed(2)})
+                      #{svc.id} — {svc.name} (${formatUsdPrice(svc.price)})
                     </option>
                   ))}
                 </select>

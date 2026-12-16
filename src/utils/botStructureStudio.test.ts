@@ -454,7 +454,39 @@ test('simulateTelegramBotStep and packButtonPreviewRows isolate root vs nested s
   });
   assert.equal(sub2.routeType, 'submenu');
   assert.equal(sub2.keyboard.flat()[0].callback_data, 'svc_10');
-  assert.equal(sub2.keyboard.flat().some((b) => b.callback_data === 'submenu_btn_50'), true);
+  const backToParentBtn = sub2.keyboard.flat().find((b) => b.callback_data === 'submenu_btn_50');
+  assert.ok(backToParentBtn);
+  assert.ok(backToParentBtn.text.includes('رجوع إلى بدء طلبية رشق جديدة'));
+
+  const nestedTextButtons: BotMenuButtonRecord[] = [
+    ...nestedButtons,
+    {
+      id: 53,
+      label: '📄 شروط الباقة',
+      target_type: 'text',
+      target_value: 'أهلاً {user_name} ({account_id}) رصيدك {balance} {currency}',
+      parent_button_id: 51,
+      row_width: 'full',
+      sort_order: 4,
+      is_active: true,
+      is_system: false,
+      created_at: '2026-01-01T00:00:00Z',
+    },
+  ];
+  const customChildScreen = simulateTelegramBotStep('custom_btn_53', {
+    buttons: nestedTextButtons,
+    services: sampleServices,
+    categories: sampleCategories,
+    providers: sampleProviders,
+  });
+  assert.equal(customChildScreen.routeType, 'custom_text');
+  assert.ok(customChildScreen.messageLines[0].includes('أهلاً أحمد (1001) رصيدك 25.00 $'));
+  assert.ok(
+    customChildScreen.keyboard
+      .flat()
+      .some((b) => b.callback_data === 'submenu_btn_51' && b.text.includes('رجوع إلى 📸 إنستقرام'))
+  );
 });
+
 
 

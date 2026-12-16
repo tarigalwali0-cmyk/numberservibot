@@ -15,6 +15,7 @@ import {
   isValidCleanSmsPhone,
   normalizePhoneForComparison,
 } from './grizzlyAutoReplace.ts';
+import { roundUsdPrecision } from '../../shared/currencies.ts';
 
 export interface HeroSmsNumber {
   id: string;
@@ -205,7 +206,7 @@ class HeroSMSClient {
       if (override?.customPrice === undefined) return items;
       return items.map((item) => ({
         ...item,
-        sellPrice: Number(override.customPrice!.toFixed(2)),
+        sellPrice: roundUsdPrecision(override.customPrice!),
       }));
     };
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Globe, Loader2, RefreshCw, Search, ShieldCheck, Smartphone, X } from 'lucide-react';
+import { formatUsdPrice } from '../../shared/currencies';
 import { api } from '../api';
 import type { NotifyFn } from '../utils/toastQueue';
 import {
@@ -406,7 +407,7 @@ export default function LiveProvidersCatalog({
                         dir="ltr"
                         className="font-mono text-sm font-bold tabular-nums text-emerald-400"
                       >
-                        ${c.sellPrice.toFixed(2)}
+                        ${formatUsdPrice(c.sellPrice)}
                       </span>
                       <button
                         type="button"
@@ -557,7 +558,7 @@ export default function LiveProvidersCatalog({
                           dir="ltr"
                           className="inline-block font-mono text-sm font-bold tabular-nums text-emerald-400"
                         >
-                          ${svc.sellRate.toFixed(2)}
+                          ${formatUsdPrice(svc.sellRate)}
                         </span>
                       </td>
                       <td className="px-4 py-3 font-mono tabular-nums text-slate-300 whitespace-nowrap">
@@ -677,7 +678,7 @@ export default function LiveProvidersCatalog({
                 <span className="text-slate-400">
                   التكلفة الإجمالية (رصيدك:{' '}
                   <strong dir="ltr" className="font-mono text-slate-200">
-                    ${userBalance.toFixed(2)}
+                    ${formatUsdPrice(userBalance)}
                   </strong>
                   )
                 </span>
@@ -685,7 +686,7 @@ export default function LiveProvidersCatalog({
                   dir="ltr"
                   className="font-mono text-base font-bold tabular-nums text-emerald-400"
                 >
-                  ${computedJapCost.toFixed(2)}
+                  ${formatUsdPrice(computedJapCost)}
                 </span>
               </div>
 

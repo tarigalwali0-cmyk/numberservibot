@@ -49,6 +49,25 @@ export function registerAdminCoreRoutes(app: Express): void {
     res.json({ ok: true, ...db.getDatabaseSummary() });
   });
 
+  app.get('/api/admin/webhook-logs', requireAdminAuth, (_req, res) => {
+    const rawSecret = (process.env.TELEGRAM_WEBHOOK_SECRET ?? '').trim();
+    const secretConfigured = Boolean(rawSecret);
+    const configuredSecretMasked = secretConfigured
+      ? `${rawSecret.slice(0, 4)}...${rawSecret.slice(-4)}`
+      : 'غير مفعل (يعمل بدون مفتاح سر)';
+    res.json({
+      ok: true,
+      webhookLogs: db.getWebhookLogs(),
+      secretConfigured,
+      configuredSecretMasked,
+    });
+  });
+
+  app.post('/api/admin/webhook-logs/clear', requireAdminAuth, (_req, res) => {
+    db.clearWebhookLogs();
+    res.json({ ok: true });
+  });
+
   app.post('/api/admin/database/save', requireAdminAuth, (_req, res) => {
     const saved = db.saveAllToDatabase();
     res.json({
@@ -61,6 +80,36 @@ export function registerAdminCoreRoutes(app: Express): void {
       currencies: db.getCurrencies(true),
       settings: db.getAllSettings(),
     });
+  });
+
+  app.get('/api/admin/backup/export', requireAdminAuth, (_req, res) => {
+    const backup = db.exportWorkspaceConfig();
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="bot-workspace-backup-${new Date().toISOString().slice(0, 10)}.json"`
+    );
+    res.send(JSON.stringify(backup, null, 2));
+  });
+
+  app.post('/api/admin/backup/import', requireAdminAuth, (req, res) => {
+    const backup = req.body;
+    if (!backup || !Array.isArray(backup.categories) || !Array.isArray(backup.services)) {
+      res.status(400).json({ error: 'ملف النسخة الاحتياطية غير صالح أو تالف.' });
+      return;
+    }
+    try {
+      db.importWorkspaceConfig(backup);
+      res.json({
+        ok: true,
+        message: 'تم استعادة النسخة الاحتياطية وتحديث إعدادات البوت والخدمات بنجاح.',
+        summary: db.getDatabaseSummary(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: `فشل استعادة النسخة الاحتياطية: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
   });
 
   // ---- Deposits ----
@@ -610,15 +659,7 @@ export function registerAdminCoreRoutes(app: Express): void {
   });
 
   app.post('/api/admin/orders/check-smm-active', requireAdminAuth, async (_req, res) => {
-    const candidates = db
-      .getAllOrders(100)
-      .filter(
-        (o) =>
-          (o.api_type === 'smm' || Boolean(o.external_order_id)) &&
-          Boolean(o.external_order_id) &&
-          (o.status === 'pending' || o.status === 'processing')
-      )
-      .slice(0, 25);
+    const candidates = db.getActiveProcessingSmmOrders(25);
 
     let updatedCount = 0;
     let failedCount = 0;

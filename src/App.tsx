@@ -27,6 +27,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { formatUsdPrice } from '../shared/currencies';
 import { api, setAdminAuthRequiredHandler, setAdminSessionToken } from './api';
 import AdminAuthGate from './components/AdminAuthGate';
 import AdminDashboardView, { type AdminTab } from './components/AdminDashboardView';
@@ -305,7 +306,7 @@ export default function App() {
       countryName: m.countryName,
       service_id: m.service_id,
       serviceName: m.serviceName,
-      priceUsd: m.priceUsd.toFixed(2),
+      priceUsd: formatUsdPrice(m.priceUsd),
       rowWidth: m.rowWidth,
     });
   };
@@ -438,7 +439,7 @@ export default function App() {
                     .filter((u) => data.isAdmin || u.telegram_id !== data.adminId)
                     .map((u) => (
                       <option key={u.telegram_id} value={u.telegram_id} className="bg-slate-900">
-                        {u.first_name} (#{u.account_id}) — ${u.balance.toFixed(2)}
+                        {u.first_name} (#{u.account_id}) — ${formatUsdPrice(u.balance)}
                       </option>
                     ))}
                 </select>
@@ -740,8 +741,8 @@ export default function App() {
                         </label>
                         <input
                           type="number"
-                          step="0.01"
-                          min="0.01"
+                          step="0.00001"
+                          min="0.00001"
                           required
                           value={cfgPriceUsd}
                           onChange={(e) => setCfgPriceUsd(e.target.value)}
@@ -1014,7 +1015,7 @@ export default function App() {
                                 </td>
                                 <td className="px-3 py-3">
                                   <span className="font-mono font-bold text-emerald-400">
-                                    ${m.priceUsd.toFixed(2)}
+                                    ${formatUsdPrice(m.priceUsd)}
                                   </span>
                                   <span className="ml-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
                                     {m.rowWidth}
@@ -1122,7 +1123,8 @@ export default function App() {
                                       />
                                       <input
                                         type="number"
-                                        step="0.01"
+                                        step="0.00001"
+                                        min="0.00001"
                                         value={editDraft.priceUsd}
                                         onChange={(e) =>
                                           setEditDraft((p) => ({ ...p, priceUsd: e.target.value }))

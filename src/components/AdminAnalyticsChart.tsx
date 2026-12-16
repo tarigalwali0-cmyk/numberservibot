@@ -10,6 +10,7 @@ import {
   YAxis,
 } from 'recharts';
 import { BarChart3, TrendingDown, TrendingUp } from 'lucide-react';
+import { formatUsdPrice } from '../../shared/currencies';
 import type { DailyPerformancePoint } from '../types';
 import { summarizeDailyMetrics } from '../utils/dailyMetrics';
 
@@ -46,7 +47,7 @@ function PerformanceTooltip({ active, payload }: CustomTooltipProps) {
         <div className="flex items-center justify-between gap-4">
           <span className="text-slate-400">الأرباح اليومية</span>
           <span className="font-mono font-bold tabular-nums text-emerald-400">
-            ${point.revenue.toFixed(2)}
+            ${formatUsdPrice(point.revenue)}
           </span>
         </div>
         <div className="flex items-center justify-between gap-4">
@@ -99,7 +100,7 @@ export default function AdminAnalyticsChart({ dailyMetrics }: Props) {
             <span>
               إجمالي الأرباح:{' '}
               <strong dir="ltr" className="inline-block font-mono tabular-nums text-emerald-400">
-                ${summary.totalRevenue.toFixed(2)}
+                ${formatUsdPrice(summary.totalRevenue)}
               </strong>
             </span>
             <span aria-hidden="true" className="text-slate-600">
@@ -117,7 +118,7 @@ export default function AdminAnalyticsChart({ dailyMetrics }: Props) {
             <span>
               المتوسط اليومي:{' '}
               <strong dir="ltr" className="inline-block font-mono tabular-nums text-slate-200">
-                ${summary.avgDailyRevenue.toFixed(2)}
+                ${formatUsdPrice(summary.avgDailyRevenue)}
               </strong>
             </span>
             {summary.peakDay && (
@@ -128,7 +129,7 @@ export default function AdminAnalyticsChart({ dailyMetrics }: Props) {
                 <span>
                   أعلى يوم: <strong className="text-amber-300">{summary.peakDay.fullDate}</strong>{' '}
                   <strong dir="ltr" className="inline-block font-mono tabular-nums text-amber-300">
-                    (${summary.peakDay.revenue.toFixed(2)})
+                    (${formatUsdPrice(summary.peakDay.revenue)})
                   </strong>
                 </span>
               </>

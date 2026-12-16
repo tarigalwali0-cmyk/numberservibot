@@ -4,6 +4,7 @@ import {
   Check,
   Coins,
   CreditCard,
+  Database,
   Eye,
   EyeOff,
   FolderPlus,
@@ -28,8 +29,9 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { formatUsdPrice } from '../../shared/currencies';
 import { api } from '../api';
-import type { AdminOverviewData, ServiceApiType } from '../types';
+import type { AdminOverviewData, ServiceApiType, WebhookAuditRecord } from '../types';
 import { REPLY_TEMPLATE_VARIABLES } from '../utils/botStructureStudio';
 import type { NotifyFn } from '../utils/toastQueue';
 import AdminAnalyticsChart from './AdminAnalyticsChart';
@@ -43,6 +45,8 @@ import DefaultBotButtonsManager from './DefaultBotButtonsManager';
 import MultiProviderCatalogView from './MultiProviderCatalogView';
 import ProviderHubSection from './ProviderHubSection';
 import TransactionHistoryTable from './TransactionHistoryTable';
+import BackupManagerSection from './BackupManagerSection';
+import ConfirmModal from './ConfirmModal';
 
 export type AdminTab =
   | 'overview'
@@ -60,7 +64,9 @@ export type AdminTab =
   | 'currencies'
   | 'channel_template'
   | 'channels'
-  | 'providers';
+  | 'providers'
+  | 'webhook_logs'
+  | 'backup';
 
 interface Props {
   onRefreshParent: () => Promise<void>;
@@ -133,12 +139,31 @@ const TAB_META: Record<AdminTab, { title: string; subtitle: string }> = {
     title: 'إدارة مزودي الـ API',
     subtitle: 'فحص أرصدة المزودين، استيراد الخدمات والدول، وضبط هامش الربح التلقائي.',
   },
+  webhook_logs: {
+    title: 'سجل ومراقبة الويب هوك (Webhooks)',
+    subtitle: 'مراقبة فورية للطلبات الواردة من تيليجرام، عناوين IP، أوقات الطلب، وحالة التحقق من TELEGRAM_WEBHOOK_SECRET.',
+  },
+  backup: {
+    title: 'النسخ الاحتياطي والاستعادة',
+    subtitle: 'تصدير واستعادة إعدادات البوت والخدمات والأزرار كملف JSON آمن لضمان حماية بياناتك.',
+  },
 };
 
 export default function AdminDashboardView({ onRefreshParent, onNotify, initialTab }: Props) {
   const [overview, setOverview] = useState<AdminOverviewData | null>(null);
   const [tab, setTab] = useState<AdminTab>(initialTab ?? 'overview');
   const [loading, setLoading] = useState(true);
+  const [confirmModal, setConfirmModal] = useState<{
+    isOpen: boolean;
+    title: string;
+    message: string;
+    onConfirm: () => Promise<void>;
+  }>({
+    isOpen: false,
+    title: '',
+    message: '',
+    onConfirm: async () => {},
+  });
 
   useEffect(() => {
     if (initialTab) {
@@ -222,7 +247,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
       setPaymentDrafts(pmMap);
       const pDrafts: Record<number, string> = {};
       for (const s of data.services) {
-        pDrafts[s.id] = s.price.toFixed(2);
+        pDrafts[s.id] = formatUsdPrice(s.price);
       }
       setPriceDrafts(pDrafts);
     } catch (err) {
@@ -362,6 +387,8 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
         { id: 'channel_template', label: 'قالب إشعارات القناة', icon: Radio },
         { id: 'channels', label: 'القنوات والإذاعة', icon: Megaphone },
         { id: 'providers', label: 'مزودو الـ API', icon: Plug },
+        { id: 'webhook_logs', label: 'مراقبة الويب هوك', icon: ShieldCheck },
+        { id: 'backup', label: 'النسخ الاحتياطي والاستعادة', icon: Database },
       ],
     },
   ];
@@ -452,7 +479,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
               <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
                 <div className="text-xs text-slate-400">حجم المبيعات</div>
                 <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-emerald-400">
-                  ${overview.stats.orders_volume.toFixed(2)}
+                  ${formatUsdPrice(overview.stats.orders_volume)}
                 </div>
                 <div className="mt-1 text-[11px] text-slate-500">
                   من إجمالي {overview.stats.total_orders} طلب
@@ -461,7 +488,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
               <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
                 <div className="text-xs text-slate-400">الإيداعات المقبولة</div>
                 <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-sky-400">
-                  ${overview.stats.deposits_volume.toFixed(2)}
+                  ${formatUsdPrice(overview.stats.deposits_volume)}
                 </div>
                 <div className="mt-1 text-[11px] text-slate-500">
                   شحنات قيد المراجعة: {overview.stats.pending_deposits}
@@ -689,14 +716,25 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                     className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-950 p-4 sm:flex-row sm:items-center sm:justify-between"
                   >
                     <div className="space-y-1">
-                      <div className="flex items-center gap-2 text-sm">
+                      <div className="flex flex-wrap items-center gap-2 text-sm">
                         <span className="font-mono text-xs text-slate-400">#{dep.id}</span>
                         <span className="font-bold text-white">
                           {dep.user_name} (ID: #{dep.account_id})
                         </span>
                         <span className="font-mono font-bold tabular-nums text-emerald-400">
-                          ${dep.amount.toFixed(2)}
+                          ${formatUsdPrice(dep.amount)}
                         </span>
+                        {dep.original_amount !== undefined &&
+                          dep.currency_code &&
+                          dep.currency_code !== 'USD' && (
+                            <span className="rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-semibold text-sky-300">
+                              {dep.original_amount} {dep.currency_symbol || dep.currency_code}
+                              {dep.currency_name ? ` (${dep.currency_name})` : ''}
+                              {dep.exchange_rate
+                                ? ` • $1 = ${dep.exchange_rate} ${dep.currency_symbol || dep.currency_code}`
+                                : ''}
+                            </span>
+                          )}
                       </div>
                       <div className="text-xs text-slate-300">
                         {dep.method} — {dep.receipt_note}
@@ -712,7 +750,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                                 await api.approveDeposit(dep.id);
                                 await syncAll();
                                 onNotify(
-                                  `تم قبول طلب الشحن #${dep.id} وإيداع $${dep.amount.toFixed(2)}.`
+                                  `تم قبول طلب الشحن #${dep.id} وإيداع $${formatUsdPrice(dep.amount)}.`
                                 );
                               } catch (err) {
                                 onNotify(
@@ -1011,10 +1049,17 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                           </button>
                           <button
                             type="button"
-                            onClick={async () => {
-                              await api.deleteCategory(c.id);
-                              await syncAll();
-                              onNotify('تم حذف القسم وتنظيف الأزرار المرتبطة به.');
+                            onClick={() => {
+                              setConfirmModal({
+                                isOpen: true,
+                                title: 'تأكيد حذف القسم',
+                                message: `هل أنت متأكد من رغبتك في حذف القسم "${c.name}"؟ سيتم إزالة القسم وتنظيف الأزرار المرتبطة به نهائياً.`,
+                                onConfirm: async () => {
+                                  await api.deleteCategory(c.id);
+                                  await syncAll();
+                                  onNotify('تم حذف القسم وتنظيف الأزرار المرتبطة به.');
+                                },
+                              });
                             }}
                             className="rounded-lg p-1.5 text-rose-400 hover:bg-rose-500/15"
                             title="حذف نهائي"
@@ -1214,17 +1259,19 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                     className="w-full rounded-xl border border-slate-700 bg-slate-950 p-2.5 text-xs text-white placeholder:text-slate-500"
                   />
                   <div className="flex flex-wrap gap-1">
-                    {REPLY_TEMPLATE_VARIABLES.slice(0, 6).map((v) => (
+                    {REPLY_TEMPLATE_VARIABLES.map((v) => (
                       <button
                         key={v.token}
                         type="button"
                         onClick={() =>
                           setSvcReplyMsg((prev) => (prev ? `${prev} ${v.token}` : v.token))
                         }
-                        className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-sky-300 hover:border-sky-500"
-                        dir="ltr"
+                        className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-500"
                       >
-                        {v.token}
+                        <span className="font-mono text-sky-300" dir="ltr">
+                          {v.token}
+                        </span>{' '}
+                        <span className="text-slate-400">({v.label})</span>
                       </button>
                     ))}
                   </div>
@@ -1232,7 +1279,8 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                 <div className="grid grid-cols-3 gap-2">
                   <input
                     type="number"
-                    step="0.01"
+                    step="0.00001"
+                    min="0"
                     required
                     placeholder="السعر $"
                     value={svcPrice}
@@ -1416,12 +1464,13 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                           </button>
                           <input
                             type="number"
-                            step="0.01"
-                            value={priceDrafts[s.id] ?? s.price.toFixed(2)}
+                            step="0.00001"
+                            min="0"
+                            value={priceDrafts[s.id] ?? formatUsdPrice(s.price)}
                             onChange={(e) =>
                               setPriceDrafts((prev) => ({ ...prev, [s.id]: e.target.value }))
                             }
-                            className="w-24 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs tabular-nums text-white"
+                            className="w-28 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs tabular-nums text-white"
                           />
                           <button
                             type="button"
@@ -1429,7 +1478,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                               const val = Number.parseFloat(priceDrafts[s.id] ?? String(s.price));
                               await api.updateServicePrice(s.id, val);
                               await syncAll();
-                              onNotify(`تم تحديث سعر الخدمة إلى $${val.toFixed(2)}.`);
+                              onNotify(`تم تحديث سعر الخدمة إلى $${formatUsdPrice(val)}.`);
                             }}
                             className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-sky-400 whitespace-nowrap"
                           >
@@ -1437,10 +1486,17 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                           </button>
                           <button
                             type="button"
-                            onClick={async () => {
-                              await api.deleteService(s.id);
-                              await syncAll();
-                              onNotify('تم حذف الخدمة وتنظيف الأزرار المرتبطة بها.');
+                            onClick={() => {
+                              setConfirmModal({
+                                isOpen: true,
+                                title: 'تأكيد حذف الخدمة',
+                                message: `هل أنت متأكد من رغبتك في حذف الخدمة "${s.name}"؟ لن يمكن التراجع عن هذا الإجراء وسيتم إيقاف الأزرار الموجهة لها.`,
+                                onConfirm: async () => {
+                                  await api.deleteService(s.id);
+                                  await syncAll();
+                                  onNotify('تم حذف الخدمة وتنظيف الأزرار المرتبطة بها.');
+                                },
+                              });
                             }}
                             className="rounded-lg p-1.5 text-rose-400 hover:bg-rose-500/15"
                           >
@@ -1487,7 +1543,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                               className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white placeholder:text-slate-500"
                             />
                             <div className="flex flex-wrap gap-1">
-                              {REPLY_TEMPLATE_VARIABLES.slice(0, 6).map((v) => (
+                              {REPLY_TEMPLATE_VARIABLES.map((v) => (
                                 <button
                                   key={v.token}
                                   type="button"
@@ -1499,10 +1555,12 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                                         : v.token,
                                     }))
                                   }
-                                  className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-sky-300 hover:border-sky-500"
-                                  dir="ltr"
+                                  className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-500"
                                 >
-                                  {v.token}
+                                  <span className="font-mono text-sky-300" dir="ltr">
+                                    {v.token}
+                                  </span>{' '}
+                                  <span className="text-slate-400">({v.label})</span>
                                 </button>
                               ))}
                             </div>
@@ -1601,7 +1659,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                       );
                       await syncAll();
                       onNotify(
-                        `تم تحديث رصيد ${res.user.first_name} (#${res.user.account_id}) إلى $${res.user.balance.toFixed(2)}.`
+                        `تم تحديث رصيد ${res.user.first_name} (#${res.user.account_id}) إلى $${formatUsdPrice(res.user.balance)}.`
                       );
                     } catch (err) {
                       onNotify(err instanceof Error ? err.message : 'تعذر تعديل الرصيد.', 'error');
@@ -1619,7 +1677,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                   />
                   <input
                     type="number"
-                    step="0.01"
+                    step="0.00001"
                     required
                     placeholder="المبلغ (+ أو -)"
                     value={balDelta}
@@ -1665,7 +1723,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                     <div className="text-xs text-slate-400">
                       @{u.username} • الرصيد:{' '}
                       <span className="font-mono font-bold tabular-nums text-emerald-400">
-                        ${u.balance.toFixed(2)}
+                        ${formatUsdPrice(u.balance)}
                       </span>
                     </div>
                   </div>
@@ -1713,15 +1771,65 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
             <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
               <h3 className="text-base font-bold text-white">تخصيص نصوص ورسائل البوت</h3>
               {[
-                { key: 'welcome_text', label: 'الرسالة الترحيبية (/start)' },
-                { key: 'categories_menu_text', label: 'نص قائمة الأقسام والخدمات' },
-                { key: 'channel_sub_text', label: 'رسالة الاشتراك الإجباري' },
-                { key: 'deposit_text', label: 'رسالة شحن الرصيد' },
-                { key: 'support_text', label: 'رسالة الدعم الفني' },
-                { key: 'referral_text', label: 'رسالة الإحالة' },
+                {
+                  key: 'welcome_text',
+                  label: 'الرسالة الترحيبية (/start)',
+                  tokens: [
+                    { token: '{user_name}', label: 'اسم العميل' },
+                    { token: '{account_id}', label: 'معرف الحساب' },
+                    { token: '{balance}', label: 'الرصيد' },
+                    { token: '{currency}', label: 'العملة' },
+                    { token: '{currency_name}', label: 'اسم العملة' },
+                  ],
+                },
+                {
+                  key: 'categories_menu_text',
+                  label: 'نص قائمة الأقسام والخدمات',
+                  tokens: [
+                    { token: '{user_name}', label: 'اسم العميل' },
+                    { token: '{balance}', label: 'الرصيد' },
+                    { token: '{currency}', label: 'العملة' },
+                  ],
+                },
+                {
+                  key: 'channel_sub_text',
+                  label: 'رسالة الاشتراك الإجباري',
+                  tokens: [],
+                },
+                {
+                  key: 'deposit_text',
+                  label: 'رسالة شحن الرصيد',
+                  tokens: [
+                    { token: '{user_name}', label: 'اسم العميل' },
+                    { token: '{account_id}', label: 'معرف الحساب' },
+                    { token: '{balance}', label: 'الرصيد' },
+                    { token: '{currency}', label: 'العملة' },
+                  ],
+                },
+                {
+                  key: 'support_text',
+                  label: 'رسالة الدعم الفني',
+                  tokens: [
+                    { token: '{user_name}', label: 'اسم العميل' },
+                    { token: '{account_id}', label: 'معرف الحساب' },
+                    { token: '{admin_id}', label: 'معرف الأدمن' },
+                  ],
+                },
+                {
+                  key: 'referral_text',
+                  label: 'رسالة الإحالة',
+                  tokens: [
+                    { token: '{user_name}', label: 'اسم العميل' },
+                    { token: '{reward}', label: 'مكافأة الإحالة' },
+                    { token: '{earnings}', label: 'الأرباح' },
+                    { token: '{count}', label: 'عدد المدعوين' },
+                    { token: '{link}', label: 'رابط الدعوة' },
+                    { token: '{currency}', label: 'العملة' },
+                  ],
+                },
               ].map((field) => (
-                <div key={field.key}>
-                  <label className="mb-1 block text-xs font-semibold text-slate-300">
+                <div key={field.key} className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-300">
                     {field.label}
                   </label>
                   <textarea
@@ -1732,6 +1840,30 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                     }
                     className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 text-xs text-white"
                   />
+                  {field.tokens.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {field.tokens.map((item) => (
+                        <button
+                          key={item.token}
+                          type="button"
+                          onClick={() =>
+                            setSettingsDraft((prev) => ({
+                              ...prev,
+                              [field.key]: prev[field.key]
+                                ? `${prev[field.key]} ${item.token}`
+                                : item.token,
+                            }))
+                          }
+                          className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-500"
+                        >
+                          <span className="font-mono text-sky-300" dir="ltr">
+                            {item.token}
+                          </span>{' '}
+                          <span className="text-slate-400">({item.label})</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))}
               <div>
@@ -1740,7 +1872,8 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                 </label>
                 <input
                   type="number"
-                  step="0.01"
+                  step="0.00001"
+                  min="0"
                   value={settingsDraft.referral_reward ?? '0.05'}
                   onChange={(e) =>
                     setSettingsDraft((prev) => ({ ...prev, referral_reward: e.target.value }))
@@ -1975,10 +2108,17 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                     </div>
                     <button
                       type="button"
-                      onClick={async () => {
-                        await api.deleteChannel(ch.id);
-                        await syncAll();
-                        onNotify('تمت إزالة القناة.');
+                      onClick={() => {
+                        setConfirmModal({
+                          isOpen: true,
+                          title: 'تأكيد إزالة القناة',
+                          message: `هل أنت متأكد من إزالة قناة الاشتراك الإجباري "${ch.title}"؟`,
+                          onConfirm: async () => {
+                            await api.deleteChannel(ch.id);
+                            await syncAll();
+                            onNotify('تمت إزالة القناة.');
+                          },
+                        });
                       }}
                       className="rounded-lg p-1.5 text-rose-400 hover:bg-rose-500/15"
                     >
@@ -2049,6 +2189,243 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
             onSyncComplete={syncAll}
             onNotify={onNotify}
           />
+        )}
+
+        {/* TAB: WEBHOOK LOGS */}
+        {tab === 'webhook_logs' && <WebhookAuditSection onNotify={onNotify} />}
+
+        {/* TAB: BACKUP */}
+        {tab === 'backup' && <BackupManagerSection onRefreshParent={syncAll} onNotify={onNotify} />}
+      </div>
+
+      <ConfirmModal
+        isOpen={confirmModal.isOpen}
+        title={confirmModal.title}
+        message={confirmModal.message}
+        onConfirm={async () => {
+          const fn = confirmModal.onConfirm;
+          setConfirmModal({ isOpen: false, title: '', message: '', onConfirm: async () => {} });
+          await fn();
+        }}
+        onCancel={() => setConfirmModal({ isOpen: false, title: '', message: '', onConfirm: async () => {} })}
+      />
+    </div>
+  );
+}
+
+function WebhookAuditSection({ onNotify }: { onNotify: NotifyFn }) {
+  const [logs, setLogs] = useState<WebhookAuditRecord[]>([]);
+  const [secretConfigured, setSecretConfigured] = useState(false);
+  const [maskedSecret, setMaskedSecret] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [filter, setFilter] = useState<'all' | 'valid' | 'invalid'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const loadLogs = async () => {
+    setLoading(true);
+    try {
+      const res = await api.getWebhookAuditLogs();
+      setLogs(res.webhookLogs || []);
+      setSecretConfigured(res.secretConfigured);
+      setMaskedSecret(res.configuredSecretMasked);
+    } catch (err) {
+      onNotify('فشل تحميل سجلات الويب هوك', 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadLogs();
+    const timer = setInterval(() => {
+      void loadLogs();
+    }, 10000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const handleClear = async () => {
+    if (!window.confirm('هل أنت متأكد من مسح جميع سجلات الويب هوك؟')) return;
+    try {
+      await api.clearWebhookAuditLogs();
+      setLogs([]);
+      onNotify('تم مسح سجلات الويب هوك بنجاح', 'success');
+    } catch (err) {
+      onNotify('فشل مسح السجلات', 'error');
+    }
+  };
+
+  const filteredLogs = useMemo(() => {
+    return logs.filter((l) => {
+      if (filter === 'valid' && !l.secret_valid) return false;
+      if (filter === 'invalid' && l.secret_valid) return false;
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        const ipMatch = l.ip.toLowerCase().includes(q);
+        const updateMatch = l.update_id ? String(l.update_id).includes(q) : false;
+        const errMatch = l.error ? l.error.toLowerCase().includes(q) : false;
+        if (!ipMatch && !updateMatch && !errMatch) return false;
+      }
+      return true;
+    });
+  }, [logs, filter, searchQuery]);
+
+  const validCount = logs.filter((l) => l.secret_valid).length;
+  const invalidCount = logs.filter((l) => !l.secret_valid).length;
+
+  return (
+    <div className="space-y-6">
+      <div className="rounded-2xl border border-indigo-500/30 bg-indigo-950/20 p-5 space-y-3">
+        <div className="flex items-center gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-500/20 text-indigo-400">
+            <ShieldCheck className="h-5 w-5" />
+          </div>
+          <div>
+            <h3 className="text-sm font-bold text-white">مراقبة نقطة نهاية الويب هوك وحمايتها (TELEGRAM_WEBHOOK_SECRET)</h3>
+            <p className="text-xs text-indigo-200/80">
+              يقوم تيليجرام بإرسال الترويسة <code className="rounded bg-indigo-900/60 px-1 py-0.5 font-mono text-indigo-300">X-Telegram-Bot-Api-Secret-Token</code> مع كل حدث ويب هوك موثق. يتيح لك هذا السجل مراقبة الطلبات الواردة وعناوين IP بدقة لحماية البوت من الهجمات.
+            </p>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 text-xs">
+          <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3">
+            <span className="text-slate-400">حالة المفتاح الأمني (Secret):</span>
+            <div className="mt-1 font-semibold text-white flex items-center gap-2">
+              <span className={`h-2 w-2 rounded-full ${secretConfigured ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+              <span className="font-mono">{maskedSecret}</span>
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3">
+            <span className="text-slate-400">التأثير على سلاسة البوت والطلبات:</span>
+            <div className="mt-1 font-medium text-slate-300">
+              لا يوجد أي تأثير؛ يتم التحقق ببيانات ثابتة (<code className="font-mono text-indigo-300">timingSafeEqual</code>) دون إبطاء العمليات المرتفعة لطلبات SMM و SMS.
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <div className="text-xs font-semibold text-slate-400">إجمالي الطلبات المسجلة</div>
+          <div className="mt-2 text-2xl font-black font-mono text-white">{logs.length}</div>
+        </div>
+        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <div className="text-xs font-semibold text-slate-400">طلبات موثقة وصالحة</div>
+          <div className="mt-2 text-2xl font-black font-mono text-emerald-400">{validCount}</div>
+        </div>
+        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <div className="text-xs font-semibold text-slate-400">طلبات مرفوضة / مجهولة</div>
+          <div className="mt-2 text-2xl font-black font-mono text-rose-400">{invalidCount}</div>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900 p-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative">
+            <Search className="absolute right-3 top-2.5 h-4 w-4 text-slate-500" />
+            <input
+              type="text"
+              placeholder="بحث برقم IP أو Update ID..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3 pr-9 py-2 text-xs text-white placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+            />
+          </div>
+          <div className="flex rounded-xl border border-slate-800 bg-slate-950 p-1">
+            <button
+              type="button"
+              onClick={() => setFilter('all')}
+              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${filter === 'all' ? 'bg-amber-400 text-slate-950' : 'text-slate-400 hover:text-white'}`}
+            >
+              الكل ({logs.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilter('valid')}
+              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${filter === 'valid' ? 'bg-emerald-500 text-white' : 'text-slate-400 hover:text-white'}`}
+            >
+              الصالحة ({validCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilter('invalid')}
+              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${filter === 'invalid' ? 'bg-rose-500 text-white' : 'text-slate-400 hover:text-white'}`}
+            >
+              المرفوضة ({invalidCount})
+            </button>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void loadLogs()}
+            className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 transition"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            تحديث
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleClear()}
+            className="flex items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/20 transition"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            مسح السجل
+          </button>
+        </div>
+      </div>
+
+      <div className="rounded-2xl border border-slate-800 bg-slate-900 overflow-hidden">
+        {filteredLogs.length === 0 ? (
+          <div className="py-16 text-center text-slate-500 text-xs">
+            لا توجد سجلات ويب هوك مطابقة للبحث أو لم يتم استلام طلبات بعد.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-right text-xs">
+              <thead className="border-b border-slate-800 bg-slate-950/60 text-slate-400 font-semibold">
+                <tr>
+                  <th className="p-3">الوقت</th>
+                  <th className="p-3">عنوان IP</th>
+                  <th className="p-3">رقم التحديث (Update ID)</th>
+                  <th className="p-3">حالة التحقق الأمني</th>
+                  <th className="p-3">كود الاستجابة</th>
+                  <th className="p-3">ملاحظات / أخطاء</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {filteredLogs.map((l) => (
+                  <tr key={l.id} className="hover:bg-slate-800/40 transition">
+                    <td className="p-3 font-mono text-slate-300 whitespace-nowrap">
+                      {new Date(l.timestamp).toLocaleString('ar-SA')}
+                    </td>
+                    <td className="p-3 font-mono text-amber-300 whitespace-nowrap">{l.ip}</td>
+                    <td className="p-3 font-mono text-slate-200">
+                      {l.update_id ? `#${l.update_id}` : '—'}
+                    </td>
+                    <td className="p-3">
+                      {l.secret_valid ? (
+                        <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-1 text-[11px] font-bold text-emerald-400 border border-emerald-500/20">
+                          <Check className="h-3 w-3" /> صالح (مفتاح مطابق)
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-md bg-rose-500/10 px-2 py-1 text-[11px] font-bold text-rose-400 border border-rose-500/20">
+                          <X className="h-3 w-3" /> مرفوض (خطأ بالسيرفر/السر)
+                        </span>
+                      )}
+                    </td>
+                    <td className="p-3">
+                      <span className={`font-mono font-bold px-2 py-0.5 rounded text-[11px] ${l.status_code === 200 ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}`}>
+                        {l.status_code}
+                      </span>
+                    </td>
+                    <td className="p-3 text-slate-400 max-w-xs truncate">
+                      {l.error || 'تم المعالجة بنجاح'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
     </div>

@@ -130,6 +130,7 @@ export default function DefaultBotButtonsManager({
   const [mainSearch, setMainSearch] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [expandedReplyId, setExpandedReplyId] = useState<number | null>(null);
+  const [confirmResetAll, setConfirmResetAll] = useState(false);
 
   // Draft states for inline editing
   const [mainLabelDrafts, setMainLabelDrafts] = useState<Record<number, string>>({});
@@ -250,6 +251,7 @@ export default function DefaultBotButtonsManager({
     setBusyKey('reset_all');
     try {
       await api.resetAllDefaultButtons();
+      setConfirmResetAll(false);
       await onRefresh();
       onNotify(
         'تمت استعادة جميع الأزرار الافتراضية (القائمة الرئيسية، أزرار الأرقام، وأزرار التنقل والإدارة) إلى وضع المصنع.',
@@ -354,7 +356,7 @@ export default function DefaultBotButtonsManager({
             <button
               type="button"
               disabled={busyKey !== null}
-              onClick={() => void handleResetAll()}
+              onClick={() => setConfirmResetAll(true)}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
             >
               <RotateCcw className="h-3.5 w-3.5" />
@@ -362,6 +364,38 @@ export default function DefaultBotButtonsManager({
             </button>
           </div>
         </div>
+
+        {confirmResetAll && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-950/35 px-4 py-3 text-xs">
+            <div className="space-y-0.5 text-amber-100">
+              <div className="font-bold">
+                هل أنت متأكد من استعادة وضع المصنع لجميع الأزرار ({botButtons.filter((b) => !b.is_system).length} زر مخصص حالياً)؟
+              </div>
+              <div className="text-[11px] text-amber-200/80">
+                سيؤدي هذا إلى إعادة ضبط الأزرار الافتراضية وحذف الأزرار المخصصة المضافة يدوياً.
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => void handleResetAll()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                {busyKey === 'reset_all' ? 'جاري الاستعادة...' : 'نعم، استعادة الافتراضي للكل'}
+              </button>
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => setConfirmResetAll(false)}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+              >
+                تراجع
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Metrics Strip */}
         <div className="grid gap-3 sm:grid-cols-3">
@@ -628,7 +662,7 @@ export default function DefaultBotButtonsManager({
                           />
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap gap-1">
-                              {REPLY_TEMPLATE_VARIABLES.slice(0, 5).map((v) => (
+                              {REPLY_TEMPLATE_VARIABLES.map((v) => (
                                 <button
                                   key={v.token}
                                   type="button"
@@ -638,10 +672,12 @@ export default function DefaultBotButtonsManager({
                                       [btn.id]: p[btn.id] ? `${p[btn.id]} ${v.token}` : v.token,
                                     }))
                                   }
-                                  className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-sky-300 hover:border-sky-500"
-                                  dir="ltr"
+                                  className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-500"
                                 >
-                                  {v.token}
+                                  <span className="font-mono text-sky-300" dir="ltr">
+                                    {v.token}
+                                  </span>{' '}
+                                  <span className="text-slate-400">({v.label})</span>
                                 </button>
                               ))}
                             </div>

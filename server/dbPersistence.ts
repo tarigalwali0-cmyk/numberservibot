@@ -223,6 +223,12 @@ export class SqliteDatabasePersistence {
 
       CREATE TABLE IF NOT EXISTS orders (
         id INTEGER PRIMARY KEY,
+        user_id INTEGER,
+        status TEXT,
+        api_type TEXT,
+        external_order_id TEXT,
+        activation_id TEXT,
+        created_at TEXT,
         payload_json TEXT NOT NULL
       );
 
@@ -318,6 +324,51 @@ export class SqliteDatabasePersistence {
       conn.exec(`ALTER TABLE users ADD COLUMN referral_rewarded INTEGER NOT NULL DEFAULT 1;`);
     } catch {
       // Column already exists on initialized databases
+    }
+    try {
+      conn.exec(`ALTER TABLE orders ADD COLUMN user_id INTEGER;`);
+    } catch {
+      // Column already exists
+    }
+    try {
+      conn.exec(`ALTER TABLE orders ADD COLUMN status TEXT;`);
+    } catch {
+      // Column already exists
+    }
+    try {
+      conn.exec(`ALTER TABLE orders ADD COLUMN api_type TEXT;`);
+    } catch {
+      // Column already exists
+    }
+    try {
+      conn.exec(`ALTER TABLE orders ADD COLUMN external_order_id TEXT;`);
+    } catch {
+      // Column already exists
+    }
+    try {
+      conn.exec(`ALTER TABLE orders ADD COLUMN activation_id TEXT;`);
+    } catch {
+      // Column already exists
+    }
+    try {
+      conn.exec(`ALTER TABLE orders ADD COLUMN created_at TEXT;`);
+    } catch {
+      // Column already exists
+    }
+    try {
+      conn.exec(`
+        CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders (user_id);
+        CREATE INDEX IF NOT EXISTS idx_orders_status_api ON orders (status, api_type);
+        CREATE INDEX IF NOT EXISTS idx_orders_external_id ON orders (external_order_id);
+        CREATE INDEX IF NOT EXISTS idx_orders_activation_id ON orders (activation_id);
+        CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders (created_at);
+        CREATE INDEX IF NOT EXISTS idx_services_category_active ON services (category_id, is_active);
+        CREATE INDEX IF NOT EXISTS idx_bot_buttons_parent_sort ON bot_buttons (parent_button_id, sort_order);
+        CREATE INDEX IF NOT EXISTS idx_bot_commands_sort ON bot_commands (sort_order);
+        CREATE INDEX IF NOT EXISTS idx_users_account_id ON users (account_id);
+      `);
+    } catch {
+      // Indexes already initialized
     }
   }
 
@@ -815,9 +866,20 @@ export class SqliteDatabasePersistence {
         insertDeposit.run(d.id, JSON.stringify(d));
       }
 
-      const insertOrder = conn.prepare(`INSERT INTO orders (id, payload_json) VALUES (?, ?)`);
+      const insertOrder = conn.prepare(
+        `INSERT INTO orders (id, user_id, status, api_type, external_order_id, activation_id, created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      );
       for (const o of snapshot.orders) {
-        insertOrder.run(o.id, JSON.stringify(o));
+        insertOrder.run(
+          o.id,
+          o.user_id,
+          o.status,
+          o.api_type ?? null,
+          o.external_order_id ?? null,
+          o.activation_id ?? null,
+          o.created_at,
+          JSON.stringify(o)
+        );
       }
 
       const insertSetting = conn.prepare(`INSERT INTO settings (key, value) VALUES (?, ?)`);

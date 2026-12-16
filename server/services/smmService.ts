@@ -6,6 +6,7 @@ import {
   translateJapError,
   type JapServiceItem,
 } from '../../src/utils/providerCatalog.ts';
+import { roundUsdPrecision } from '../../shared/currencies.ts';
 
 export interface JapOrderResult {
   ok: boolean;
@@ -105,7 +106,7 @@ class JustAnotherPanelClient {
       out.push({
         ...svc,
         name: ov?.customName ? ov.customName : svc.name,
-        sellRate: ov?.customPrice !== undefined ? Number(ov.customPrice.toFixed(4)) : svc.sellRate,
+        sellRate: ov?.customPrice !== undefined ? roundUsdPrecision(ov.customPrice) : svc.sellRate,
       });
     }
     return out;

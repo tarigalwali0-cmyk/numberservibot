@@ -471,8 +471,8 @@ export default function CurrencyManager({ currencies, botButtons, onRefresh, onN
                         </label>
                         <input
                           type="number"
-                          step="0.0001"
-                          min="0.0001"
+                          step="0.00001"
+                          min="0.00001"
                           disabled={c.code === 'USD'}
                           value={editDraft.ratePerUsd}
                           onChange={(e) =>
@@ -509,6 +509,8 @@ export default function CurrencyManager({ currencies, botButtons, onRefresh, onN
                             <option value="1">1</option>
                             <option value="2">2</option>
                             <option value="3">3</option>
+                            <option value="4">4</option>
+                            <option value="5">5</option>
                           </select>
                         </div>
                         <div>
@@ -696,8 +698,8 @@ export default function CurrencyManager({ currencies, botButtons, onRefresh, onN
             <input
               type="number"
               required
-              step="0.0001"
-              min="0.0001"
+              step="0.00001"
+              min="0.00001"
               placeholder="49.5"
               value={newRate}
               onChange={(e) => setNewRate(e.target.value)}
@@ -714,7 +716,9 @@ export default function CurrencyManager({ currencies, botButtons, onRefresh, onN
               <option value="0">0 (بدون كسور)</option>
               <option value="1">1</option>
               <option value="2">2 (0.00)</option>
-              <option value="3">3</option>
+              <option value="3">3 (0.000)</option>
+              <option value="4">4 (0.0000)</option>
+              <option value="5">5 (0.00000)</option>
             </select>
           </div>
           <div>

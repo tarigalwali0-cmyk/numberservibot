@@ -12,6 +12,7 @@ import {
   ToggleLeft,
   ToggleRight,
 } from 'lucide-react';
+import { formatUsdPrice, roundUsdPrecision } from '../../shared/currencies';
 import { api } from '../api';
 import type { OrderRecord, ServiceRecord } from '../types';
 import type { NotifyFn } from '../utils/toastQueue';
@@ -145,9 +146,9 @@ export default function ChannelTemplateEditor({
   const resolvedSampleCost = useMemo(() => {
     if (!selectedService) return 0.5;
     if (selectedService.api_type === 'smm') {
-      return Number(((selectedService.price * resolvedSampleQty) / 1000).toFixed(2)) || selectedService.price;
+      return roundUsdPrecision((selectedService.price * resolvedSampleQty) / 1000) || selectedService.price;
     }
-    return Number((selectedService.price * resolvedSampleQty).toFixed(2));
+    return roundUsdPrecision(selectedService.price * resolvedSampleQty);
   }, [selectedService, resolvedSampleQty]);
 
   const renderedPreviewText = useMemo(
@@ -695,7 +696,7 @@ export default function ChannelTemplateEditor({
                 ) : (
                   services.map((svc) => (
                     <option key={svc.id} value={svc.id}>
-                      {svc.name} (${svc.price.toFixed(2)})
+                      {svc.name} (${formatUsdPrice(svc.price)})
                     </option>
                   ))
                 )}

@@ -1,3 +1,5 @@
+import { formatUsdPrice } from './currencies.ts';
+
 export type ChannelOrderStatus = 'pending' | 'processing' | 'completed' | 'cancelled';
 export type ChannelServiceApiType = 'sms' | 'smm' | 'manual';
 export type ChannelButtonLayout = 'row' | 'stacked';
@@ -299,7 +301,7 @@ export function renderChannelBroadcastMessage(
 
   const typeLabel = getServiceTypeLabel(payload.apiType);
   const statusLabel = getOrderStatusLabel(payload.status);
-  const priceStr = `$${Number(payload.cost || 0).toFixed(2)}`;
+  const priceStr = `$${formatUsdPrice(Number(payload.cost || 0))}`;
   const serviceLink = buildChannelServiceLink(payload.botUsername, payload.serviceId);
   const botLink = buildChannelBotLink(payload.botUsername);
   const provider =
@@ -360,7 +362,7 @@ export function buildChannelBroadcastKeyboard(
   }
 ): ChannelPreviewInlineButton[][] {
   const buttons: ChannelPreviewInlineButton[] = [];
-  const priceText = ctx.priceUsd !== undefined ? `$${Number(ctx.priceUsd).toFixed(2)}` : '$0.00';
+  const priceText = ctx.priceUsd !== undefined ? `$${formatUsdPrice(Number(ctx.priceUsd))}` : '$0.00';
 
   const interpolateLabel = (raw: string) =>
     raw

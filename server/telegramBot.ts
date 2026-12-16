@@ -53,6 +53,7 @@ import {
   isValidExternalButtonUrl,
   renderServiceReplyMessage,
   type BotMenuButtonRecord,
+  type ServiceReplyTemplateVars,
 } from './services/botMenuBuilder.ts';
 import { buildSmsOrderActionRows } from './services/defaultBotButtonsConfig.ts';
 import {
@@ -67,7 +68,11 @@ import {
 } from '../src/utils/providerCatalog.ts';
 import {
   formatCurrencyAmount,
+  formatCurrencyAmountNumeric,
   formatCurrencyNumericValue,
+  formatUsdPrice,
+  parseLocalizedNumber,
+  roundUsdPrecision,
   type CurrencyConfig,
 } from '../shared/currencies.ts';
 import {
@@ -131,7 +136,15 @@ export type TelegramTransport = (
 ) => Promise<TelegramApiResponse | null>;
 
 type ConversationState =
-  | { type: 'deposit_receipt'; methodKey: string }
+  | { type: 'deposit_receipt'; methodKey: string; currencyCode: string }
+  | {
+      type: 'deposit_amount';
+      methodKey: string;
+      currencyCode: string;
+      photoId: string;
+      caption: string;
+      isPhoto: boolean;
+    }
   | { type: 'order_link'; serviceId: number }
   | { type: 'order_qty'; serviceId: number; targetLink: string }
   | { type: 'adm_broadcast' }
@@ -214,6 +227,7 @@ class TelegramBotBridge {
     { token: string; answer: number; a: number; b: number; pendingSvcId?: number }
   >();
   private pendingServiceRedirects = new Map<number, number>();
+  private userNavStack = new Map<number, Array<{ callbackData: string; label: string }>>();
   private customTransport: TelegramTransport | null = null;
 
   setApiTransport(transport: TelegramTransport | null): void {
@@ -226,6 +240,7 @@ class TelegramBotBridge {
     this.channelCache.clear();
     this.pendingHumanChallenges.clear();
     this.pendingServiceRedirects.clear();
+    this.userNavStack.clear();
   }
 
   isTokenConfigured(): boolean {
@@ -1115,6 +1130,83 @@ class TelegramBotBridge {
     return formatCurrencyAmount(amountUsd, this.getUserCurrency(userOrId));
   }
 
+  private buildTemplateVars(
+    user?: UserRecord | null,
+    extra?: Partial<ServiceReplyTemplateVars>
+  ): ServiceReplyTemplateVars {
+    return {
+      serviceName: extra?.serviceName ?? '',
+      categoryName: extra?.categoryName,
+      providerName: extra?.providerName,
+      description: extra?.description,
+      price: extra?.price ?? 0,
+      minAmount: extra?.minAmount,
+      maxAmount: extra?.maxAmount,
+      balance: user?.balance ?? 0,
+      userName: user?.first_name || user?.username || 'العميل',
+      accountId: user?.account_id,
+      telegramId: user?.telegram_id,
+      adminId: ADMIN_ID,
+      currency: this.getUserCurrency(user),
+    };
+  }
+
+  private recordNavHub(
+    userId: number,
+    callbackData: string,
+    label: string
+  ): { callbackData: string; label: string } | null {
+    const existing = this.userNavStack.get(userId) ?? [];
+    const existingIdx = existing.findIndex((item) => item.callbackData === callbackData);
+    if (existingIdx >= 0) {
+      const next = existing.slice(0, existingIdx + 1);
+      this.userNavStack.set(userId, next);
+      return existingIdx > 0 ? next[existingIdx - 1] : null;
+    }
+    const next = [...existing, { callbackData, label }].slice(-8);
+    this.userNavStack.set(userId, next);
+    return next.length >= 2 ? next[next.length - 2] : null;
+  }
+
+  private formatContextualBackLabel(rawLabel: string): string {
+    const clean = rawLabel.trim();
+    if (clean.startsWith('⬅️') || clean.startsWith('🔙')) {
+      return clean;
+    }
+    return `⬅️ رجوع إلى ${clean.slice(0, 24)}`;
+  }
+
+  private getContextualBackRows(
+    userId: number,
+    fallbackParent?: { callbackData: string; label: string } | null
+  ): InlineKeyboard {
+    const stack = this.userNavStack.get(userId) ?? [];
+    const origin =
+      fallbackParent !== undefined
+        ? fallbackParent
+        : stack.length > 0
+          ? stack[stack.length - 1]
+          : null;
+
+    if (!origin || !origin.callbackData || origin.callbackData === 'main_menu') {
+      return this.getBackMainButtonRow();
+    }
+
+    const navMain = db.getDefaultNavButton('back_main');
+    const style = navMain.style ?? 'danger';
+    const row: InlineKeyboardButton[] = [
+      {
+        text: this.formatContextualBackLabel(origin.label),
+        callback_data: origin.callbackData,
+        style,
+      },
+    ];
+    if (navMain.is_active) {
+      row.push({ text: navMain.label, callback_data: 'main_menu', style });
+    }
+    return [row];
+  }
+
   private getBuiltinButtonCustomReply(targetValue: string, user?: UserRecord): string | null {
     const btn = db
       .getBotButtons(true)
@@ -1125,14 +1217,14 @@ class TelegramBotBridge {
           Boolean(b.reply_message?.trim())
       );
     if (!btn?.reply_message) return null;
-    return renderServiceReplyMessage(btn.reply_message, {
-      serviceName: btn.label,
-      categoryName: btn.label,
-      price: 0,
-      balance: user?.balance ?? 0,
-      userName: user?.first_name || user?.username || 'العميل',
-      currency: this.getUserCurrency(user),
-    });
+    return renderServiceReplyMessage(
+      btn.reply_message,
+      this.buildTemplateVars(user, {
+        serviceName: btn.label,
+        categoryName: btn.label,
+        price: 0,
+      })
+    );
   }
 
   private getAdminDashboardKeyboard(): InlineKeyboard {
@@ -1215,6 +1307,7 @@ class TelegramBotBridge {
         }
         if (resolved.commandName === 'orders' || resolved.commandName === 'myorders') {
           this.conversations.delete(from.id);
+          this.userNavStack.delete(from.id);
           const user = db.getOrCreateUser(from.id, from.username || '', from.first_name || 'مستخدم');
           if (user.is_banned && from.id !== ADMIN_ID) {
             await this.sendMessage(chatId, '⛔ عذراً، حسابك محظور من استخدام البوت. يرجى التواصل مع الإدارة.');
@@ -1239,6 +1332,7 @@ class TelegramBotBridge {
         }
         if (resolved.commandName === 'start') {
           this.conversations.delete(from.id);
+          this.userNavStack.delete(from.id);
           const args = resolved.argsText.trim();
           if (args.startsWith('svc_')) {
             const svcId = Number.parseInt(args.replace('svc_', ''), 10);
@@ -1363,6 +1457,7 @@ class TelegramBotBridge {
 
     if (cmd.action_type === 'builtin' && cmd.action_value === 'main_menu') {
       this.conversations.delete(from.id);
+      this.userNavStack.delete(from.id);
       let refId: number | null = null;
       if (argsText) {
         const clean = argsText.split(/\s+/)[0].replace(/^ref_/, '').replace(/^PLUS-/, '');
@@ -1378,6 +1473,7 @@ class TelegramBotBridge {
       commandName === 'admin'
     ) {
       this.conversations.delete(from.id);
+      this.userNavStack.delete(from.id);
       if (from.id !== ADMIN_ID) {
         await this.sendMessage(chatId, '⛔ ليس لديك صلاحية الوصول لهذه اللوحة.');
         return;
@@ -1409,16 +1505,14 @@ class TelegramBotBridge {
     }
 
     this.conversations.delete(from.id);
+    this.userNavStack.delete(from.id);
 
     if (cmd.action_type === 'text') {
       const rendered =
-        renderServiceReplyMessage(cmd.reply_message || cmd.description, {
-          serviceName: `/${cmd.command}`,
-          price: 0,
-          balance: user.balance,
-          userName: user.first_name || user.username || 'العميل',
-          currency: this.getUserCurrency(user),
-        }) || cmd.description;
+        renderServiceReplyMessage(
+          cmd.reply_message || cmd.description,
+          this.buildTemplateVars(user, { serviceName: `/${cmd.command}`, price: 0 })
+        ) || cmd.description;
       await this.sendMessage(chatId, rendered, this.getBackMainButtonRow());
       return;
     }
@@ -1465,7 +1559,7 @@ class TelegramBotBridge {
         await this.renderProfileScreen(chatId, undefined, user);
         return;
       case 'deposit_menu':
-        await this.renderDepositMenuScreen(chatId, undefined);
+        await this.renderDepositMenuScreen(chatId, undefined, user);
         return;
       case 'all_api_providers':
         await this.renderAllProvidersScreen(chatId, undefined);
@@ -1477,7 +1571,7 @@ class TelegramBotBridge {
         await this.renderCurrencySelectorScreen(chatId, undefined, user);
         return;
       case 'contact_support':
-        await this.renderSupportScreen(chatId, undefined);
+        await this.renderSupportScreen(chatId, undefined, user);
         return;
       case 'help_menu':
         await this.renderHelpScreen(chatId, undefined);
@@ -1596,7 +1690,6 @@ class TelegramBotBridge {
   ): Promise<void> {
     const activeCurrencies = db.getCurrencies(false);
     const current = this.getUserCurrency(user);
-    const navBack = db.getDefaultNavButton('back_main');
 
     const kb: InlineKeyboard = activeCurrencies.map((c) => [
       {
@@ -1605,13 +1698,7 @@ class TelegramBotBridge {
         style: 'success',
       },
     ]);
-    kb.push([
-      {
-        text: '⬅️ رجوع',
-        callback_data: 'main_menu',
-        style: navBack.style ?? 'danger',
-      },
-    ]);
+    kb.push(...this.getContextualBackRows(user.telegram_id));
 
     const text =
       '💲 *اختر عملتك:*\n' +
@@ -1645,6 +1732,7 @@ class TelegramBotBridge {
     msgId: number | undefined,
     user: UserRecord
   ): Promise<void> {
+    const parentOrigin = this.recordNavHub(user.telegram_id, 'my_profile', 'حسابي ومحفظتي');
     const refStats = db.getReferralStats(user.telegram_id);
     const activeCurrency = this.getUserCurrency(user);
     const customIntro = this.getBuiltinButtonCustomReply('my_profile', user);
@@ -1673,7 +1761,7 @@ class TelegramBotBridge {
           { text: '💲 تغيير العملة', callback_data: 'currency_menu', style: 'primary' },
         ],
         [{ text: '📦 سجل طلباتي', callback_data: 'my_orders', style: 'success' }],
-        ...this.getBackMainButtonRow(),
+        ...this.getContextualBackRows(user.telegram_id, parentOrigin),
       ],
       'Markdown'
     );
@@ -1696,19 +1784,21 @@ class TelegramBotBridge {
       this.getBuiltinButtonCustomReply('my_referral', user) ||
       db.getSetting('referral_text', '').trim();
     const text = customRef
-      ? (cur.code !== 'USD'
-          ? customRef
-              .replaceAll('${reward}', rewardFmt)
-              .replaceAll('${earnings}', earningsFmt)
-              .replaceAll('{reward}', rewardFmt)
-              .replaceAll('{earnings}', earningsFmt)
-          : customRef
-              .replaceAll('{reward}', rewardNum)
-              .replaceAll('{earnings}', earningsNum)
-        )
-          .replaceAll('{link}', refLink)
-          .replaceAll('{count}', String(refStats.count))
-          .replaceAll('{currency}', cur.symbol)
+      ? renderServiceReplyMessage(
+          (cur.code !== 'USD'
+            ? customRef
+                .replaceAll('${reward}', rewardFmt)
+                .replaceAll('${earnings}', earningsFmt)
+                .replaceAll('{reward}', rewardFmt)
+                .replaceAll('{earnings}', earningsFmt)
+            : customRef
+                .replaceAll('{reward}', rewardNum)
+                .replaceAll('{earnings}', earningsNum)
+          )
+            .replaceAll('{link}', refLink)
+            .replaceAll('{count}', String(refStats.count)),
+          this.buildTemplateVars(user, { serviceName: 'نظام الإحالة', price: rewardVal })
+        ) || customRef
       : `👥 *نظام الإحالة ومكافآت الأصدقاء:*\n━━━━━━━━━━━━━━━━━━\nاحصل على *${rewardFmt}* رصيد مجاني عن كل صديق ينضم عبر رابطك!\n\n🔗 *رابط الدعوة:*\n\`${refLink}\`\n\n📊 المدعوون: \`${refStats.count}\` | الأرباح: \`${earningsFmt}\``;
 
     const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent('افضل بوت لشحن الالعاب والارقام الوهمية والسوشيال ميديا 🎁')}`;
@@ -1718,7 +1808,7 @@ class TelegramBotBridge {
       text,
       [
         [{ text: '📲 مشاركة الرابط مع الأصدقاء', url: shareUrl, style: 'success' }],
-        ...this.getBackMainButtonRow(),
+        ...this.getContextualBackRows(user.telegram_id),
       ],
       'Markdown'
     );
@@ -1774,16 +1864,23 @@ class TelegramBotBridge {
         text += `• الرابط/الهدف: \`${o.target_link}\`\n\n`;
       }
     }
-    kb.push(...this.getBackMainButtonRow());
+    kb.push(...this.getContextualBackRows(user.telegram_id));
     await this.sendOrEdit(chatId, msgId, text, kb, 'Markdown');
   }
 
-  private async renderSupportScreen(chatId: number, msgId: number | undefined): Promise<void> {
+  private async renderSupportScreen(
+    chatId: number,
+    msgId: number | undefined,
+    user?: UserRecord
+  ): Promise<void> {
     const customSupport =
-      this.getBuiltinButtonCustomReply('contact_support') ||
+      this.getBuiltinButtonCustomReply('contact_support', user) ||
       db.getSetting('support_text', '').trim();
     const text = customSupport
-      ? customSupport.replaceAll('{admin_id}', String(ADMIN_ID))
+      ? renderServiceReplyMessage(
+          customSupport,
+          this.buildTemplateVars(user, { serviceName: 'الدعم الفني', price: 0 })
+        ) || customSupport
       : `💬 *الدعم الفني وخدمة العملاء:*\n━━━━━━━━━━━━━━━━━━\nفريق الدعم متواجد لخدمتك على مدار الساعة.\n🆔 معرف الأدمن: \`${ADMIN_ID}\``;
 
     await this.sendOrEdit(
@@ -1792,25 +1889,171 @@ class TelegramBotBridge {
       text,
       [
         [{ text: '💬 مراسلة المشرف الآن', url: `tg://user?id=${ADMIN_ID}`, style: 'primary' }],
-        ...this.getBackMainButtonRow(),
+        ...this.getContextualBackRows(user?.telegram_id ?? chatId),
       ],
       'Markdown'
     );
   }
 
-  private async renderDepositMenuScreen(chatId: number, msgId: number | undefined): Promise<void> {
-    const text =
-      this.getBuiltinButtonCustomReply('deposit_menu') ||
+  private async renderDepositMenuScreen(
+    chatId: number,
+    msgId: number | undefined,
+    user?: UserRecord
+  ): Promise<void> {
+    const currencies = db.getCurrencies(false);
+    const userPrefCode = this.getUserCurrency(user).code;
+    const rawDepositText =
+      this.getBuiltinButtonCustomReply('deposit_menu', user) ||
       db.getSetting(
         'deposit_text',
-        '💳 *بوابة شحن الرصيد:*\nاختر طريقة الدفع المناسبة لك لإظهار بيانات التحويل:'
+        '💳 *بوابة شحن الرصيد:*\nاختر أولاً *نوع العملة* التي ستقوم بالتحويل بها لإظهار طرق الدفع المتاحة:'
       );
-    const methods = db.getPaymentMethods();
-    const kb: InlineKeyboard = Object.entries(methods).map(([k, v]) => [
-      { text: `💵 ${v.title}`, callback_data: `dep_method_${k}`, style: 'success' },
+    const baseText =
+      renderServiceReplyMessage(
+        rawDepositText,
+        this.buildTemplateVars(user, { serviceName: 'شحن الرصيد', price: 0 })
+      ) || rawDepositText;
+
+    const ratesSummary = currencies
+      .map((c) => `• *${c.name}*: \`$1 = ${c.ratePerUsd} ${c.symbol}\``)
+      .join('\n');
+
+    const text =
+      `${baseText}\n━━━━━━━━━━━━━━━━━━\n` +
+      '💱 *خطوة 1 من 2 — حدد نوع العملة التي ستحول بها:*\n' +
+      `${ratesSummary}`;
+
+    const kb: InlineKeyboard = currencies.map((c) => [
+      {
+        text: `${c.code === userPrefCode ? '✅' : '💱'} ${c.buttonLabel}`,
+        callback_data: `dep_curr_${c.code}`,
+        style: 'success' as const,
+      },
     ]);
-    kb.push(...this.getBackMainButtonRow());
+    kb.push(...this.getContextualBackRows(user?.telegram_id ?? chatId));
     await this.sendOrEdit(chatId, msgId, text, kb, 'Markdown');
+  }
+
+  private resolveDepositCurrency(currencyCode: string | undefined, user?: UserRecord): CurrencyConfig {
+    const active = db.getCurrencies(false);
+    const code = (currencyCode || '').trim().toUpperCase();
+    return (
+      active.find((c) => c.code === code) ??
+      active.find((c) => c.code === this.getUserCurrency(user).code) ??
+      active[0] ??
+      db.getDefaultCurrency()
+    );
+  }
+
+  private async renderDepositMethodsForCurrency(
+    chatId: number,
+    msgId: number | undefined,
+    user: UserRecord | undefined,
+    currencyCode: string
+  ): Promise<void> {
+    const currency = this.resolveDepositCurrency(currencyCode, user);
+    const methods = db.getPaymentMethods();
+    const text =
+      '💳 *بوابة شحن الرصيد — خطوة 2 من 2:*\n' +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `💱 *العملة المختارة للشحن:* ${currency.name}\n` +
+      `📊 *سعر الصرف المعتمد:* \`$1 = ${currency.ratePerUsd} ${currency.symbol}\`\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      'اختر الآن طريقة الدفع المناسبة لك لإظهار بيانات التحويل:';
+
+    const kb: InlineKeyboard = Object.entries(methods).map(([k, v]) => [
+      { text: `💵 ${v.title}`, callback_data: `dep_m_${currency.code}__${k}`, style: 'success' },
+    ]);
+    kb.push([{ text: '🔄 تغيير نوع العملة', callback_data: 'deposit_menu', style: 'primary' }]);
+    kb.push(...this.getContextualBackRows(user?.telegram_id ?? chatId));
+    await this.sendOrEdit(chatId, msgId, text, kb, 'Markdown');
+  }
+
+  private async completeTelegramDepositSubmission(params: {
+    chatId: number;
+    from: TelegramUser;
+    methodKey: string;
+    currencyCode: string;
+    originalAmount: number;
+    photoId: string;
+    caption: string;
+    isPhoto: boolean;
+  }): Promise<void> {
+    const user = db.getUser(params.from.id) ?? undefined;
+    const currency = this.resolveDepositCurrency(params.currencyCode, user);
+    const amountUsd =
+      currency.code === 'USD'
+        ? roundUsdPrecision(params.originalAmount)
+        : roundUsdPrecision(params.originalAmount / currency.ratePerUsd);
+
+    if (!Number.isFinite(amountUsd) || amountUsd < 0.00001) {
+      await this.sendMessage(
+        params.chatId,
+        '⚠️ المبلغ المحول يعادل أقل من الحد الأدنى المسموح ($0.00001). يرجى إدخال مبلغ صحيح.'
+      );
+      return;
+    }
+
+    const methodTitle = db.getPaymentMethods()[params.methodKey]?.title || params.methodKey;
+    const dep = db.createDeposit(
+      params.from.id,
+      methodTitle,
+      amountUsd,
+      params.caption || 'إيصال مرفق عبر تيليجرام',
+      params.photoId,
+      {
+        currencyCode: currency.code,
+        currencyName: currency.name,
+        currencySymbol: currency.symbol,
+        originalAmount: roundUsdPrecision(params.originalAmount),
+        exchangeRate: currency.ratePerUsd,
+      }
+    );
+    this.conversations.delete(params.from.id);
+
+    const origFmt = formatCurrencyAmountNumeric(params.originalAmount, currency.decimals);
+    const usdFmt = formatUsdPrice(amountUsd);
+    const currencyDetailsLine =
+      currency.code === 'USD'
+        ? `💰 *المبلغ المحول:* \`$${usdFmt}\``
+        : `💱 *عملة التحويل:* ${currency.name} (\`$1 = ${currency.ratePerUsd} ${currency.symbol}\`)\n` +
+          `💵 *المبلغ المحول:* \`${origFmt} ${currency.symbol}\`\n` +
+          `💰 *المعادل المضاف بالدولار:* \`$${usdFmt}\``;
+
+    await this.sendMessage(
+      params.chatId,
+      `✅ *تم استلام طلب شحن الرصيد بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 *رقم الطلب:* \`#${dep.id}\`\n💳 *الطريقة:* ${methodTitle}\n${currencyDetailsLine}\n⏳ طلبك قيد المراجعة لدى الإدارة.`,
+      [[{ text: '🔙 العودة للقائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }]],
+      'Markdown'
+    );
+
+    const adminCurrencyLine =
+      currency.code === 'USD'
+        ? `💰 المبلغ: $${usdFmt}`
+        : `💱 العملة: ${currency.name} ($1 = ${currency.ratePerUsd} ${currency.symbol})\n` +
+          `💵 المبلغ المحول: ${origFmt} ${currency.symbol}\n` +
+          `💰 المعادل بالدولار: $${usdFmt}`;
+
+    const adminCaption =
+      `🔔 طلب شحن رصيد جديد!\n🔢 رقم الطلب: #${dep.id}\n👤 المستخدم: ${params.from.first_name || 'مستخدم'} (@${params.from.username || 'بدون معرف'})\n🆔 معرّف تيليجرام: ${params.from.id}\n💳 الطريقة: ${methodTitle}\n${adminCurrencyLine}\n📝 ملاحظات: ${params.caption || 'لا يوجد'}`;
+
+    const adminKb: InlineKeyboard = [
+      [
+        { text: '✅ موافقة وإيداع الرصيد', callback_data: `adm_appr_dep_${dep.id}`, style: 'success' },
+        { text: '❌ رفض الطلب', callback_data: `adm_rejc_dep_${dep.id}`, style: 'danger' },
+      ],
+    ];
+
+    if (params.isPhoto) {
+      await this.apiCall('sendPhoto', {
+        chat_id: ADMIN_ID,
+        photo: params.photoId,
+        caption: adminCaption,
+        reply_markup: { inline_keyboard: adminKb },
+      });
+    } else {
+      await this.sendMessage(ADMIN_ID, adminCaption, adminKb);
+    }
   }
 
   private async renderCategoriesMenuScreen(
@@ -1849,12 +2092,22 @@ class TelegramBotBridge {
     const japLabel =
       japBtn?.label?.trim() || db.getSetting('jap_section_label', '🚀 جميع خدمات JAP');
 
-    const menuHeader =
+    const parentOrigin = this.recordNavHub(
+      chatId,
+      'categories_menu',
+      'الأقسام والخدمات'
+    );
+    const menuHeaderRaw =
       this.getBuiltinButtonCustomReply('categories_menu') ||
       db.getSetting(
         'categories_menu_text',
         '🧪 *أقسام الاختبار والتجربة (وضع المشرف فقط):*\n━━━━━━━━━━━━━━━━━━\nاختر القسم لاختبار خدماته قبل إضافتها لأزرار البوت:'
       );
+    const menuHeader =
+      renderServiceReplyMessage(
+        menuHeaderRaw,
+        this.buildTemplateVars(db.getUser(chatId), { serviceName: 'الأقسام والخدمات', price: 0 })
+      ) || menuHeaderRaw;
 
     const kb: InlineKeyboard = [];
     const providerRow: InlineKeyboardButton[] = [];
@@ -1891,7 +2144,7 @@ class TelegramBotBridge {
 
     kb.push(
       ...categories.map((c) => [{ text: `${c.icon} ${c.name}`, callback_data: `cat_${c.id}`, style: 'success' as const }]),
-      ...this.getBackMainButtonRow()
+      ...this.getContextualBackRows(chatId, parentOrigin)
     );
 
     const emptyNote =
@@ -1902,6 +2155,11 @@ class TelegramBotBridge {
   }
 
   private async renderAllProvidersScreen(chatId: number, msgId: number | undefined): Promise<void> {
+    const parentOrigin = this.recordNavHub(
+      chatId,
+      'all_api_providers',
+      'المزودين المرتبطين'
+    );
     const summary = await fetchAllProvidersCatalogSummary(false);
     const total = summary.reduce((acc, s) => acc + s.totalServices, 0);
     const customIntro = this.getBuiltinButtonCustomReply('all_api_providers');
@@ -1938,7 +2196,7 @@ class TelegramBotBridge {
           { text: '📱 برمجيات Hero-SMS', callback_data: 'herosms_apps_p_0', style: 'success' },
           { text: '🚀 خدمات JAP', callback_data: 'jap_cats_p_0', style: 'success' },
         ],
-        ...this.getBackMainButtonRow(),
+        ...this.getContextualBackRows(chatId, parentOrigin),
       ],
       'Markdown'
     );
@@ -1980,6 +2238,7 @@ class TelegramBotBridge {
       return;
     }
     if (callbackId) await this.answerCallback(callbackId);
+    this.recordNavHub(user.telegram_id, `cat_${catId}`, cat.name);
     const services = db.getServicesByCategory(catId);
     const kb: InlineKeyboard = services.map((s) => [
       {
@@ -1999,15 +2258,15 @@ class TelegramBotBridge {
           Boolean(b.reply_message?.trim())
       );
     const customCatReply = matchedCatBtn?.reply_message
-      ? renderServiceReplyMessage(matchedCatBtn.reply_message, {
-          serviceName: cat.name,
-          categoryName: cat.name,
-          description: cat.description,
-          price: 0,
-          balance: user.balance,
-          userName: user.first_name || user.username || 'العميل',
-          currency: this.getUserCurrency(user),
-        })
+      ? renderServiceReplyMessage(
+          matchedCatBtn.reply_message,
+          this.buildTemplateVars(user, {
+            serviceName: cat.name,
+            categoryName: cat.name,
+            description: cat.description,
+            price: 0,
+          })
+        )
       : null;
     const introText =
       customCatReply || cat.description || 'اختر الخدمة المطلوبة لعرض التفاصيل وتأكيد الطلب:';
@@ -2048,25 +2307,39 @@ class TelegramBotBridge {
       .filter((b) => b.target_type === 'service' && b.target_value.trim() === String(svcId));
     const matchedReplyBtn = activeSvcButtons.find((b) => Boolean(b.reply_message?.trim()));
     const matchedSubmenuChildBtn = activeSvcButtons.find((b) => b.parent_button_id != null);
-    const parentSubmenuBtn =
+    const structuralParentBtn =
       matchedSubmenuChildBtn?.parent_button_id != null
         ? db.getBotButtonById(matchedSubmenuChildBtn.parent_button_id)
         : null;
+    const navStack = this.userNavStack.get(user.telegram_id) ?? [];
+    const stackTop = navStack.length > 0 ? navStack[navStack.length - 1] : null;
+    const contextualBackParent =
+      stackTop &&
+      (stackTop.callbackData.startsWith('submenu_btn_') ||
+        (user.telegram_id === ADMIN_ID && stackTop.callbackData.startsWith('cat_')))
+        ? stackTop
+        : structuralParentBtn && structuralParentBtn.is_active
+          ? {
+              callbackData: `submenu_btn_${structuralParentBtn.id}`,
+              label: structuralParentBtn.label,
+            }
+          : null;
+
     const activeCurrency = this.getUserCurrency(user);
     const customTemplate = matchedReplyBtn?.reply_message?.trim() || svc.reply_message?.trim() || null;
     const renderedCustomReply = customTemplate
-      ? renderServiceReplyMessage(customTemplate, {
-          serviceName: svc.name,
-          categoryName: parentCat?.name || 'خدمة مباشرة',
-          providerName: linkedProvider?.name ?? svc.provider_name ?? 'تنفيذ مباشر',
-          description: svc.description,
-          price: svc.price,
-          minAmount: svc.min_amount,
-          maxAmount: svc.max_amount,
-          balance: user.balance,
-          userName: user.first_name || user.username || 'العميل',
-          currency: activeCurrency,
-        })
+      ? renderServiceReplyMessage(
+          customTemplate,
+          this.buildTemplateVars(user, {
+            serviceName: svc.name,
+            categoryName: parentCat?.name || 'خدمة مباشرة',
+            providerName: linkedProvider?.name ?? svc.provider_name ?? 'تنفيذ مباشر',
+            description: svc.description,
+            price: svc.price,
+            minAmount: svc.min_amount,
+            maxAmount: svc.max_amount,
+          })
+        )
       : null;
 
     let text: string;
@@ -2083,16 +2356,7 @@ class TelegramBotBridge {
         text += 'اضغط على «✅ تأكيد الشراء» للمتابعة.';
         kb.push([{ text: '✅ تأكيد الشراء', callback_data: `order_start_${svc.id}`, style: 'success' }]);
       }
-      if (parentSubmenuBtn && parentSubmenuBtn.is_active) {
-        kb.push([
-          {
-            text: `⬅️ رجوع إلى ${parentSubmenuBtn.label.slice(0, 28)}`,
-            callback_data: `submenu_btn_${parentSubmenuBtn.id}`,
-            style: 'danger',
-          },
-        ]);
-      }
-      kb.push(...this.getBackMainButtonRow());
+      kb.push(...this.getContextualBackRows(user.telegram_id, contextualBackParent));
       await this.sendOrEdit(chatId, msgId, text, kb);
       return;
     }
@@ -2119,16 +2383,7 @@ class TelegramBotBridge {
       text += 'اضغط على «تأكيد وطلب الخدمة» للمتابعة.';
       kb.push([{ text: '⚡ تأكيد وطلب الخدمة الآن', callback_data: `order_start_${svc.id}`, style: 'success' }]);
     }
-    if (parentSubmenuBtn && parentSubmenuBtn.is_active) {
-      kb.push([
-        {
-          text: `⬅️ رجوع إلى ${parentSubmenuBtn.label.slice(0, 28)}`,
-          callback_data: `submenu_btn_${parentSubmenuBtn.id}`,
-          style: 'danger',
-        },
-      ]);
-    }
-    kb.push(...this.getBackMainButtonRow());
+    kb.push(...this.getContextualBackRows(user.telegram_id, contextualBackParent));
     await this.sendOrEdit(chatId, msgId, text, kb, 'Markdown');
   }
 
@@ -2183,17 +2438,13 @@ class TelegramBotBridge {
         : '⚙️ جاري إعداد أزرار وخدمات البوت من لوحة التحكم...');
 
     const welcomeText = customWelcome
-      ? (activeCurrency.code !== 'USD'
-          ? customWelcome.replaceAll('${balance}', balFormatted).replaceAll('{balance}', balFormatted)
-          : customWelcome.replaceAll('{balance}', balNumeric)
-        )
-          .replaceAll('{name}', dbUser.first_name)
-          .replaceAll('{id}', String(dbUser.account_id))
-          .replaceAll('{currency}', activeCurrency.symbol)
-          .replaceAll('{currency_name}', activeCurrency.name)
-          .replaceAll('{tg_id}', String(dbUser.telegram_id))
+      ? renderServiceReplyMessage(
+          customWelcome,
+          this.buildTemplateVars(dbUser, { serviceName: 'القائمة الرئيسية', price: 0 })
+        ) || customWelcome
       : defaultWelcome;
 
+    this.userNavStack.delete(from.id);
     await this.sendOrEdit(chatId, editMessageId, welcomeText, kb, 'Markdown');
   }
 
@@ -2204,9 +2455,9 @@ class TelegramBotBridge {
       '━━━━━━━━━━━━━━━━━━\n' +
       `👥 *إجمالي المستخدمين:* \`${stats.total_users}\` مستخدم\n` +
       `📦 *إجمالي الطلبات:* \`${stats.total_orders}\` طلب\n` +
-      `💵 *حجم مبيعات الخدمات:* \`$${stats.orders_volume.toFixed(2)}\`\n` +
+      `💵 *حجم مبيعات الخدمات:* \`$${formatUsdPrice(stats.orders_volume)}\`\n` +
       `💳 *طلبات الشحن المقبولة:* \`${stats.approved_deposits}\` طلب\n` +
-      `💰 *إجمالي مبالغ الإيداعات:* \`$${stats.deposits_volume.toFixed(2)}\`\n` +
+      `💰 *إجمالي مبالغ الإيداعات:* \`$${formatUsdPrice(stats.deposits_volume)}\`\n` +
       '━━━━━━━━━━━━━━━━━━\n' +
       'اختر الإجراء المطلوب تنفيذه:';
 
@@ -2332,6 +2583,7 @@ class TelegramBotBridge {
     // ---- User Navigation ----
     if (data === 'main_menu' || data === 'nav_main') {
       this.conversations.delete(from.id);
+      this.userNavStack.delete(from.id);
       await this.answerCallback(cq.id);
       await this.showMainMenu(from, chatId, msgId);
       return;
@@ -2339,6 +2591,7 @@ class TelegramBotBridge {
 
     if (data === 'cancel_conv') {
       this.conversations.delete(from.id);
+      this.userNavStack.delete(from.id);
       await this.answerCallback(cq.id, 'تم إلغاء العملية والعودة للقائمة.');
       await this.showMainMenu(from, chatId, msgId);
       return;
@@ -2376,7 +2629,7 @@ class TelegramBotBridge {
 
     if (data === 'contact_support') {
       await this.answerCallback(cq.id);
-      await this.renderSupportScreen(chatId, msgId);
+      await this.renderSupportScreen(chatId, msgId, user);
       return;
     }
 
@@ -2398,16 +2651,37 @@ class TelegramBotBridge {
       return;
     }
 
-    // ---- Deposit Menu & Methods ----
+    // ---- Deposit Menu, Currency & Methods ----
     if (data === 'deposit_menu') {
       await this.answerCallback(cq.id);
-      await this.renderDepositMenuScreen(chatId, msgId);
+      await this.renderDepositMenuScreen(chatId, msgId, user);
       return;
     }
 
-    if (data.startsWith('dep_method_')) {
+    if (data.startsWith('dep_curr_')) {
       await this.answerCallback(cq.id);
-      const key = data.replace('dep_method_', '');
+      const currCode = data.replace('dep_curr_', '').trim();
+      await this.renderDepositMethodsForCurrency(chatId, msgId, user, currCode);
+      return;
+    }
+
+    if (data.startsWith('dep_m_') || data.startsWith('dep_method_')) {
+      await this.answerCallback(cq.id);
+      let currencyCode = this.getUserCurrency(user).code;
+      let key = '';
+      if (data.startsWith('dep_m_')) {
+        const rawRest = data.slice('dep_m_'.length);
+        const sepIdx = rawRest.indexOf('__');
+        if (sepIdx !== -1) {
+          currencyCode = rawRest.slice(0, sepIdx);
+          key = rawRest.slice(sepIdx + 2);
+        } else {
+          key = rawRest;
+        }
+      } else {
+        key = data.replace('dep_method_', '');
+      }
+      const currency = this.resolveDepositCurrency(currencyCode, user);
       const method = db.getPaymentMethods()[key];
       if (!method) {
         await this.editMessage(chatId, msgId, 'طريقة دفع غير صالحة.');
@@ -2416,20 +2690,36 @@ class TelegramBotBridge {
       const text =
         `💳 *بيانات التحويل عبر: ${method.title}*\n` +
         '━━━━━━━━━━━━━━━━━━\n' +
+        `💱 *عملة التحويل المختارة:* ${currency.name}\n` +
+        `📊 *سعر الصرف:* \`$1 = ${currency.ratePerUsd} ${currency.symbol}\`\n` +
+        '━━━━━━━━━━━━━━━━━━\n' +
         `${method.details}\n` +
         '━━━━━━━━━━━━━━━━━━\n' +
         '📝 *خطوات تأكيد الإيداع:*\n' +
-        '1. قم بالتحويل إلى الحساب أعلاه.\n' +
-        '2. قم بالتقاط صورة (Screenshot) لإشعار التحويل.\n' +
-        '3. اضغط على زر «إرسال إشعار التحويل» أدناه ثم أرسل الصورة هنا.';
+        `1. قم بالتحويل بعملة *${currency.name}* إلى الحساب أعلاه.\n` +
+        '2. التقط صورة (Screenshot) لإشعار التحويل.\n' +
+        '3. اضغط «إرسال إشعار التحويل» أدناه ثم أرسل الصورة ومعها المبلغ المحول.';
 
       await this.editMessage(
         chatId,
         msgId,
         text,
         [
-          [{ text: '📸 إرسال إشعار التحويل الآن', callback_data: `start_submit_receipt_${key}`, style: 'success' }],
-          [{ text: '🔙 اختيار طريقة دفع أخرى', callback_data: 'deposit_menu', style: 'danger' }],
+          [
+            {
+              text: '📸 إرسال إشعار التحويل الآن',
+              callback_data: `start_submit_receipt_${currency.code}__${key}`,
+              style: 'success',
+            },
+          ],
+          [
+            {
+              text: '🔙 اختيار طريقة دفع أخرى',
+              callback_data: `dep_curr_${currency.code}`,
+              style: 'primary',
+            },
+            { text: '🔄 تغيير العملة', callback_data: 'deposit_menu', style: 'danger' },
+          ],
         ],
         'Markdown'
       );
@@ -2438,15 +2728,23 @@ class TelegramBotBridge {
 
     if (data.startsWith('start_submit_receipt_')) {
       await this.answerCallback(cq.id);
-      const methodKey = data.replace('start_submit_receipt_', '');
-      this.conversations.set(from.id, { type: 'deposit_receipt', methodKey });
+      const rawRest = data.replace('start_submit_receipt_', '');
+      const sepIdx = rawRest.indexOf('__');
+      const currencyCode = sepIdx !== -1 ? rawRest.slice(0, sepIdx) : this.getUserCurrency(user).code;
+      const methodKey = sepIdx !== -1 ? rawRest.slice(sepIdx + 2) : rawRest;
+      const currency = this.resolveDepositCurrency(currencyCode, user);
+      this.conversations.set(from.id, {
+        type: 'deposit_receipt',
+        methodKey,
+        currencyCode: currency.code,
+      });
       await this.sendOrEdit(
         chatId,
         msgId,
-        '📸 *يرجى الآن إرسال صورة الإيصال (Screenshot):*\n\n' +
-          'يمكنك كتابة المبلغ المحول في وصف الصورة (Caption) أو إرسال الصورة مباشرة وسيقوم المشرف بمطابقتها وإيداع الرصيد فوراً.\n\n' +
-          '💡 أو اضغط على زر الإلغاء أدناه للعودة:',
-        [[{ text: '❌ إلغاء والرجوع لطرق الدفع', callback_data: 'deposit_menu', style: 'danger' }]],
+        `📸 *يرجى الآن إرسال صورة الإيصال (Screenshot) بعملة (${currency.name}):*\n\n` +
+          `يمكنك كتابة المبلغ المحول بعملة *${currency.symbol}* في وصف الصورة (Caption) — أو أرسل الصورة أولاً وسنطلب منك المبلغ في الخطوة التالية.\n\n` +
+          `📊 *سعر التحويل:* \`$1 = ${currency.ratePerUsd} ${currency.symbol}\``,
+        [[{ text: '❌ إلغاء والرجوع لطرق الدفع', callback_data: `dep_curr_${currency.code}`, style: 'danger' }]],
         'Markdown'
       );
       return;
@@ -2473,24 +2771,24 @@ class TelegramBotBridge {
         return;
       }
       await this.answerCallback(cq.id);
+      this.recordNavHub(from.id, `submenu_btn_${btn.id}`, btn.label);
       const showHero = db.getSetting('show_herosms_section', '1') === '1';
       const showJap = db.getSetting('show_jap_section', '1') === '1';
       const heroLabel = db.getSetting('herosms_section_label', '📱 جميع برمجيات Hero-SMS');
       const japLabel = db.getSetting('jap_section_label', '🚀 جميع خدمات JAP');
       const navBack = db.getDefaultNavButton('back_main');
+      const parentBtn =
+        btn.parent_button_id != null ? db.getBotButtonById(btn.parent_button_id) : null;
 
       const promptTemplate =
         btn.reply_message?.trim() ||
         btn.target_value?.trim() ||
         'إختر مايناسبك من الأسفل:';
       const renderedText =
-        renderServiceReplyMessage(promptTemplate, {
-          serviceName: btn.label,
-          price: 0,
-          balance: user.balance,
-          userName: user.first_name || user.username || 'العميل',
-          currency: this.getUserCurrency(user),
-        }) || promptTemplate;
+        renderServiceReplyMessage(
+          promptTemplate,
+          this.buildTemplateVars(user, { serviceName: btn.label, price: 0 })
+        ) || promptTemplate;
 
       const keyboard = buildTelegramSubmenuKeyboard(db.getBotButtons(false), btn, {
         isAdmin: from.id === ADMIN_ID,
@@ -2499,6 +2797,7 @@ class TelegramBotBridge {
         heroLabel,
         japLabel,
         backLabel: '⬅️ رجوع',
+        parentParentLabel: parentBtn?.label,
         mainMenuLabel: navBack.label,
         backStyle: navBack.style,
       });
@@ -2521,15 +2820,17 @@ class TelegramBotBridge {
       }
       await this.answerCallback(cq.id);
       const renderedText =
-        renderServiceReplyMessage(btn.reply_message || btn.target_value, {
-          serviceName: btn.label,
-          price: 0,
-          balance: user.balance,
-          userName: user.first_name || user.username || 'العميل',
-          currency: this.getUserCurrency(user),
-        }) || btn.target_value;
+        renderServiceReplyMessage(
+          btn.reply_message || btn.target_value,
+          this.buildTemplateVars(user, { serviceName: btn.label, price: 0 })
+        ) || btn.target_value;
       const children = db.getBotButtonsByParent(btn.id, false);
       const navBack = db.getDefaultNavButton('back_main');
+      const parentBtn =
+        btn.parent_button_id != null ? db.getBotButtonById(btn.parent_button_id) : null;
+      if (children.length > 0) {
+        this.recordNavHub(from.id, `custom_btn_${btn.id}`, btn.label);
+      }
       const keyboard =
         children.length > 0
           ? buildTelegramSubmenuKeyboard(db.getBotButtons(false), btn, {
@@ -2539,10 +2840,16 @@ class TelegramBotBridge {
               heroLabel: db.getSetting('herosms_section_label', '📱 جميع برمجيات Hero-SMS'),
               japLabel: db.getSetting('jap_section_label', '🚀 جميع خدمات JAP'),
               backLabel: '⬅️ رجوع',
+              parentParentLabel: parentBtn?.label,
               mainMenuLabel: navBack.label,
               backStyle: navBack.style,
             })
-          : this.getBackMainButtonRow();
+          : parentBtn && parentBtn.is_active
+            ? this.getContextualBackRows(from.id, {
+                callbackData: `submenu_btn_${parentBtn.id}`,
+                label: parentBtn.label,
+              })
+            : this.getContextualBackRows(from.id);
       await this.editMessage(
         chatId,
         msgId,
@@ -2941,11 +3248,26 @@ class TelegramBotBridge {
       const svcId = Number.parseInt(data.replace('order_start_', ''), 10);
       const svc = db.getServiceById(svcId);
       if (!svc || !svc.is_active) {
-        await this.sendMessage(chatId, '⚠️ هذه الخدمة مخفية أو غير موجودة حالياً.');
+        await this.sendMessage(
+          chatId,
+          '⚠️ هذه الخدمة مخفية أو غير موجودة حالياً.',
+          this.getContextualBackRows(from.id)
+        );
         return;
       }
       if (user.balance < svc.price) {
-        await this.sendMessage(chatId, '⚠️ عذراً، رصيدك غير كافٍ. يرجى شحن الرصيد أولاً.');
+        await this.sendMessage(
+          chatId,
+          `⚠️ عذراً، رصيدك غير كافٍ لطلب *${svc.name}*.\nالسعر: \`${this.fmtMoney(svc.price, user)}\` | رصيدك: \`${this.fmtMoney(user.balance, user)}\``,
+          [
+            [{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu', style: 'success' }],
+            [
+              { text: '⬅️ رجوع للخدمة', callback_data: `svc_${svc.id}`, style: 'danger' },
+              { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
+            ],
+          ],
+          'Markdown'
+        );
         return;
       }
 
@@ -2969,7 +3291,13 @@ class TelegramBotBridge {
           if (!smsClient.isConfigured()) {
             await this.sendMessage(
               chatId,
-              `⚠️ مزود خدمة الأرقام (${providerName}) قيد التجهيز من قبل الإدارة حالياً.\nيرجى التواصل مع الدعم الفني أو المحاولة لاحقاً.`
+              `⚠️ مزود خدمة الأرقام (${providerName}) قيد التجهيز من قبل الإدارة حالياً.\nيرجى التواصل مع الدعم الفني أو المحاولة لاحقاً.`,
+              [
+                [
+                  { text: '⬅️ رجوع للخدمة', callback_data: `svc_${svc.id}`, style: 'danger' },
+                  { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
+                ],
+              ]
             );
             return;
           }
@@ -2982,7 +3310,13 @@ class TelegramBotBridge {
           if (!numberRes.ok || !numberRes.data) {
             await this.sendMessage(
               chatId,
-              `⚠️ ${numberRes.error || `لا تتوفر أرقام شاغرة لهذه الدولة حالياً في ${providerName}.`}\nلم يتم خصم أي رصيد من حسابك.`
+              `⚠️ ${numberRes.error || `لا تتوفر أرقام شاغرة لهذه الدولة حالياً في ${providerName}.`}\nلم يتم خصم أي رصيد من حسابك.`,
+              [
+                [
+                  { text: '⬅️ رجوع للخدمة', callback_data: `svc_${svc.id}`, style: 'danger' },
+                  { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
+                ],
+              ]
             );
             return;
           }
@@ -2999,7 +3333,13 @@ class TelegramBotBridge {
           if (!execRes.ok || !execRes.activationId || !execRes.phoneNumber) {
             await this.sendMessage(
               chatId,
-              `⚠️ ${execRes.error || `لا تتوفر أرقام شاغرة لهذه الدولة حالياً في ${providerName}.`}\nلم يتم خصم أي رصيد من حسابك.`
+              `⚠️ ${execRes.error || `لا تتوفر أرقام شاغرة لهذه الدولة حالياً في ${providerName}.`}\nلم يتم خصم أي رصيد من حسابك.`,
+              [
+                [
+                  { text: '⬅️ رجوع للخدمة', callback_data: `svc_${svc.id}`, style: 'danger' },
+                  { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
+                ],
+              ]
             );
             return;
           }
@@ -3327,14 +3667,18 @@ class TelegramBotBridge {
       }
       await this.answerCallback(cq.id, '✅ تم قبول الطلب وإيداع الرصيد بنجاح!', true);
       const newBal = db.getUser(dep.user_id)?.balance ?? 0;
+      const origNote =
+        dep.original_amount !== undefined && dep.currency_symbol && dep.currency_code !== 'USD'
+          ? ` (${dep.original_amount} ${dep.currency_symbol})`
+          : '';
       await this.apiCall('editMessageCaption', {
         chat_id: chatId,
         message_id: msgId,
-        caption: `${cq.message?.caption || ''}\n\n✅ تمت الموافقة وإيداع $${dep.amount.toFixed(2)} بنجاح!`,
+        caption: `${cq.message?.caption || ''}\n\n✅ تمت الموافقة وإيداع $${formatUsdPrice(dep.amount)}${origNote} بنجاح!`,
       });
       await this.sendMessage(
         dep.user_id,
-        `🎉 *مبروك! تم تأكيد إيداع رصيدك بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 *رقم الطلب:* \`#${depId}\`\n💰 *المبلغ المضاف:* \`${this.fmtMoney(dep.amount, dep.user_id)}\`\n💵 *رصيدك الحالي:* \`${this.fmtMoney(newBal, dep.user_id)}\``,
+        `🎉 *مبروك! تم تأكيد إيداع رصيدك بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 *رقم الطلب:* \`#${depId}\`\n💰 *المبلغ المضاف:* \`${this.fmtMoney(dep.amount, dep.user_id)}\` (\`$${formatUsdPrice(dep.amount)}\`)\n💵 *رصيدك الحالي:* \`${this.fmtMoney(newBal, dep.user_id)}\``,
         undefined,
         'Markdown'
       );
@@ -3892,7 +4236,7 @@ class TelegramBotBridge {
       await this.sendOrEdit(
         chatId,
         msgId,
-        `💵 *تعديل سعر:* ${svc.name}\nالسعر الحالي: \`$${svc.price.toFixed(2)}\`\n\nأرسل السعر الجديد بالدولار:`,
+        `💵 *تعديل سعر:* ${svc.name}\nالسعر الحالي: \`$${formatUsdPrice(svc.price)}\`\n\nأرسل السعر الجديد بالدولار (يدعم حتى 5 خانات عشرية مثل \`0.00111\`):`,
         [[{ text: '❌ إلغاء والرجوع', callback_data: `adm_svc_opts_${svcId}`, style: 'danger' }]],
         'Markdown'
       );
@@ -3977,7 +4321,7 @@ class TelegramBotBridge {
       await this.editMessage(
         chatId,
         msgId,
-        `✅ *تمت إضافة الخدمة الجديدة بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 رقم الخدمة: \`#${id}\`\n🏷️ الاسم: *${draft.name}*\n💰 السعر: \`$${draft.price.toFixed(2)}\`\n⚙️ النوع: \`${apiType}\``,
+        `✅ *تمت إضافة الخدمة الجديدة بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 رقم الخدمة: \`#${id}\`\n🏷️ الاسم: *${draft.name}*\n💰 السعر: \`$${formatUsdPrice(draft.price)}\`\n⚙️ النوع: \`${apiType}\``,
         [
           [{ text: '⚙️ فتح إعدادات الخدمة', callback_data: `adm_svc_opts_${id}`, style: 'primary' }],
           [{ text: '🏷️ العودة لكل الخدمات', callback_data: 'adm_manage_services', style: 'danger' }],
@@ -4225,7 +4569,7 @@ class TelegramBotBridge {
       },
       adm_start_edit_reward: {
         state: { type: 'adm_reward_val' },
-        prompt: `القيمة الحالية لمكافأة الإحالة: $${db.getReferralReward().toFixed(2)}\nأرسل القيمة الجديدة بالدولار:`,
+        prompt: `القيمة الحالية لمكافأة الإحالة: $${formatUsdPrice(db.getReferralReward())}\nأرسل القيمة الجديدة بالدولار:`,
         cancelCb: 'adm_manage_texts',
       },
       adm_start_lookup_user: {
@@ -4308,7 +4652,7 @@ class TelegramBotBridge {
       await this.answerCallback(
         cq.id,
         res.ok
-          ? `✅ رصيد حسابك في Hero-SMS هو: $${res.balance?.toFixed(2)}`
+          ? `✅ رصيد حسابك في Hero-SMS هو: $${formatUsdPrice(res.balance ?? 0)}`
           : `⚠️ ${res.error || 'تعذر التحقق من الرصيد.'}`,
         true
       );
@@ -4338,7 +4682,7 @@ class TelegramBotBridge {
       await this.answerCallback(
         cq.id,
         res.ok
-          ? `✅ رصيد حسابك في JustAnotherPanel هو: $${res.balance?.toFixed(2)}`
+          ? `✅ رصيد حسابك في JustAnotherPanel هو: $${formatUsdPrice(res.balance ?? 0)}`
           : `⚠️ ${res.error || 'تعذر التحقق من الرصيد.'}`,
         true
       );
@@ -4537,7 +4881,7 @@ class TelegramBotBridge {
 
     const kb: InlineKeyboard = svcs.map((s) => [
       {
-        text: `${s.is_active ? '🟢' : '🔴'} ${s.name} ($${s.price.toFixed(2)})`,
+        text: `${s.is_active ? '🟢' : '🔴'} ${s.name} ($${formatUsdPrice(s.price)})`,
         callback_data: `adm_svc_opts_${s.id}`,
         style: (s.is_active ? 'success' : 'primary') as 'success' | 'primary',
       },
@@ -4569,7 +4913,7 @@ class TelegramBotBridge {
       `📂 *القسم:* ${cat ? `${cat.icon} ${cat.name} (${cat.is_active ? '🟢 ظاهر' : '🔴 مخفي'})` : '—'}\n` +
       `📌 *حالة الخدمة:* ${svc.is_active ? '🟢 ظاهرة للمستخدمين' : '🔴 مخفية عن المستخدمين'}\n` +
       `🏷️ *الاسم:* ${svc.name}\n` +
-      `💰 *السعر:* \`$${svc.price.toFixed(2)}\` | ⚙️ *النوع:* \`${svc.api_type}\`\n\n` +
+      `💰 *السعر:* \`$${formatUsdPrice(svc.price)}\` | ⚙️ *النوع:* \`${svc.api_type}\`\n\n` +
       `📝 *النص/الوصف المكتوب للخدمة:*\n${svc.description || '—'}`;
 
     const kb: InlineKeyboard = [
@@ -4614,7 +4958,7 @@ class TelegramBotBridge {
       ],
       ...slice.map((s) => [
         {
-          text: `${s.is_active ? '🟢' : '🔴'} ${s.category_icon} ${s.name} ($${s.price.toFixed(2)})`,
+          text: `${s.is_active ? '🟢' : '🔴'} ${s.category_icon} ${s.name} ($${formatUsdPrice(s.price)})`,
           callback_data: `adm_svc_opts_${s.id}`,
           style: (s.is_active ? 'success' : 'primary') as 'success' | 'primary',
         },
@@ -4676,7 +5020,7 @@ class TelegramBotBridge {
       const ov1 = db.getProviderOverride('herosms', a1.code);
       const row: InlineKeyboardButton[] = [
         {
-          text: `${ov1?.isDisabled ? '🔴' : '🟢'} ${a1.arabicName.slice(0, 22)}${ov1?.customPrice !== undefined ? ` ($${ov1.customPrice.toFixed(2)})` : ''}`,
+          text: `${ov1?.isDisabled ? '🔴' : '🟢'} ${a1.arabicName.slice(0, 22)}${ov1?.customPrice !== undefined ? ` ($${formatUsdPrice(ov1.customPrice)})` : ''}`,
           callback_data: `adm_hero_item_${a1.code}`,
           style: ov1?.isDisabled ? 'primary' : 'success',
         },
@@ -4685,7 +5029,7 @@ class TelegramBotBridge {
         const a2 = slice[i + 1];
         const ov2 = db.getProviderOverride('herosms', a2.code);
         row.push({
-          text: `${ov2?.isDisabled ? '🔴' : '🟢'} ${a2.arabicName.slice(0, 22)}${ov2?.customPrice !== undefined ? ` ($${ov2.customPrice.toFixed(2)})` : ''}`,
+          text: `${ov2?.isDisabled ? '🔴' : '🟢'} ${a2.arabicName.slice(0, 22)}${ov2?.customPrice !== undefined ? ` ($${formatUsdPrice(ov2.customPrice)})` : ''}`,
           callback_data: `adm_hero_item_${a2.code}`,
           style: ov2?.isDisabled ? 'primary' : 'success',
         });
@@ -4724,7 +5068,7 @@ class TelegramBotBridge {
     const statusText = ov?.isDisabled ? '🔴 ملغاة/مخفية عن المستخدمين' : '🟢 مفعّلة وظاهرة';
     const priceText =
       ov?.customPrice !== undefined
-        ? `$${ov.customPrice.toFixed(2)} (سعر مخصص)`
+        ? `$${formatUsdPrice(ov.customPrice)} (سعر مخصص)`
         : `تلقائي (سعر Hero-SMS + ${smsClient.getProfitMargin()}%)`;
 
     const text =
@@ -4783,7 +5127,7 @@ class TelegramBotBridge {
         const ov = db.getProviderOverride('jap', s.service);
         return [
           {
-            text: `${ov?.isDisabled ? '🔴' : '🟢'} #${s.service} ${s.name.slice(0, 28)} ($${s.sellRate.toFixed(2)})`,
+            text: `${ov?.isDisabled ? '🔴' : '🟢'} #${s.service} ${s.name.slice(0, 28)} ($${formatUsdPrice(s.sellRate)})`,
             callback_data: `adm_jap_item_${s.service}`,
             style: (ov?.isDisabled ? 'primary' : 'success') as 'success' | 'primary',
           },
@@ -4821,9 +5165,9 @@ class TelegramBotBridge {
     const statusText = ov?.isDisabled ? '🔴 ملغاة/مخفية عن المستخدمين' : '🟢 مفعّلة وظاهرة';
     const priceText =
       ov?.customPrice !== undefined
-        ? `$${ov.customPrice.toFixed(2)} لكل 1000 (سعر مخصص)`
+        ? `$${formatUsdPrice(ov.customPrice)} لكل 1000 (سعر مخصص)`
         : svc
-          ? `$${svc.sellRate.toFixed(2)} لكل 1000 (تلقائي)`
+          ? `$${formatUsdPrice(svc.sellRate)} لكل 1000 (تلقائي)`
           : 'تلقائي';
 
     const text =
@@ -4902,46 +5246,82 @@ class TelegramBotBridge {
       }
 
       const caption = (msg.caption || '').trim();
-      let amount = 1.0;
+      let parsedAmount: number | null = null;
       for (const word of caption.split(/\s+/)) {
-        const val = Number.parseFloat(word.replace(/[$]|USD/gi, '').trim());
-        if (Number.isFinite(val) && val > 0) {
-          amount = val;
+        const cleaned = word.replace(/[$]|USD/gi, '').trim();
+        const val = parseLocalizedNumber(cleaned);
+        if (val !== null && Number.isFinite(val) && val > 0) {
+          parsedAmount = val;
           break;
         }
       }
 
-      const methodTitle = db.getPaymentMethods()[state.methodKey]?.title || state.methodKey;
-      const dep = db.createDeposit(from.id, methodTitle, amount, caption || 'إيصال مرفق عبر تيليجرام', photoId);
-      this.conversations.delete(from.id);
+      const isPhoto = Boolean(msg.photo?.length);
+      if (parsedAmount !== null) {
+        await this.completeTelegramDepositSubmission({
+          chatId,
+          from,
+          methodKey: state.methodKey,
+          currencyCode: state.currencyCode,
+          originalAmount: parsedAmount,
+          photoId,
+          caption,
+          isPhoto,
+        });
+        return;
+      }
+
+      const user = db.getUser(from.id) ?? undefined;
+      const currency = this.resolveDepositCurrency(state.currencyCode, user);
+      this.conversations.set(from.id, {
+        type: 'deposit_amount',
+        methodKey: state.methodKey,
+        currencyCode: currency.code,
+        photoId,
+        caption,
+        isPhoto,
+      });
 
       await this.sendMessage(
         chatId,
-        `✅ *تم استلام طلب شحن الرصيد بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 *رقم الطلب:* \`#${dep.id}\`\n💳 *الطريقة:* ${methodTitle}\n💰 *المبلغ التقريبي:* \`$${amount.toFixed(2)}\`\n⏳ طلبك قيد المراجعة لدى الإدارة.`,
-        [[{ text: '🔙 العودة للقائمة الرئيسية', callback_data: 'main_menu', style: 'danger' }]],
+        `💵 *تحديد مبلغ التحويل (${currency.name}):*\n` +
+          `━━━━━━━━━━━━━━━━━━\n` +
+          `تم استلام صورة الإيصال بنجاح ✅\n` +
+          `أرسل الآن *المبلغ الذي قمت بتحويله* بعملة *${currency.name}* (${currency.symbol}):\n` +
+          (currency.code === 'USD'
+            ? '_مثال: 10 أو 25.5_'
+            : `_سعر التحويل: $1 = ${currency.ratePerUsd} ${currency.symbol} — مثال: ${currency.ratePerUsd * 10}_`),
+        [[{ text: '❌ إلغاء', callback_data: 'deposit_menu', style: 'danger' }]],
         'Markdown'
       );
+      return;
+    }
 
-      const adminCaption =
-        `🔔 طلب شحن رصيد جديد!\n🔢 رقم الطلب: #${dep.id}\n👤 المستخدم: ${from.first_name || 'مستخدم'} (@${from.username || 'بدون معرف'})\n🆔 معرّف تيليجرام: ${from.id}\n💳 الطريقة: ${methodTitle}\n💰 المبلغ: $${amount.toFixed(2)}\n📝 ملاحظات: ${caption || 'لا يوجد'}`;
-
-      const adminKb: InlineKeyboard = [
-        [
-          { text: '✅ موافقة وإيداع الرصيد', callback_data: `adm_appr_dep_${dep.id}`, style: 'success' },
-          { text: '❌ رفض الطلب', callback_data: `adm_rejc_dep_${dep.id}`, style: 'danger' },
-        ],
-      ];
-
-      if (msg.photo?.length) {
-        await this.apiCall('sendPhoto', {
-          chat_id: ADMIN_ID,
-          photo: photoId,
-          caption: adminCaption,
-          reply_markup: { inline_keyboard: adminKb },
-        });
-      } else {
-        await this.sendMessage(ADMIN_ID, adminCaption, adminKb);
+    if (state.type === 'deposit_amount') {
+      const cleaned = text.replace(/[$]|USD/gi, '').trim();
+      const parsedAmount = parseLocalizedNumber(cleaned);
+      if (parsedAmount === null || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+        const user = db.getUser(from.id) ?? undefined;
+        const currency = this.resolveDepositCurrency(state.currencyCode, user);
+        await this.sendMessage(
+          chatId,
+          `⚠️ يرجى إدخال مبلغ رقمي صحيح أكبر من الصفر بعملة *${currency.name}* (${currency.symbol}).`,
+          [[{ text: '❌ إلغاء', callback_data: 'deposit_menu', style: 'danger' }]],
+          'Markdown'
+        );
+        return;
       }
+
+      await this.completeTelegramDepositSubmission({
+        chatId,
+        from,
+        methodKey: state.methodKey,
+        currencyCode: state.currencyCode,
+        originalAmount: parsedAmount,
+        photoId: state.photoId,
+        caption: state.caption,
+        isPhoto: state.isPhoto,
+      });
       return;
     }
 
@@ -4998,7 +5378,7 @@ class TelegramBotBridge {
         );
         return;
       }
-      const totalCost = Math.max(0.01, Number(((svc.price / svc.min_amount) * qty).toFixed(2)));
+      const totalCost = Math.max(0.00001, roundUsdPrecision((svc.price / svc.min_amount) * qty));
       const user = db.getUser(from.id);
       if (!user || user.balance < totalCost) {
         this.conversations.delete(from.id);
@@ -5048,20 +5428,22 @@ class TelegramBotBridge {
         return;
       }
       const targetId = Number.parseInt(parts[0], 10);
-      const amount = Number.parseFloat(parts[1]);
-      if (!Number.isFinite(targetId) || !Number.isFinite(amount)) {
+      const amountRaw = parseLocalizedNumber(parts[1]);
+      if (!Number.isFinite(targetId) || amountRaw === null || !Number.isFinite(amountRaw)) {
         await this.sendMessage(chatId, 'يرجى كتابة أرقام صحيحة.');
         return;
       }
+      const amount = roundUsdPrecision(amountRaw);
       this.conversations.delete(from.id);
       const updated = db.updateBalance(targetId, amount);
       if (!updated) {
         await this.sendMessage(chatId, '❌ تعذر التعديل: المستخدم غير موجود أو الرصيد سيصبح سالباً.');
         return;
       }
+      const signedDelta = `${amount >= 0 ? '+' : '-'}$${formatUsdPrice(Math.abs(amount))}`;
       await this.sendMessage(
         chatId,
-        `✅ *تم تحديث الرصيد بنجاح!*\n👤 ${updated.first_name} (#${updated.account_id})\n💰 المعدل: \`${amount >= 0 ? '+' : ''}${amount.toFixed(2)}\`\n💵 الرصيد الجديد: \`$${updated.balance.toFixed(2)}\``,
+        `✅ *تم تحديث الرصيد بنجاح!*\n👤 ${updated.first_name} (#${updated.account_id})\n💰 المعدل: \`${signedDelta}\`\n💵 الرصيد الجديد: \`$${formatUsdPrice(updated.balance)}\``,
         undefined,
         'Markdown'
       );
@@ -5293,7 +5675,7 @@ class TelegramBotBridge {
       });
       await this.sendMessage(
         chatId,
-        `➕ *إضافة خدمة (${state.name} — $${price.toFixed(2)}) — خطوة 4 من 4:*\n\n📝 أرسل *وصف الخدمة* (أو أرسل \`-\` لاستخدام وصف افتراضي):`,
+        `➕ *إضافة خدمة (${state.name} — $${formatUsdPrice(price)}) — خطوة 4 من 4:*\n\n📝 أرسل *وصف الخدمة* (أو أرسل \`-\` لاستخدام وصف افتراضي):`,
         undefined,
         'Markdown'
       );
@@ -5352,7 +5734,7 @@ class TelegramBotBridge {
       this.conversations.delete(from.id);
       await this.sendMessage(
         chatId,
-        `✅ تم تحديد سعر برنامج Hero-SMS (\`${state.code}\`) إلى \`$${price.toFixed(2)}\` بنجاح!`,
+        `✅ تم تحديد سعر برنامج Hero-SMS (\`${state.code}\`) إلى \`$${formatUsdPrice(price)}\` بنجاح!`,
         [[{ text: '⚙️ العودة لإعدادات البرنامج', callback_data: `adm_hero_item_${state.code}`, style: 'danger' }]],
         'Markdown'
       );
@@ -5388,7 +5770,7 @@ class TelegramBotBridge {
       this.conversations.delete(from.id);
       await this.sendMessage(
         chatId,
-        `✅ تم تعديل سعر خدمة JAP (#${state.serviceId}) إلى \`$${price.toFixed(2)}\` لكل 1000!`,
+        `✅ تم تعديل سعر خدمة JAP (#${state.serviceId}) إلى \`$${formatUsdPrice(price)}\` لكل 1000!`,
         [[{ text: '⚙️ العودة لإعدادات الخدمة', callback_data: `adm_jap_item_${state.serviceId}`, style: 'danger' }]],
         'Markdown'
       );
@@ -5413,7 +5795,7 @@ class TelegramBotBridge {
       this.conversations.delete(from.id);
       await this.sendMessage(
         chatId,
-        `✅ تمت إضافة الخدمة #${id}: ${name} ($${price.toFixed(2)})`,
+        `✅ تمت إضافة الخدمة #${id}: ${name} ($${formatUsdPrice(price)})`,
         [[{ text: '🏷️ فتح إعدادات الخدمة', callback_data: `adm_svc_opts_${id}`, style: 'primary' }]]
       );
       return;
@@ -5429,7 +5811,7 @@ class TelegramBotBridge {
       this.conversations.delete(from.id);
       await this.sendMessage(
         chatId,
-        `✅ تم تحديث سعر الخدمة إلى $${price.toFixed(2)} بنجاح!`,
+        `✅ تم تحديث سعر الخدمة إلى $${formatUsdPrice(price)} بنجاح!`,
         [[{ text: '🏷️ العودة لإعدادات الخدمة', callback_data: `adm_svc_opts_${state.serviceId}`, style: 'danger' }]]
       );
       return;
@@ -5488,7 +5870,7 @@ class TelegramBotBridge {
       const orders = db.getUserOrders(target.telegram_id, 5);
       await this.sendMessage(
         chatId,
-        `👤 *بيانات المستخدم:*\n🆔 Account ID: \`${target.account_id}\`\n🆔 TG ID: \`${target.telegram_id}\`\n👤 الاسم: ${target.first_name}\n💵 الرصيد: \`$${target.balance.toFixed(2)}\`\n👥 الإحالات: \`${refStats.count}\` | 📦 الطلبات: \`${orders.length}\`\n🛡️ الحالة: ${target.is_banned ? '⛔ محظور' : '✅ نشط'}`,
+        `👤 *بيانات المستخدم:*\n🆔 Account ID: \`${target.account_id}\`\n🆔 TG ID: \`${target.telegram_id}\`\n👤 الاسم: ${target.first_name}\n💵 الرصيد: \`$${formatUsdPrice(target.balance)}\`\n👥 الإحالات: \`${refStats.count}\` | 📦 الطلبات: \`${orders.length}\`\n🛡️ الحالة: ${target.is_banned ? '⛔ محظور' : '✅ نشط'}`,
         [
           [{ text: target.is_banned ? '🟢 إلغاء الحظر' : '🔴 حظر المستخدم', callback_data: `adm_toggle_ban_${target.telegram_id}`, style: target.is_banned ? 'success' : 'danger' }],
           [{ text: '💰 تعديل رصيده', callback_data: 'adm_start_edit_bal', style: 'primary' }],
@@ -5510,7 +5892,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         res.ok
-          ? `✅ تم ربط Hero-SMS بنجاح! الرصيد: $${res.balance?.toFixed(2)}`
+          ? `✅ تم ربط Hero-SMS بنجاح! الرصيد: $${formatUsdPrice(res.balance ?? 0)}`
           : '⚠️ تم حفظ المفتاح، لكن تعذر جلب الرصيد حالياً.'
       );
       return;
@@ -5527,7 +5909,7 @@ class TelegramBotBridge {
       await this.sendMessage(
         chatId,
         res.ok
-          ? `✅ تم ربط JustAnotherPanel بنجاح! الرصيد: $${res.balance?.toFixed(2)}`
+          ? `✅ تم ربط JustAnotherPanel بنجاح! الرصيد: $${formatUsdPrice(res.balance ?? 0)}`
           : '⚠️ تم حفظ المفتاح، لكن تعذر جلب الرصيد حالياً.'
       );
       return;
@@ -5569,9 +5951,9 @@ class TelegramBotBridge {
         await this.sendMessage(chatId, 'يرجى إرسال رقم صالح للمكافأة.');
         return;
       }
-      db.setSetting('referral_reward', String(val));
+      db.setSetting('referral_reward', String(roundUsdPrecision(val)));
       this.conversations.delete(from.id);
-      await this.sendMessage(chatId, `✅ تم تحديث قيمة مكافأة الإحالة إلى $${val.toFixed(2)} بنجاح!`);
+      await this.sendMessage(chatId, `✅ تم تحديث قيمة مكافأة الإحالة إلى $${formatUsdPrice(val)} بنجاح!`);
       return;
     }
     if (state.type === 'adm_add_channel') {
@@ -5943,7 +6325,7 @@ class TelegramBotBridge {
       );
       await this.sendMessage(
         ADMIN_ID,
-        `👑 *طلب ${provName} مباشر جديد!*\n🔢 طلب \`#${order.id}\` | API: \`#${apiRes.externalOrderId}\`\n👤 ${from.first_name || 'مستخدم'} (\`${from.id}\`)\n🏷️ ${svc.name}\n🎯 \`${state.targetLink}\`\n📊 الكمية: \`${qty}\` | 💰 \`$${totalCost.toFixed(2)}\``,
+        `👑 *طلب ${provName} مباشر جديد!*\n🔢 طلب \`#${order.id}\` | API: \`#${apiRes.externalOrderId}\`\n👤 ${from.first_name || 'مستخدم'} (\`${from.id}\`)\n🏷️ ${svc.name}\n🎯 \`${state.targetLink}\`\n📊 الكمية: \`${qty}\` | 💰 \`$${formatUsdPrice(totalCost)}\``,
         undefined,
         'Markdown'
       );
@@ -5999,7 +6381,7 @@ class TelegramBotBridge {
       }
       kb.push(navRow);
     }
-    kb.push(...this.getBackMainButtonRow());
+    kb.push(...this.getContextualBackRows(chatId));
 
     const customHeroHeader = db.getSetting(
       'herosms_section_text',
@@ -6195,7 +6577,7 @@ class TelegramBotBridge {
       if (safePage < totalPages - 1) navRow.push({ text: 'التالي ⬅️', callback_data: `jap_cats_p_${safePage + 1}`, style: 'primary' });
       kb.push(navRow);
     }
-    kb.push(...this.getBackMainButtonRow());
+    kb.push(...this.getContextualBackRows(chatId));
 
     const customJapHeader = db.getSetting(
       'jap_section_text',
@@ -6385,7 +6767,7 @@ class TelegramBotBridge {
     // Notify Admin
     await this.sendMessage(
       ADMIN_ID,
-      `📦 *طلب خدمة جديد!*\n🔢 طلب \`#${order.id}\`\n👤 ${from.first_name || 'مستخدم'} (\`${from.id}\`)\n🏷️ ${svc.name}\n🔌 المزود: ${providerName || 'تنفيذ مباشر'}\n🎯 \`${targetLink}\`\n📊 الكمية: \`${quantity}\` | 💰 \`$${cost.toFixed(2)}\``,
+      `📦 *طلب خدمة جديد!*\n🔢 طلب \`#${order.id}\`\n👤 ${from.first_name || 'مستخدم'} (\`${from.id}\`)\n🏷️ ${svc.name}\n🔌 المزود: ${providerName || 'تنفيذ مباشر'}\n🎯 \`${targetLink}\`\n📊 الكمية: \`${quantity}\` | 💰 \`$${formatUsdPrice(cost)}\``,
       undefined,
       'Markdown'
     );
@@ -6395,7 +6777,7 @@ class TelegramBotBridge {
   private describeBotButtonTarget(btn: BotMenuButtonRecord): string {
     if (btn.target_type === 'service') {
       const svc = db.getServiceById(Number(btn.target_value));
-      return svc ? `خدمة: ${svc.name} ($${svc.price.toFixed(2)})` : `خدمة #${btn.target_value}`;
+      return svc ? `خدمة: ${svc.name} ($${formatUsdPrice(svc.price)})` : `خدمة #${btn.target_value}`;
     }
     if (btn.target_type === 'category') {
       const cat = db.getCategoryById(Number(btn.target_value));
@@ -6515,7 +6897,7 @@ class TelegramBotBridge {
 
     const kb: InlineKeyboard = slice.map((s) => [
       {
-        text: `${s.name} — $${s.price.toFixed(2)}`,
+        text: `${s.name} — $${formatUsdPrice(s.price)}`,
         callback_data:
           opts.mode === 'create'
             ? `adm_addbtn_bind_svc_${s.id}`
@@ -6643,10 +7025,7 @@ class TelegramBotBridge {
       kb.push(navRow);
     }
 
-    kb.push([
-      { text: '🌐 جميع المزودين', callback_data: 'all_api_providers', style: 'primary' },
-      { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
-    ]);
+    kb.push(...this.getContextualBackRows(chatId));
 
     const header = searchQuery
       ? `🔎 *نتائج البحث في ${provName} عن "${searchQuery}":* (${filtered.length} برنامج)`
@@ -6835,7 +7214,7 @@ class TelegramBotBridge {
 
     await this.sendMessage(
       ADMIN_ID,
-      `📱 *طلب رقم ${provName} جديد!*\n🔢 طلب \`#${order.id}\`\n👤 ${from.first_name || 'مستخدم'} (\`${from.id}\`)\n🏷️ ${appLabel} (${countryLabel})\n📞 \`+${buyRes.phoneNumber.replace(/^\+/, '')}\` | 💰 \`$${sellPrice.toFixed(2)}\``,
+      `📱 *طلب رقم ${provName} جديد!*\n🔢 طلب \`#${order.id}\`\n👤 ${from.first_name || 'مستخدم'} (\`${from.id}\`)\n🏷️ ${appLabel} (${countryLabel})\n📞 \`+${buyRes.phoneNumber.replace(/^\+/, '')}\` | 💰 \`$${formatUsdPrice(sellPrice)}\``,
       undefined,
       'Markdown'
     );
@@ -6908,10 +7287,7 @@ class TelegramBotBridge {
       kb.push(navRow);
     }
 
-    kb.push([
-      { text: '🌐 جميع المزودين', callback_data: 'all_api_providers', style: 'primary' },
-      { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
-    ]);
+    kb.push(...this.getContextualBackRows(chatId));
 
     const text =
       `👑 *جميع خدمات ${provName} المباشرة*\n` +

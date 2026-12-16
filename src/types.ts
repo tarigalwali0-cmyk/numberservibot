@@ -56,6 +56,11 @@ export interface DepositRecord {
   account_id?: number;
   method: string;
   amount: number;
+  currency_code?: string;
+  currency_name?: string;
+  currency_symbol?: string;
+  original_amount?: number;
+  exchange_rate?: number;
   receipt_note: string;
   receipt_file_id: string;
   status: 'pending' | 'approved' | 'rejected';
@@ -260,6 +265,19 @@ export interface BootstrapData {
   replacementPolicy?: SmsReplacementPolicy;
   bot: { configured: boolean; running: boolean; username: string };
   providers: { heroSmsConfigured: boolean; japConfigured: boolean };
+}
+
+export interface WebhookAuditRecord {
+  id: number;
+  timestamp: string;
+  ip: string;
+  method: string;
+  path: string;
+  secret_valid: boolean;
+  secret_configured: boolean;
+  update_id?: number | null;
+  status_code: number;
+  error?: string | null;
 }
 
 export interface DailyPerformancePoint {

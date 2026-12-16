@@ -1,3 +1,4 @@
+import { roundUsdPrecision } from '../../shared/currencies.ts';
 import { db, type DeferredCancelRecord, type OrderRecord } from '../db.ts';
 import { smsClient } from './smsService.ts';
 import { getProviderDefinition, isProviderConfigured } from './providerRegistry.ts';
@@ -282,8 +283,8 @@ export async function cancelHeroSmsOrder(
     }
 
     const userAfter = db.getUser(order.user_id);
-    const verifiedBalance = userAfter?.balance ?? Number((balanceBeforeRefund + order.cost).toFixed(2));
-    const expectedMinBalance = Number((balanceBeforeRefund + cancelled.cost).toFixed(2));
+    const verifiedBalance = userAfter?.balance ?? roundUsdPrecision(balanceBeforeRefund + order.cost);
+    const expectedMinBalance = roundUsdPrecision(balanceBeforeRefund + cancelled.cost);
     // Double-check wallet balance increased accurately
     if (userAfter && userAfter.balance < expectedMinBalance) {
       userAfter.balance = expectedMinBalance;

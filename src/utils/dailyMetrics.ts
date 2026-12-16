@@ -1,3 +1,5 @@
+import { roundUsdPrecision } from '../../shared/currencies';
+
 export interface DailyMetricOrderInput {
   cost: number;
   status: 'pending' | 'processing' | 'completed' | 'cancelled';
@@ -100,7 +102,7 @@ export function buildDailyPerformanceSeries(
       bucket.cancelledOrders += 1;
     } else {
       bucket.orders += 1;
-      bucket.revenue = Number((bucket.revenue + Math.max(0, Number(order.cost) || 0)).toFixed(2));
+      bucket.revenue = roundUsdPrecision(bucket.revenue + Math.max(0, Number(order.cost) || 0));
     }
   }
 
@@ -140,8 +142,8 @@ export function summarizeDailyMetrics(
     peakDay = null;
   }
 
-  const totalRevenueRounded = Number(totalRevenue.toFixed(2));
-  const avgDailyRevenue = Number((totalRevenue / series.length).toFixed(2));
+  const totalRevenueRounded = roundUsdPrecision(totalRevenue);
+  const avgDailyRevenue = roundUsdPrecision(totalRevenue / series.length);
   const avgDailyOrders = Number((totalOrders / series.length).toFixed(1));
 
   let trendPct: number | null = null;

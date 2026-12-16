@@ -1,5 +1,6 @@
 import { Markup, Telegraf, type Context } from 'telegraf';
 import type { InlineKeyboardButton } from 'telegraf/types';
+import { formatUsdPrice } from '../../shared/currencies.ts';
 import {
   findSmsMappingByParams,
   listSmsEndpointMappings,
@@ -258,7 +259,7 @@ export class BaseBotController {
     }
     const lines = active.map(
       (m) =>
-        `• ${m.buttonLabel} — $${m.priceUsd.toFixed(2)} | /buy ${m.service_id} ${m.country_id} ${m.providerId}`
+        `• ${m.buttonLabel} — $${formatUsdPrice(m.priceUsd)} | /buy ${m.service_id} ${m.country_id} ${m.providerId}`
     );
     await ctx.reply(
       `📋 Active Mapped SMS Services (${active.length}):\n${lines.join('\n')}`,

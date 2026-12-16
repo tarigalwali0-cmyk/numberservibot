@@ -27,6 +27,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { formatUsdPrice } from '../../shared/currencies';
 import { api } from '../api';
 import type {
   BotButtonRowWidth,
@@ -371,7 +372,7 @@ export default function BotBuilderStudio({
 
       if (autoCreateButton && created?.service?.id) {
         await api.createBotButton({
-          label: `${svcName.trim()} ($${price.toFixed(2)})`.slice(0, 64),
+          label: `${svcName.trim()} ($${formatUsdPrice(price)})`.slice(0, 64),
           target_type: 'service',
           target_value: String(created.service.id),
           row_width: 'half',
@@ -573,7 +574,7 @@ export default function BotBuilderStudio({
           return {
             id: s.id,
             title: s.name,
-            meta: `$${s.price.toFixed(2)} • ${s.provider_name || 'مباشر'}${
+            meta: `$${formatUsdPrice(s.price)} • ${s.provider_name || 'مباشر'}${
               appCode ? ` • ${appCode}${countryCode ? `:${countryCode}` : ''}` : ''
             }`,
             active: s.is_active,
@@ -896,7 +897,7 @@ export default function BotBuilderStudio({
                   <label className="mb-1 block text-xs font-semibold text-slate-300">السعر ($)</label>
                   <input
                     type="number"
-                    step="0.01"
+                    step="0.00001"
                     min="0"
                     required
                     dir="ltr"
@@ -1178,7 +1179,7 @@ export default function BotBuilderStudio({
                               </span>
                             </td>
                             <td className="px-3 py-3 font-mono font-bold text-emerald-400" dir="ltr">
-                              ${s.price.toFixed(2)}
+                              ${formatUsdPrice(s.price)}
                             </td>
                             <td className="px-3 py-3">
                               {isLinkedBtn ? (
@@ -1193,7 +1194,7 @@ export default function BotBuilderStudio({
                                     setBusySvcId(s.id);
                                     try {
                                       await api.createBotButton({
-                                        label: `${s.name} ($${s.price.toFixed(2)})`.slice(0, 64),
+                                        label: `${s.name} ($${formatUsdPrice(s.price)})`.slice(0, 64),
                                         target_type: 'service',
                                         target_value: String(s.id),
                                         row_width: 'half',
@@ -1232,7 +1233,7 @@ export default function BotBuilderStudio({
                                         countryCode,
                                         provider_name: s.provider_name || 'تنفيذ مباشر',
                                         api_type: s.api_type,
-                                        price: s.price.toFixed(2),
+                                        price: formatUsdPrice(s.price),
                                         description: s.description || '',
                                       });
                                     }
@@ -1336,7 +1337,7 @@ export default function BotBuilderStudio({
                                       </label>
                                       <input
                                         type="number"
-                                        step="0.01"
+                                        step="0.00001"
                                         min="0"
                                         dir="ltr"
                                         value={editSvcDraft.price}

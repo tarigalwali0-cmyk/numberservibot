@@ -2129,4 +2129,365 @@ test('New user passes "I am not a robot" challenge before forced channel subscri
   }
 });
 
+test('Telegram bot renders dynamic placeholders and contextual back buttons across nested flows', async () => {
+  const calls = setupMockTransport();
+  const origWelcome = db.getSetting('welcome_text', '');
+  const origDeposit = db.getSetting('deposit_text', '');
+  const origSupport = db.getSetting('support_text', '');
+  const origHumanVerify = db.getSetting('human_verification_enabled', '1');
+  const testUserId = 87654321;
+
+  try {
+    db.setSetting('human_verification_enabled', '0');
+    db.clearAllBotButtons();
+
+    const user = db.getOrCreateUser(testUserId, 'sara_user', 'سارة');
+    db.setUserHumanVerified(testUserId, true);
+
+    db.setSetting(
+      'welcome_text',
+      'أهلاً {user_name}! رقم حسابك {account_id} ورصيدك {balance} ({currency})'
+    );
+    db.setSetting('deposit_text', 'مرحباً {user_name} ({account_id})، رصيدك الآن {balance}');
+    db.setSetting('support_text', 'تواصل {user_name} ({account_id}) مع المشرف {admin_id}');
+
+    // 1. /start renders all dynamic placeholders in welcome_text
+    await telegramBot.handleUpdate({
+      update_id: 4001,
+      message: {
+        message_id: 4001,
+        chat: { id: testUserId },
+        from: { id: testUserId, first_name: 'سارة', username: 'sara_user' },
+        text: '/start',
+      },
+    });
+    const welcomeMsg = [...calls].reverse().find((c) => c.method === 'sendMessage')!;
+    const welcomeText = String(welcomeMsg.payload.text);
+    assert.ok(welcomeText.includes('أهلاً سارة!'));
+    assert.ok(welcomeText.includes(String(user.account_id)));
+    assert.ok(welcomeText.includes('($)'));
+
+    // 2. Profile -> Currency Menu -> Change currency -> contextual Back points to my_profile
+    calls.length = 0;
+    await telegramBot.handleUpdate({
+      update_id: 4002,
+      callback_query: {
+        id: 'cq_ctx_prof',
+        from: { id: testUserId, first_name: 'سارة' },
+        data: 'my_profile',
+        message: { message_id: 4001, chat: { id: testUserId } },
+      },
+    });
+    await telegramBot.handleUpdate({
+      update_id: 4003,
+      callback_query: {
+        id: 'cq_ctx_curr',
+        from: { id: testUserId, first_name: 'سارة' },
+        data: 'currency_menu',
+        message: { message_id: 4001, chat: { id: testUserId } },
+      },
+    });
+    const currEdit = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    const currBtns = (
+      currEdit.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> }
+    ).inline_keyboard.flat();
+    assert.ok(
+      currBtns.some((b) => b.callback_data === 'my_profile' && b.text.includes('رجوع إلى حسابي ومحفظتي'))
+    );
+    assert.ok(currBtns.some((b) => b.callback_data === 'main_menu'));
+
+    // Return to my_profile -> back button resets cleanly to main_menu
+    await telegramBot.handleUpdate({
+      update_id: 4004,
+      callback_query: {
+        id: 'cq_ctx_prof_back',
+        from: { id: testUserId, first_name: 'سارة' },
+        data: 'my_profile',
+        message: { message_id: 4001, chat: { id: testUserId } },
+      },
+    });
+    const profBackEdit = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    const profBackBtns = (
+      profBackEdit.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> }
+    ).inline_keyboard.flat();
+    assert.equal(
+      profBackBtns.some((b) => b.callback_data === 'my_profile'),
+      false,
+      'Returning to profile must not link back to itself'
+    );
+
+    // 3. Deposit & Support screens apply dynamic placeholders + contextual back
+    await telegramBot.handleUpdate({
+      update_id: 4005,
+      callback_query: {
+        id: 'cq_ctx_dep',
+        from: { id: testUserId, first_name: 'سارة' },
+        data: 'deposit_menu',
+        message: { message_id: 4001, chat: { id: testUserId } },
+      },
+    });
+    const depEdit = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    assert.ok(String(depEdit.payload.text).includes(`مرحباً سارة (${user.account_id})`));
+    const depBtns = (
+      depEdit.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> }
+    ).inline_keyboard.flat();
+    assert.ok(depBtns.some((b) => b.callback_data === 'my_profile'));
+
+    await telegramBot.handleUpdate({
+      update_id: 4006,
+      callback_query: {
+        id: 'cq_ctx_sup',
+        from: { id: testUserId, first_name: 'سارة' },
+        data: 'contact_support',
+        message: { message_id: 4001, chat: { id: testUserId } },
+      },
+    });
+    const supEdit = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    assert.ok(String(supEdit.payload.text).includes(`تواصل سارة (${user.account_id})`));
+    assert.ok(String(supEdit.payload.text).includes(String(ADMIN_ID)));
+
+    // 4. Nested Submenu + child custom text button + child service contextual back
+    const rootSub = db.addBotButton({
+      label: '🚀 قسم الرشق',
+      target_type: 'submenu',
+      target_value: 'أهلاً {user_name} في قسم الرشق!',
+      reply_message: 'أهلاً {user_name} في قسم الرشق!',
+      parent_button_id: null,
+      row_width: 'full',
+      is_active: true,
+    });
+    const childSub = db.addBotButton({
+      label: '📸 إنستقرام',
+      target_type: 'submenu',
+      target_value: 'رصيدك {balance} ({account_id})',
+      reply_message: 'رصيدك {balance} ({account_id})',
+      parent_button_id: rootSub.id,
+      row_width: 'full',
+      is_active: true,
+    });
+    const childTextBtn = db.addBotButton({
+      label: '📢 تعليمات الطلب',
+      target_type: 'text',
+      target_value: 'مرحباً {user_name} حسابك {account_id}',
+      parent_button_id: childSub.id,
+      row_width: 'full',
+      is_active: true,
+    });
+
+    await telegramBot.handleUpdate({
+      update_id: 4007,
+      callback_query: {
+        id: 'cq_sub_2',
+        from: { id: testUserId, first_name: 'سارة' },
+        data: `submenu_btn_${childSub.id}`,
+        message: { message_id: 4001, chat: { id: testUserId } },
+      },
+    });
+    const sub2Edit = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    assert.ok(String(sub2Edit.payload.text).includes(String(user.account_id)));
+    const sub2Btns = (
+      sub2Edit.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> }
+    ).inline_keyboard.flat();
+    assert.ok(
+      sub2Btns.some(
+        (b) => b.callback_data === `submenu_btn_${rootSub.id}` && b.text.includes('رجوع إلى 🚀 قسم الرشق')
+      )
+    );
+
+    await telegramBot.handleUpdate({
+      update_id: 4008,
+      callback_query: {
+        id: 'cq_custom_nested',
+        from: { id: testUserId, first_name: 'سارة' },
+        data: `custom_btn_${childTextBtn.id}`,
+        message: { message_id: 4001, chat: { id: testUserId } },
+      },
+    });
+    const customNestedEdit = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    assert.ok(String(customNestedEdit.payload.text).includes(`مرحباً سارة حسابك ${user.account_id}`));
+    const customNestedBtns = (
+      customNestedEdit.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> }
+    ).inline_keyboard.flat();
+    assert.ok(
+      customNestedBtns.some(
+        (b) => b.callback_data === `submenu_btn_${childSub.id}` && b.text.includes('رجوع إلى 📸 إنستقرام')
+      )
+    );
+    assert.ok(customNestedBtns.some((b) => b.callback_data === 'main_menu'));
+
+    // 5. Insufficient balance on order_start_ renders contextual svc_ + deposit_menu buttons
+    const activeSvc = db.getActiveServices()[0];
+    if (activeSvc) {
+      await telegramBot.handleUpdate({
+        update_id: 4009,
+        callback_query: {
+          id: 'cq_low_bal_order',
+          from: { id: testUserId, first_name: 'سارة' },
+          data: `order_start_${activeSvc.id}`,
+          message: { message_id: 4001, chat: { id: testUserId } },
+        },
+      });
+      const lowBalMsg = [...calls].reverse().find((c) => c.method === 'sendMessage')!;
+      const lowBalBtns = (
+        lowBalMsg.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> }
+      ).inline_keyboard.flat();
+      assert.ok(lowBalBtns.some((b) => b.callback_data === 'deposit_menu'));
+      assert.ok(lowBalBtns.some((b) => b.callback_data === `svc_${activeSvc.id}`));
+      assert.ok(lowBalBtns.some((b) => b.callback_data === 'main_menu'));
+    }
+  } finally {
+    db.setSetting('welcome_text', origWelcome);
+    db.setSetting('deposit_text', origDeposit);
+    db.setSetting('support_text', origSupport);
+    db.setSetting('human_verification_enabled', origHumanVerify);
+    db.resetDefaultBotButtons();
+    telegramBot.clearConversations();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('5-decimal pricing (0.00111) deducts exact amount and Telegram deposit lets customers pick transfer currency', async () => {
+  const calls = setupMockTransport();
+  const origHumanVerify = db.getSetting('human_verification_enabled', '1');
+  db.setSetting('human_verification_enabled', '0');
+
+  try {
+    // 1. Create a 5-decimal priced service (0.00111) and verify exact balance deduction
+    const buyerId = 8800112233;
+    db.getOrCreateUser(buyerId, 'buyer5', 'مشتري الدقة');
+    db.updateBalance(buyerId, 1.0);
+
+    const cat = db.getCategories()[0];
+    assert.ok(cat);
+    const svcId = db.addService(cat.id, 'خدمة دقيقة 5 كسور', 'وصف', 0.00111, 1, 1000, 'manual', 'تنفيذ مباشر');
+    const createdSvc = db.getServiceById(svcId)!;
+    assert.equal(createdSvc.price, 0.00111);
+
+    const order = db.createOrder({
+      userId: buyerId,
+      serviceId: svcId,
+      targetLink: 'https://example.com',
+      quantity: 1,
+      cost: createdSvc.price,
+    })!;
+    assert.equal(order.cost, 0.00111);
+    assert.equal(db.getUser(buyerId)!.balance, 0.99889);
+
+    // Cancel & refund should restore exact 1.00000
+    const cancelled = db.cancelAndRefundOrder(order.id);
+    assert.ok(cancelled);
+    assert.equal(db.getUser(buyerId)!.balance, 1.0);
+
+    // 2. Customer deposit currency selection flow via Telegram Bot:
+    // Step 1: deposit_menu -> shows currency buttons (dep_curr_YER_N, dep_curr_USD, etc.)
+    const depUserId = 8800112244;
+    db.getOrCreateUser(depUserId, 'dep_user', 'طارق');
+    const beforeBal = db.getUser(depUserId)!.balance;
+
+    await telegramBot.handleUpdate({
+      update_id: 5101,
+      callback_query: {
+        id: 'cq_dep_menu',
+        from: { id: depUserId, first_name: 'طارق' },
+        data: 'deposit_menu',
+        message: { message_id: 5101, chat: { id: depUserId } },
+      },
+    });
+    const currMenuCall = [...calls].reverse().find((c) => c.method === 'editMessageText' || c.method === 'sendMessage')!;
+    const currBtns = (
+      currMenuCall.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> }
+    ).inline_keyboard.flat();
+    assert.ok(currBtns.some((b) => b.callback_data === 'dep_curr_YER_N'));
+    assert.ok(currBtns.some((b) => b.callback_data === 'dep_curr_USD'));
+
+    // Step 2: pick YER_N -> shows payment methods with dep_m_YER_N__<key>
+    await telegramBot.handleUpdate({
+      update_id: 5102,
+      callback_query: {
+        id: 'cq_dep_curr_yern',
+        from: { id: depUserId, first_name: 'طارق' },
+        data: 'dep_curr_YER_N',
+        message: { message_id: 5101, chat: { id: depUserId } },
+      },
+    });
+    const methodsCall = [...calls].reverse().find((c) => c.method === 'editMessageText')!;
+    const methodBtns = (
+      methodsCall.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> }
+    ).inline_keyboard.flat();
+    const firstMethodBtn = methodBtns.find((b) => b.callback_data?.startsWith('dep_m_YER_N__'));
+    assert.ok(firstMethodBtn?.callback_data);
+    const methodKey = firstMethodBtn.callback_data.replace('dep_m_YER_N__', '');
+
+    // Step 3: pick payment method -> start_submit_receipt_YER_N__<key>
+    await telegramBot.handleUpdate({
+      update_id: 5103,
+      callback_query: {
+        id: 'cq_dep_m',
+        from: { id: depUserId, first_name: 'طارق' },
+        data: firstMethodBtn.callback_data,
+        message: { message_id: 5101, chat: { id: depUserId } },
+      },
+    });
+    await telegramBot.handleUpdate({
+      update_id: 5104,
+      callback_query: {
+        id: 'cq_dep_rcpt',
+        from: { id: depUserId, first_name: 'طارق' },
+        data: `start_submit_receipt_YER_N__${methodKey}`,
+        message: { message_id: 5101, chat: { id: depUserId } },
+      },
+    });
+
+    // Step 4: Send receipt photo without amount -> bot asks for transferred amount in YER_N
+    await telegramBot.handleUpdate({
+      update_id: 5105,
+      message: {
+        message_id: 5105,
+        chat: { id: depUserId },
+        from: { id: depUserId, first_name: 'طارق' },
+        photo: [{ file_id: 'receipt_file_id_1' }],
+      },
+    });
+    const askAmtMsg = [...calls].reverse().find((c) => c.method === 'sendMessage')!;
+    assert.ok(String(askAmtMsg.payload.text).includes('تحديد مبلغ التحويل'));
+
+    // Step 5: Send localized Arabic-Indic amount '٥٣٥٠' (5350 YER_N at 535/$1 => $10.00 USD)
+    await telegramBot.handleUpdate({
+      update_id: 5106,
+      message: {
+        message_id: 5106,
+        chat: { id: depUserId },
+        from: { id: depUserId, first_name: 'طارق' },
+        text: '٥٣٥٠',
+      },
+    });
+
+    const userDeposits = db.getDeposits(depUserId);
+    assert.equal(userDeposits.length, 1);
+    const createdDep = userDeposits[0];
+    assert.equal(createdDep.currency_code, 'YER_N');
+    assert.equal(createdDep.original_amount, 5350);
+    assert.equal(createdDep.exchange_rate, 535);
+    assert.equal(createdDep.amount, 10);
+
+    // Step 6: Admin approves deposit -> credits exact $10.00 USD
+    await telegramBot.handleUpdate({
+      update_id: 5107,
+      callback_query: {
+        id: 'cq_adm_appr',
+        from: { id: ADMIN_ID, first_name: 'المشرف العام' },
+        data: `adm_appr_dep_${createdDep.id}`,
+        message: { message_id: 5199, chat: { id: ADMIN_ID } },
+      },
+    });
+    assert.equal(db.getUser(depUserId)!.balance, Number((beforeBal + 10).toFixed(5)));
+  } finally {
+    db.setSetting('human_verification_enabled', origHumanVerify);
+    telegramBot.clearConversations();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+
+
 

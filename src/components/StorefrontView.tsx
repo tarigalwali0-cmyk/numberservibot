@@ -24,7 +24,10 @@ import {
 import {
   DEFAULT_CURRENCIES,
   formatCurrencyAmount,
+  formatCurrencyAmountNumeric,
+  formatUsdPrice,
   resolveCurrencyFromList,
+  roundUsdPrecision,
 } from '../../shared/currencies';
 import { computeSmmTrackingSummary } from '../../shared/smmTracking';
 import { api } from '../api';
@@ -110,6 +113,10 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
   const [newUserName, setNewUserName] = useState('');
   const [switchingCurrency, setSwitchingCurrency] = useState(false);
 
+  const [depositCurrencyCode, setDepositCurrencyCode] = useState<string>(
+    () => data.currentUser.preferred_currency || 'USD'
+  );
+
   const activeCurrencies = useMemo(
     () => (data.currencies ?? DEFAULT_CURRENCIES).filter((c) => c.isActive),
     [data.currencies]
@@ -123,6 +130,23 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
       ),
     [data.currencies, data.currentUser.preferred_currency]
   );
+
+  const selectedDepositCurrency = useMemo(
+    () => activeCurrencies.find((c) => c.code === depositCurrencyCode) ?? activeCurrency,
+    [activeCurrencies, depositCurrencyCode, activeCurrency]
+  );
+
+  const parsedDepositOriginal = useMemo(() => {
+    const val = Number.parseFloat(depositAmount);
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  }, [depositAmount]);
+
+  const estimatedDepositUsd = useMemo(() => {
+    if (parsedDepositOriginal <= 0) return 0;
+    return selectedDepositCurrency.code === 'USD'
+      ? roundUsdPrecision(parsedDepositOriginal)
+      : roundUsdPrecision(parsedDepositOriginal / selectedDepositCurrency.ratePerUsd);
+  }, [parsedDepositOriginal, selectedDepositCurrency]);
 
   const fmtMoney = (usdAmount: number) => formatCurrencyAmount(usdAmount, activeCurrency);
 
@@ -172,7 +196,7 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
     if (!activeService) return 0;
     if (activeService.max_amount <= activeService.min_amount) return activeService.price;
     const rate = activeService.price / activeService.min_amount;
-    return Math.max(0.01, Number((rate * quantity).toFixed(2)));
+    return Math.max(0.00001, roundUsdPrecision(rate * quantity));
   }, [activeService, quantity]);
 
   const welcomePreview = useMemo(() => {
@@ -258,7 +282,7 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
           ? ' ويتم إلغاء الحجز من الموقع تلقائياً وسريعاً في الخلفية.'
           : '';
         onNotify(
-          `تم إلغاء شراء الرقم فوراً (0 رسوم) واسترداد $${res.refundedAmount.toFixed(2)} إلى محفظتك. رصيدك الحالي: $${res.newBalance.toFixed(2)}${bgNote}`,
+          `تم إلغاء شراء الرقم فوراً (0 رسوم) واسترداد $${formatUsdPrice(res.refundedAmount)} إلى محفظتك. رصيدك الحالي: $${formatUsdPrice(res.newBalance)}${bgNote}`,
           'success',
           {
             title: 'تم الإلغاء الفوري والاسترداد 100%',
@@ -318,7 +342,7 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
       } else if (res.status === 'cancelled_and_refunded') {
         onNotify(
           res.error ||
-            `تم إلغاء الرقم القديم واسترداد $${(res.refundedAmount ?? 0).toFixed(2)} لعدم توفر رقم بديل حالياً.`,
+            `تم إلغاء الرقم القديم واسترداد $${formatUsdPrice(res.refundedAmount ?? 0)} لعدم توفر رقم بديل حالياً.`,
           'warning',
           { title: 'تم الإلغاء واسترداد 100% من الرصيد' }
         );
@@ -338,11 +362,17 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
         userId: data.currentUser.telegram_id,
         methodKey: selectedPayKey,
         amount: Number.parseFloat(depositAmount),
+        currencyCode: selectedDepositCurrency.code,
         receiptNote: receiptNote || 'إيصال تحويل مرفق',
       });
       setReceiptNote('');
       await onRefresh();
-      onNotify(`تم إرسال طلب الشحن #${res.deposit.id} وهو الآن بانتظار موافقة المشرف.`);
+      const dep = res.deposit;
+      const summaryMsg =
+        dep.currency_code && dep.currency_code !== 'USD' && dep.original_amount !== undefined
+          ? `تم إرسال طلب الشحن #${dep.id} بمبلغ ${formatCurrencyAmountNumeric(dep.original_amount, selectedDepositCurrency.decimals)} ${dep.currency_symbol || ''} (يعادل $${formatUsdPrice(dep.amount)}) وهو الآن بانتظار موافقة المشرف.`
+          : `تم إرسال طلب الشحن #${dep.id} بمبلغ $${formatUsdPrice(dep.amount)} وهو الآن بانتظار موافقة المشرف.`;
+      onNotify(summaryMsg);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'فشل إرسال طلب الشحن.', 'error');
     } finally {
@@ -796,21 +826,59 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
             <h3 className="text-lg font-bold text-white">بوابة شحن الرصيد</h3>
             <p className="whitespace-pre-line text-sm text-slate-300">{data.settings.deposit_text}</p>
 
-            <div className="grid gap-2 sm:grid-cols-2">
-              {Object.entries(data.paymentMethods).map(([key, method]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setSelectedPayKey(key)}
-                  className={`rounded-xl border p-3 text-right text-sm font-semibold transition ${
-                    selectedPayKey === key
-                      ? 'border-sky-500 bg-sky-500/15 text-white'
-                      : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
-                  }`}
-                >
-                  {method.title}
-                </button>
-              ))}
+            {/* Step 1: Currency selection for deposit */}
+            <div className="space-y-2">
+              <div className="text-xs font-bold text-amber-300">
+                1. حدد نوع العملة التي ستقوم بالتحويل بها:
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {activeCurrencies.map((curr) => {
+                  const isSelected = selectedDepositCurrency.code === curr.code;
+                  return (
+                    <button
+                      key={curr.code}
+                      type="button"
+                      onClick={() => setDepositCurrencyCode(curr.code)}
+                      className={`rounded-xl border p-3 text-right transition ${
+                        isSelected
+                          ? 'border-emerald-500 bg-emerald-500/15 text-white'
+                          : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-sm font-bold">
+                        <span>{curr.name}</span>
+                        <span className="font-mono text-xs text-emerald-400">{curr.symbol}</span>
+                      </div>
+                      <div className="mt-1 font-mono text-[11px] text-slate-400" dir="ltr">
+                        {curr.code === 'USD'
+                          ? 'العملة الأساسية ($ USD)'
+                          : `$1 = ${curr.ratePerUsd} ${curr.symbol}`}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Step 2: Payment method selection */}
+            <div className="space-y-2">
+              <div className="text-xs font-bold text-sky-300">2. اختر وسيلة الدفع:</div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {Object.entries(data.paymentMethods).map(([key, method]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setSelectedPayKey(key)}
+                    className={`rounded-xl border p-3 text-right text-sm font-semibold transition ${
+                      selectedPayKey === key
+                        ? 'border-sky-500 bg-sky-500/15 text-white'
+                        : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    {method.title}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {currentPayMethod && (
@@ -824,16 +892,28 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
 
             <form onSubmit={handleSubmitDeposit} className="space-y-3 pt-2">
               <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-300">المبلغ المحول ($ USD)</label>
+                <label className="mb-1 block text-xs font-semibold text-slate-300">
+                  المبلغ المحول ({selectedDepositCurrency.name} — {selectedDepositCurrency.symbol})
+                </label>
                 <input
                   type="number"
-                  step="0.01"
-                  min="0.1"
+                  step="0.00001"
+                  min="0.00001"
                   required
                   value={depositAmount}
                   onChange={(e) => setDepositAmount(e.target.value)}
                   className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 font-mono text-sm text-white focus:border-sky-500 focus:outline-none"
                 />
+                <div className="mt-2 rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-slate-400">
+                    {selectedDepositCurrency.code === 'USD'
+                      ? 'سيتم إيداع المبلغ مباشرة بالدولار ($):'
+                      : `سعر التحويل ($1 = ${selectedDepositCurrency.ratePerUsd} ${selectedDepositCurrency.symbol}) — المعادل لمحفظتك:`}
+                  </span>
+                  <span className="font-mono font-bold tabular-nums text-emerald-400" dir="ltr">
+                    ${formatUsdPrice(estimatedDepositUsd)}
+                  </span>
+                </div>
               </div>
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-300">
@@ -892,9 +972,24 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                     <div className="flex items-center justify-between text-sm">
                       <span className="font-semibold text-white">{dep.method}</span>
                       <span className="font-mono font-bold tabular-nums text-emerald-400">
-                        {fmtMoney(dep.amount)}
+                        ${formatUsdPrice(dep.amount)}
                       </span>
                     </div>
+                    {dep.original_amount !== undefined &&
+                      dep.currency_code &&
+                      dep.currency_code !== 'USD' && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-sky-300">
+                          <span>
+                            المبلغ المحول: {dep.original_amount} {dep.currency_symbol || dep.currency_code}
+                            {dep.currency_name ? ` (${dep.currency_name})` : ''}
+                          </span>
+                          {dep.exchange_rate ? (
+                            <span className="font-mono text-slate-400" dir="ltr">
+                              $1 = {dep.exchange_rate} {dep.currency_symbol || dep.currency_code}
+                            </span>
+                          ) : null}
+                        </div>
+                      )}
                     <div className="text-xs text-slate-400">{dep.receipt_note}</div>
                   </div>
                 ))}

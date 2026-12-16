@@ -119,7 +119,8 @@ export function applyProfitMargin(basePrice: number, marginPercent: number): num
   const safeBase = Number.isFinite(basePrice) && basePrice > 0 ? basePrice : 0;
   const safeMargin = Number.isFinite(marginPercent) && marginPercent >= 0 ? marginPercent : 0;
   const withMargin = safeBase * (1 + safeMargin / 100);
-  return Math.max(0.01, Number(withMargin.toFixed(2)));
+  const rounded = Math.round((withMargin + Number.EPSILON) * 100_000) / 100_000;
+  return safeBase > 0 ? Math.max(0.00001, rounded) : 0;
 }
 
 export function calculateSmmTotalCost(
@@ -131,7 +132,8 @@ export function calculateSmmTotalCost(
   const safeQty = Number.isFinite(quantity) && quantity > 0 ? quantity : 0;
   const safeMargin = Number.isFinite(marginPercent) && marginPercent >= 0 ? marginPercent : 0;
   const rawCost = (safeRate / 1000) * safeQty * (1 + safeMargin / 100);
-  return Math.max(0.01, Number(rawCost.toFixed(2)));
+  const rounded = Math.round((rawCost + Number.EPSILON) * 100_000) / 100_000;
+  return safeRate > 0 && safeQty > 0 ? Math.max(0.00001, rounded) : 0;
 }
 
 export function getArabicAppName(code: string, fallbackName: string): string {

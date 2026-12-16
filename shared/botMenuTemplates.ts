@@ -51,16 +51,17 @@ export const BUILTIN_BUTTON_LABELS: Record<string, string> = {
 };
 
 export const REPLY_TEMPLATE_VARIABLES: ReadonlyArray<{ token: string; label: string }> = [
+  { token: '{user_name}', label: 'اسم العميل' },
+  { token: '{account_id}', label: 'معرف الحساب' },
+  { token: '{balance}', label: 'رصيد العميل' },
+  { token: '{currency}', label: 'العملة' },
   { token: '{service_name}', label: 'اسم الخدمة' },
   { token: '{price}', label: 'السعر' },
-  { token: '{currency}', label: 'العملة' },
   { token: '{category_name}', label: 'اسم القسم' },
   { token: '{provider}', label: 'المزود' },
   { token: '{description}', label: 'الوصف' },
   { token: '{min}', label: 'الحد الأدنى' },
   { token: '{max}', label: 'الحد الأقصى' },
-  { token: '{balance}', label: 'رصيد العميل' },
-  { token: '{user_name}', label: 'اسم العميل' },
 ];
 
 export interface ReplyTemplateVariables {
@@ -73,6 +74,9 @@ export interface ReplyTemplateVariables {
   maxAmount?: number;
   balance?: number;
   userName?: string;
+  accountId?: number | string;
+  telegramId?: number | string;
+  adminId?: number | string;
   currency?: CurrencyConfig;
 }
 
@@ -90,6 +94,10 @@ export function renderReplyTemplate(
   const balNumeric = formatCurrencyNumericValue(balUsd, activeCurrency);
   const priceFormatted = formatCurrencyAmount(vars.price, activeCurrency);
   const balFormatted = formatCurrencyAmount(balUsd, activeCurrency);
+  const resolvedUserName = vars.userName || 'العميل';
+  const resolvedAccountId = vars.accountId !== undefined && vars.accountId !== null ? String(vars.accountId) : '1001';
+  const resolvedTgId = vars.telegramId !== undefined && vars.telegramId !== null ? String(vars.telegramId) : resolvedAccountId;
+  const resolvedAdminId = vars.adminId !== undefined && vars.adminId !== null ? String(vars.adminId) : '';
 
   let rendered = clean
     .replaceAll('{service_name}', vars.serviceName)
@@ -102,7 +110,16 @@ export function renderReplyTemplate(
     .replaceAll('{currency_name}', activeCurrency.name)
     .replaceAll('{min}', String(vars.minAmount ?? 1))
     .replaceAll('{max}', String(vars.maxAmount ?? 1))
-    .replaceAll('{user_name}', vars.userName || 'العميل');
+    .replaceAll('{user_name}', resolvedUserName)
+    .replaceAll('{name}', resolvedUserName)
+    .replaceAll('{account_id}', resolvedAccountId)
+    .replaceAll('{id}', resolvedAccountId)
+    .replaceAll('{telegram_id}', resolvedTgId)
+    .replaceAll('{tg_id}', resolvedTgId);
+
+  if (resolvedAdminId) {
+    rendered = rendered.replaceAll('{admin_id}', resolvedAdminId);
+  }
 
   if (activeCurrency.code !== 'USD') {
     // Convert legacy `${price}` / `${balance}` placeholders gracefully when another currency is active

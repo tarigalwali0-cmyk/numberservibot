@@ -24,6 +24,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../api';
+import ConfirmModal from './ConfirmModal';
 import type {
   BotButtonRowWidth,
   BotButtonStyle,
@@ -38,6 +39,7 @@ import {
   DEFAULT_SUBMENU_PROMPT as DEFAULT_SUBMENU_PROMPT_TEXT,
   SMM_SOCIAL_SUBMENU_PRESETS,
 } from '../../shared/botMenuTemplates';
+import { formatUsdPrice } from '../../shared/currencies';
 import {
   getTelegramButtonColorClasses,
   inferPreviewButtonStyle,
@@ -80,6 +82,7 @@ export const BotButtonsManager: React.FC<Props> = ({
   const [parentPromptDraft, setParentPromptDraft] = useState<string>('');
   const [savingParentPrompt, setSavingParentPrompt] = useState(false);
   const [populatingPresets, setPopulatingPresets] = useState(false);
+  const [confirmButton, setConfirmButton] = useState<BotMenuButtonRecord | null>(null);
 
   // Creation state
   const [label, setLabel] = useState('');
@@ -113,6 +116,8 @@ export const BotButtonsManager: React.FC<Props> = ({
   const [cleaningUp, setCleaningUp] = useState(false);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [clearingAll, setClearingAll] = useState(false);
+  const [confirmResetDefaults, setConfirmResetDefaults] = useState(false);
+  const [resettingDefaults, setResettingDefaults] = useState(false);
 
   // Inline editing state
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -390,7 +395,7 @@ export const BotButtonsManager: React.FC<Props> = ({
     if (btn.target_type === 'service') {
       const svc = services.find((s) => String(s.id) === btn.target_value);
       if (!svc) return `خدمة محذوفة (#${btn.target_value})`;
-      return `${svc.name} ($${svc.price.toFixed(2)}${svc.provider_name ? ` • ${svc.provider_name}` : ''})`;
+      return `${svc.name} ($${formatUsdPrice(svc.price)}${svc.provider_name ? ` • ${svc.provider_name}` : ''})`;
     }
     if (btn.target_type === 'category') {
       const cat = categories.find((c) => String(c.id) === btn.target_value);
@@ -980,7 +985,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                       <span className="shrink-0 font-mono text-[11px] text-slate-400">
                         {alreadyLinked
                           ? 'مربوط بالفعل'
-                          : `$${svc.price.toFixed(2)}${svc.provider_name ? ` • ${svc.provider_name}` : ''}`}
+                          : `$${formatUsdPrice(svc.price)}${svc.provider_name ? ` • ${svc.provider_name}` : ''}`}
                       </span>
                     </label>
                   );
@@ -1126,6 +1131,23 @@ export const BotButtonsManager: React.FC<Props> = ({
                   placeholder={DEFAULT_SUBMENU_PROMPT_TEXT}
                   className="w-full rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
                 />
+                <div className="flex flex-wrap gap-1.5">
+                  {REPLY_TEMPLATE_VARIABLES.slice(0, 4).map((item) => (
+                    <button
+                      key={item.token}
+                      type="button"
+                      onClick={() =>
+                        setTargetValue((prev) => (prev ? `${prev} ${item.token}` : item.token))
+                      }
+                      className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 hover:border-sky-500/50 hover:text-sky-300"
+                    >
+                      <span className="font-mono text-sky-400" dir="ltr">
+                        {item.token}
+                      </span>{' '}
+                      <span className="text-slate-400">({item.label})</span>
+                    </button>
+                  ))}
+                </div>
                 <p className="text-[11px] text-slate-400">
                   بعد إضافة الزر ستتمكن من فتحه وإضافة كل الأقسام أو الخدمات المطلوبة بداخله بسهولة.
                 </p>
@@ -1212,7 +1234,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                       )}
                       {filteredServices.map((s) => (
                         <option key={s.id} value={String(s.id)}>
-                          🏷️ {s.name} — ${s.price.toFixed(2)}
+                          🏷️ {s.name} — ${formatUsdPrice(s.price)}
                           {s.provider_name ? ` (${s.provider_name})` : ''}
                           {s.reply_message ? ' • [له رد مخصص]' : ''}
                         </option>
@@ -1230,7 +1252,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                           ) : null}
                         </span>
                         <span className="font-mono tabular-nums text-emerald-300">
-                          ${selectedServicePreview.price.toFixed(2)} •{' '}
+                          ${formatUsdPrice(selectedServicePreview.price)} •{' '}
                           {selectedServicePreview.provider_name || 'تنفيذ مباشر'}
                         </span>
                       </div>
@@ -1291,7 +1313,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                         </label>
                         <input
                           type="number"
-                          step="0.01"
+                          step="0.00001"
                           min="0"
                           dir="ltr"
                           value={newSvcPrice}
@@ -1460,7 +1482,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                 />
 
                 <div className="flex flex-wrap gap-1.5">
-                  {REPLY_TEMPLATE_VARIABLES.slice(0, 7).map((item) => (
+                  {REPLY_TEMPLATE_VARIABLES.map((item) => (
                     <button
                       key={item.token}
                       type="button"
@@ -1662,12 +1684,9 @@ export const BotButtonsManager: React.FC<Props> = ({
             )}
             <button
               type="button"
-              onClick={async () => {
-                await api.resetDefaultBotButtons();
+              onClick={() => {
                 setConfirmClearAll(false);
-                await onRefresh();
-                openSubmenuLevel(null);
-                onNotify('تمت استعادة الأزرار الافتراضية للبوت بنجاح.', 'info');
+                setConfirmResetDefaults(true);
               }}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 whitespace-nowrap"
             >
@@ -1676,6 +1695,51 @@ export const BotButtonsManager: React.FC<Props> = ({
             </button>
           </div>
         </div>
+
+        {confirmResetDefaults && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-950/35 px-4 py-3 text-xs">
+            <div className="space-y-0.5 text-amber-100">
+              <div className="font-bold">
+                تأكيد استعادة الأزرار الافتراضية ({buttons.filter((b) => !b.is_system).length} زر مخصص حالياً)؟
+              </div>
+              <div className="text-[11px] text-amber-200/80">
+                سيؤدي هذا الإجراء إلى استبدال القائمة الحالية بالأزرار الافتراضية للنظام وإزالة الأزرار المخصصة التي أضفتها.
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={resettingDefaults}
+                onClick={async () => {
+                  setResettingDefaults(true);
+                  try {
+                    await api.resetDefaultBotButtons();
+                    setConfirmResetDefaults(false);
+                    setActiveParentId(null);
+                    setEditingId(null);
+                    await onRefresh();
+                    openSubmenuLevel(null);
+                    onNotify('تمت استعادة الأزرار الافتراضية للبوت بنجاح.', 'info');
+                  } finally {
+                    setResettingDefaults(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                {resettingDefaults ? 'جاري الاستعادة...' : 'نعم، استعادة الافتراضي'}
+              </button>
+              <button
+                type="button"
+                disabled={resettingDefaults}
+                onClick={() => setConfirmResetDefaults(false)}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+              >
+                تراجع
+              </button>
+            </div>
+          </div>
+        )}
 
         {confirmClearAll && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/35 px-4 py-3 text-xs">
@@ -1996,17 +2060,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                       type="button"
                       disabled={isBusy}
                       title="حذف الزر"
-                      onClick={async () => {
-                        setBusyId(btn.id);
-                        try {
-                          await api.deleteBotButton(btn.id);
-                          if (activeParentId === btn.id) setActiveParentId(null);
-                          await onRefresh();
-                          onNotify('تم حذف الزر من قائمة البوت.');
-                        } finally {
-                          setBusyId(null);
-                        }
-                      }}
+                      onClick={() => setConfirmButton(btn)}
                       className="rounded-lg p-1.5 text-rose-400 hover:bg-rose-500/15"
                     >
                       <Trash2 className="h-4 w-4" />
@@ -2140,7 +2194,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                         >
                           {editFilteredServices.map((s) => (
                             <option key={s.id} value={String(s.id)}>
-                              🏷️ {s.name} — ${s.price.toFixed(2)}
+                              🏷️ {s.name} — ${formatUsdPrice(s.price)}
                               {s.provider_name ? ` (${s.provider_name})` : ''}
                             </option>
                           ))}
@@ -2197,7 +2251,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                     )}
 
                     {editDraft.target_type === 'submenu' && (
-                      <div className="space-y-1">
+                      <div className="space-y-1.5">
                         <label className="block text-[11px] font-semibold text-sky-300">
                           رسالة الترحيب عند فتح هذه القائمة الفرعية:
                         </label>
@@ -2214,18 +2268,64 @@ export const BotButtonsManager: React.FC<Props> = ({
                           placeholder={DEFAULT_SUBMENU_PROMPT_TEXT}
                           className="w-full rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-xs text-white"
                         />
+                        <div className="flex flex-wrap gap-1">
+                          {REPLY_TEMPLATE_VARIABLES.slice(0, 4).map((v) => (
+                            <button
+                              key={v.token}
+                              type="button"
+                              onClick={() =>
+                                setEditDraft((p) => {
+                                  const nextVal = p.target_value ? `${p.target_value} ${v.token}` : v.token;
+                                  return {
+                                    ...p,
+                                    target_value: nextVal,
+                                    reply_message: nextVal,
+                                  };
+                                })
+                              }
+                              className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-500"
+                            >
+                              <span className="font-mono text-sky-300" dir="ltr">
+                                {v.token}
+                              </span>{' '}
+                              <span className="text-slate-400">({v.label})</span>
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     )}
 
                     {editDraft.target_type === 'text' && (
-                      <textarea
-                        rows={2}
-                        value={editDraft.target_value}
-                        onChange={(e) =>
-                          setEditDraft((p) => ({ ...p, target_value: e.target.value }))
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-xs text-white"
-                      />
+                      <div className="space-y-1.5">
+                        <textarea
+                          rows={2}
+                          value={editDraft.target_value}
+                          onChange={(e) =>
+                            setEditDraft((p) => ({ ...p, target_value: e.target.value }))
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-xs text-white"
+                        />
+                        <div className="flex flex-wrap gap-1">
+                          {REPLY_TEMPLATE_VARIABLES.slice(0, 5).map((v) => (
+                            <button
+                              key={v.token}
+                              type="button"
+                              onClick={() =>
+                                setEditDraft((p) => ({
+                                  ...p,
+                                  target_value: p.target_value ? `${p.target_value} ${v.token}` : v.token,
+                                }))
+                              }
+                              className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-500"
+                            >
+                              <span className="font-mono text-sky-300" dir="ltr">
+                                {v.token}
+                              </span>{' '}
+                              <span className="text-slate-400">({v.label})</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                     )}
 
                     {editDraft.target_type === 'url' && (
@@ -2258,7 +2358,7 @@ export const BotButtonsManager: React.FC<Props> = ({
                           className="w-full rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-xs text-white placeholder:text-slate-500"
                         />
                         <div className="flex flex-wrap gap-1">
-                          {REPLY_TEMPLATE_VARIABLES.slice(0, 6).map((v) => (
+                          {REPLY_TEMPLATE_VARIABLES.map((v) => (
                             <button
                               key={v.token}
                               type="button"
@@ -2270,10 +2370,12 @@ export const BotButtonsManager: React.FC<Props> = ({
                                     : v.token,
                                 }))
                               }
-                              className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-sky-300 hover:border-sky-500"
-                              dir="ltr"
+                              className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-500"
                             >
-                              {v.token}
+                              <span className="font-mono text-sky-300" dir="ltr">
+                                {v.token}
+                              </span>{' '}
+                              <span className="text-slate-400">({v.label})</span>
                             </button>
                           ))}
                         </div>
@@ -2334,6 +2436,27 @@ export const BotButtonsManager: React.FC<Props> = ({
           })}
         </div>
       </div>
+
+      <ConfirmModal
+        isOpen={Boolean(confirmButton)}
+        title="تأكيد حذف الزر"
+        message={`هل أنت متأكد من رغبتك في حذف الزر "${confirmButton?.label ?? ''}"؟`}
+        onConfirm={async () => {
+          if (!confirmButton) return;
+          const btnId = confirmButton.id;
+          setConfirmButton(null);
+          setBusyId(btnId);
+          try {
+            await api.deleteBotButton(btnId);
+            if (activeParentId === btnId) setActiveParentId(null);
+            await onRefresh();
+            onNotify('تم حذف الزر من قائمة البوت.');
+          } finally {
+            setBusyId(null);
+          }
+        }}
+        onCancel={() => setConfirmButton(null)}
+      />
     </div>
   );
 };

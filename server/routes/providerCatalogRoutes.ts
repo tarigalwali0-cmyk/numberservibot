@@ -28,6 +28,7 @@ import {
   toggleProviderEnabled,
 } from '../services/providerRegistry.ts';
 import { smmClient } from '../services/smmService.ts';
+import { formatUsdPrice, roundUsdPrecision } from '../../shared/currencies.ts';
 import {
   getSmsCountryRule,
   isCountryVisibleToCustomers,
@@ -245,7 +246,7 @@ export function registerProviderCatalogRoutes(app: Express): void {
 
     if (user.balance < finalPrice) {
       res.status(400).json({
-        error: `رصيدك غير كافٍ! سعر الرقم $${finalPrice.toFixed(2)} ورصيدك الحالي $${user.balance.toFixed(2)}.`,
+        error: `رصيدك غير كافٍ! سعر الرقم $${formatUsdPrice(finalPrice)} ورصيدك الحالي $${formatUsdPrice(user.balance)}.`,
       });
       return;
     }
@@ -369,7 +370,7 @@ export function registerProviderCatalogRoutes(app: Express): void {
     const totalCost = calculateSmmTotalCost(japService.rate, parsedQty, smmClient.getProfitMargin());
     if (user.balance < totalCost) {
       res.status(400).json({
-        error: `رصيدك غير كافٍ! التكلفة المطلوبة $${totalCost.toFixed(2)} ورصيدك الحالي $${user.balance.toFixed(2)}.`,
+        error: `رصيدك غير كافٍ! التكلفة المطلوبة $${formatUsdPrice(totalCost)} ورصيدك الحالي $${formatUsdPrice(user.balance)}.`,
       });
       return;
     }
@@ -556,7 +557,7 @@ export function registerProviderCatalogRoutes(app: Express): void {
     if (def.category === 'sms') {
       if (user.balance < safePrice) {
         res.status(400).json({
-          error: `رصيدك غير كافٍ! سعر الرقم $${safePrice.toFixed(2)} ورصيدك $${user.balance.toFixed(2)}.`,
+          error: `رصيدك غير كافٍ! سعر الرقم $${formatUsdPrice(safePrice)} ورصيدك $${formatUsdPrice(user.balance)}.`,
         });
         return;
       }
@@ -633,10 +634,10 @@ export function registerProviderCatalogRoutes(app: Express): void {
       return;
     }
 
-    const totalCost = Math.max(0.01, Number(((safePrice / 1000) * parsedQty).toFixed(2)));
+    const totalCost = Math.max(0.00001, roundUsdPrecision((safePrice / 1000) * parsedQty));
     if (user.balance < totalCost) {
       res.status(400).json({
-        error: `رصيدك غير كافٍ! التكلفة المطلوبة $${totalCost.toFixed(2)} ورصيدك $${user.balance.toFixed(2)}.`,
+        error: `رصيدك غير كافٍ! التكلفة المطلوبة $${formatUsdPrice(totalCost)} ورصيدك $${formatUsdPrice(user.balance)}.`,
       });
       return;
     }
@@ -935,7 +936,7 @@ export function registerProviderCatalogRoutes(app: Express): void {
       }
       if (adminUser.balance < safePrice) {
         res.status(400).json({
-          error: `رصيد الإدارة غير كافٍ للتجربة الحية ($${safePrice.toFixed(2)} مطلوب).`,
+          error: `رصيد الإدارة غير كافٍ للتجربة الحية ($${formatUsdPrice(safePrice)} مطلوب).`,
         });
         return;
       }
@@ -977,7 +978,7 @@ export function registerProviderCatalogRoutes(app: Express): void {
         order,
         activationId: execRes.activationId,
         phoneNumber: `+${execRes.phoneNumber}`,
-        message: `تم حجز رقم حي فعلي من ${def.name} بنجاح! سيتم استرداد $${safePrice.toFixed(2)} فوراً إذا قمت بإلغاء الطلب.`,
+        message: `تم حجز رقم حي فعلي من ${def.name} بنجاح! سيتم استرداد $${formatUsdPrice(safePrice)} فوراً إذا قمت بإلغاء الطلب.`,
         adminBalance: db.getUser(ADMIN_ID)?.balance ?? 0,
       });
       return;
@@ -996,7 +997,7 @@ export function registerProviderCatalogRoutes(app: Express): void {
       categoryType: 'smm',
       fallbackPriceHint: body.unitPrice,
     });
-    const estimatedCost = Math.max(0.01, Number(((pricing.price / 1000) * parsedQty).toFixed(2)));
+    const estimatedCost = Math.max(0.00001, roundUsdPrecision((pricing.price / 1000) * parsedQty));
 
     if (sandboxMode) {
       const simExtId = `SIM-SMM-${generateSecureNumericCode(5)}`;
@@ -1019,7 +1020,7 @@ export function registerProviderCatalogRoutes(app: Express): void {
         order,
         externalOrderId: simExtId,
         estimatedCustomerCost: estimatedCost,
-        message: `تم تنفيذ محاكاة طلب سوشيال (${def.name}) بكمية ${parsedQty} بدون خصم رصيد. التكلفة التقديرية للعميل: $${estimatedCost.toFixed(2)}.`,
+        message: `تم تنفيذ محاكاة طلب سوشيال (${def.name}) بكمية ${parsedQty} بدون خصم رصيد. التكلفة التقديرية للعميل: $${formatUsdPrice(estimatedCost)}.`,
         adminBalance: db.getUser(ADMIN_ID)?.balance ?? 0,
       });
       return;
@@ -1033,7 +1034,7 @@ export function registerProviderCatalogRoutes(app: Express): void {
     }
     if (adminUser.balance < estimatedCost) {
       res.status(400).json({
-        error: `رصيد الإدارة غير كافٍ للتجربة الحية ($${estimatedCost.toFixed(2)} مطلوب).`,
+        error: `رصيد الإدارة غير كافٍ للتجربة الحية ($${formatUsdPrice(estimatedCost)} مطلوب).`,
       });
       return;
     }

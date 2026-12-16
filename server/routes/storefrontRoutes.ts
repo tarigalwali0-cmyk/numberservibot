@@ -21,6 +21,7 @@ import { smsClient } from '../services/smsService.ts';
 import { telegramBot } from '../telegramBot.ts';
 import { calculateSmmTotalCost } from '../../src/utils/providerCatalog.ts';
 import { computeSmmTrackingSummary } from '../../shared/smmTracking.ts';
+import { normalizeCurrencyCode, parseLocalizedNumber, roundUsdPrecision } from '../../shared/currencies.ts';
 import {
   checkSmsActivationCodeUnified,
   finalizeOrderPurchaseResponse,
@@ -48,7 +49,28 @@ export function registerStorefrontRoutes(app: Express): void {
 
   // ---- Telegram Webhook Endpoint (for Vercel / Webhook mode) ----
   app.post('/api/telegram/webhook', async (req, res) => {
-    if (!verifyTelegramWebhookRequest(req)) {
+    const clientIp =
+      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+      req.socket.remoteAddress ||
+      'unknown';
+    const secretConfigured = Boolean((process.env.TELEGRAM_WEBHOOK_SECRET ?? '').trim());
+    const secretValid = verifyTelegramWebhookRequest(req);
+    const updateId =
+      req.body && typeof req.body === 'object' && typeof (req.body as any).update_id === 'number'
+        ? (req.body as any).update_id
+        : null;
+
+    if (!secretValid) {
+      db.recordWebhookAudit({
+        ip: clientIp,
+        method: req.method,
+        path: req.path,
+        secretValid: false,
+        secretConfigured,
+        updateId,
+        statusCode: 403,
+        error: 'Invalid Telegram webhook secret token.',
+      });
       res.status(403).json({ ok: false, error: 'Invalid Telegram webhook secret token.' });
       return;
     }
@@ -56,9 +78,29 @@ export function registerStorefrontRoutes(app: Express): void {
       if (req.body && typeof req.body === 'object') {
         await telegramBot.handleUpdate(req.body);
       }
+      db.recordWebhookAudit({
+        ip: clientIp,
+        method: req.method,
+        path: req.path,
+        secretValid: true,
+        secretConfigured,
+        updateId,
+        statusCode: 200,
+      });
       res.json({ ok: true });
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
       console.error('[TelegramWebhook] Failed processing update:', err);
+      db.recordWebhookAudit({
+        ip: clientIp,
+        method: req.method,
+        path: req.path,
+        secretValid: true,
+        secretConfigured,
+        updateId,
+        statusCode: 200,
+        error: errMsg,
+      });
       res.status(200).json({ ok: false });
     }
   });
@@ -294,7 +336,7 @@ export function registerStorefrontRoutes(app: Express): void {
     const totalCost =
       svc.api_type === 'smm'
         ? calculateSmmTotalCost(svc.price, parsedQty, 0)
-        : Number((svc.price * parsedQty).toFixed(2));
+        : roundUsdPrecision(svc.price * parsedQty);
 
     if (user.balance < totalCost) {
       res.status(400).json({ error: 'رصيدك غير كافٍ لإتمام هذا الطلب. يرجى شحن محفظتك أولاً.' });
@@ -546,11 +588,12 @@ export function registerStorefrontRoutes(app: Express): void {
 
   // ---- Submit Deposit Request ----
   app.post('/api/deposits', mutationRateLimiter, (req, res) => {
-    const { userId, methodKey, amount, receiptNote } = (req.body ?? {}) as {
+    const { userId, methodKey, amount, receiptNote, currencyCode } = (req.body ?? {}) as {
       userId?: number;
       methodKey?: string;
       amount?: number;
       receiptNote?: string;
+      currencyCode?: string;
     };
     const caller = resolveCustomerContext(req, userId);
     if (!caller.ok) {
@@ -569,14 +612,41 @@ export function registerStorefrontRoutes(app: Express): void {
       return;
     }
 
-    const parsedAmount = Number.parseFloat(String(amount ?? '0'));
-    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 50_000) {
-      res.status(400).json({ error: 'يرجى إدخال مبلغ شحن صحيح (أكبر من 0 وحتى 50,000).' });
+    const activeCurrencies = db.getCurrencies(false);
+    const normalizedRequestedCode = currencyCode ? normalizeCurrencyCode(String(currencyCode)) : '';
+    const selectedCurrency = normalizedRequestedCode
+      ? activeCurrencies.find((c) => c.code === normalizedRequestedCode)
+      : activeCurrencies.find((c) => c.code === 'USD') ?? db.getDefaultCurrency();
+
+    if (!selectedCurrency) {
+      res.status(400).json({ error: 'العملة المختارة للشحن غير مفعّلة أو غير صالحة.' });
+      return;
+    }
+
+    const parsedAmount = parseLocalizedNumber(String(amount ?? '0'));
+    if (parsedAmount === null || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      res.status(400).json({ error: 'يرجى إدخال مبلغ شحن صحيح أكبر من 0.' });
+      return;
+    }
+
+    const amountUsd =
+      selectedCurrency.code === 'USD'
+        ? roundUsdPrecision(parsedAmount)
+        : roundUsdPrecision(parsedAmount / selectedCurrency.ratePerUsd);
+
+    if (!Number.isFinite(amountUsd) || amountUsd < 0.00001 || amountUsd > 50_000) {
+      res.status(400).json({ error: 'المبلغ المحول يعادل قيمة غير صالحة بالدولار (الحد الأقصى $50,000).' });
       return;
     }
 
     const cleanNote = String(receiptNote ?? 'إيصال تحويل عبر المنصة').trim().slice(0, 500);
-    const deposit = db.createDeposit(user.telegram_id, method.title, parsedAmount, cleanNote);
+    const deposit = db.createDeposit(user.telegram_id, method.title, amountUsd, cleanNote, 'web-receipt', {
+      currencyCode: selectedCurrency.code,
+      currencyName: selectedCurrency.name,
+      currencySymbol: selectedCurrency.symbol,
+      originalAmount: roundUsdPrecision(parsedAmount),
+      exchangeRate: selectedCurrency.ratePerUsd,
+    });
     res.status(201).json({ deposit });
   });
 }

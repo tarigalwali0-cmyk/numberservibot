@@ -558,4 +558,183 @@ test('SQLite persistence preserves new user human verification state and delayed
   }
 });
 
+test('SQLite schema includes indexes and in-memory dual-layer optimizes high-frequency order lookups', () => {
+  const tmp = makeTempDbPath('order-indexing');
+  try {
+    const db1 = createDatabaseInstance(tmp.file);
 
+    // 1. Create test user and verify account_id indexing
+    const testUser = db1.getOrCreateUser(778899001, 'speed_user', 'مستخدم الفحص');
+    assert.ok(testUser);
+    const byAccount = db1.findUserByIdOrAccount(testUser.account_id);
+    assert.equal(byAccount?.telegram_id, testUser.telegram_id);
+
+    // Give balance for orders
+    db1.updateBalance(testUser.telegram_id, 100);
+
+    // 2. Create SMM orders
+    const smmOrder1 = db1.createOrder({
+      userId: testUser.telegram_id,
+      serviceId: 5,
+      targetLink: 'https://instagram.com/test1',
+      quantity: 1000,
+      cost: 0.8,
+      externalOrderId: 'JAP_EXT_9991',
+      apiTypeOverride: 'smm',
+      serviceNameOverride: 'متابعين إنستقرام',
+    });
+    assert.ok(smmOrder1);
+
+    const smmOrder2 = db1.createOrder({
+      userId: testUser.telegram_id,
+      serviceId: 5,
+      targetLink: 'https://instagram.com/test2',
+      quantity: 500,
+      cost: 0.4,
+      externalOrderId: 'JAP_EXT_9992',
+      apiTypeOverride: 'smm',
+      serviceNameOverride: 'متابعين إنستقرام',
+    });
+    assert.ok(smmOrder2);
+
+    // 3. Create SMS order
+    const smsOrder = db1.createOrder({
+      userId: testUser.telegram_id,
+      serviceId: 1,
+      targetLink: '+12025550199 (Act: ACT_HERO_771)',
+      quantity: 1,
+      cost: 0.5,
+      activationId: 'ACT_HERO_771',
+      phoneNumber: '+12025550199',
+      apiTypeOverride: 'sms',
+      serviceNameOverride: 'رقم واتساب أمريكي',
+    });
+    assert.ok(smsOrder);
+
+    // Test fast lookups
+    assert.equal(db1.getOrderByExternalId('JAP_EXT_9991')?.id, smmOrder1.id);
+    assert.equal(db1.getOrderByExternalId('JAP_EXT_9992')?.id, smmOrder2.id);
+    assert.equal(db1.getOrderByActivationId('ACT_HERO_771')?.id, smsOrder.id);
+
+    // Test active processing queries
+    const activeSms = db1.getActiveProcessingSmsOrders();
+    assert.equal(activeSms.some((o) => o.id === smsOrder.id), true);
+
+    const activeSmm = db1.getActiveProcessingSmmOrders(10);
+    assert.equal(activeSmm.some((o) => o.id === smmOrder1.id), true);
+    assert.equal(activeSmm.some((o) => o.id === smmOrder2.id), true);
+
+    // Test user orders (newest first)
+    const userOrders = db1.getUserOrders(testUser.telegram_id, 10);
+    assert.equal(userOrders.length, 3);
+    assert.equal(userOrders[0].id, smsOrder.id); // smsOrder was created last
+
+    // Test phone avoidance cache
+    const avoidPhones = db1.getAllAvoidPhones();
+    assert.equal(avoidPhones.has('12025550199'), true);
+
+    // 4. Update SMS order with phone replacement and check avoidance
+    db1.replaceSmsOrderNumber(smsOrder.id, 'ACT_HERO_772', '+12025550200', 'banned');
+    const updatedAvoidPhones = db1.getAllAvoidPhones();
+    assert.equal(updatedAvoidPhones.has('12025550199'), true);
+    assert.equal(updatedAvoidPhones.has('12025550200'), true);
+    assert.equal(db1.getOrderByActivationId('ACT_HERO_772')?.id, smsOrder.id);
+
+    // Complete SMS order and verify it leaves active processing list
+    db1.completeSmsOrder(smsOrder.id, '889922');
+    assert.equal(db1.getActiveProcessingSmsOrders().some((o) => o.id === smsOrder.id), false);
+
+    // Complete SMM order 1 and verify it leaves active processing list
+    db1.updateOrderSmmTracking(smmOrder1.id, {
+      mappedStatus: 'completed',
+      remains: '0',
+      delivered: 1000,
+      progressPct: 100,
+    });
+    assert.equal(db1.getActiveProcessingSmmOrders(10).some((o) => o.id === smmOrder1.id), false);
+    assert.equal(db1.getActiveProcessingSmmOrders(10).some((o) => o.id === smmOrder2.id), true);
+
+    // Save and close
+    db1.saveAllToDatabase();
+    db1.closePersistence();
+
+    // 5. Reopen fresh instance and check SQLite indexes directly and hydration
+    const db2 = createDatabaseInstance(tmp.file);
+    try {
+      const reloadedSmm2 = db2.getOrderByExternalId('JAP_EXT_9992');
+      assert.ok(reloadedSmm2);
+      assert.equal(reloadedSmm2.id, smmOrder2.id);
+
+      const reloadedSms = db2.getOrderByActivationId('ACT_HERO_772');
+      assert.ok(reloadedSms);
+      assert.equal(reloadedSms.id, smsOrder.id);
+      assert.equal(reloadedSms.status, 'completed');
+
+      const reloadedUserOrders = db2.getUserOrders(testUser.telegram_id, 10);
+      assert.equal(reloadedUserOrders.length, 3);
+      assert.equal(reloadedUserOrders[0].id, smsOrder.id);
+
+      // Verify SQLite table schema directly
+      const sqliteConn = (db2 as any).persistence?.sqlite;
+      if (sqliteConn) {
+        const pragmaTable = sqliteConn.prepare(`PRAGMA table_info('orders')`).all() as Array<{ name: string }>;
+        const colNames = pragmaTable.map((c) => c.name);
+        assert.ok(colNames.includes('user_id'), 'orders table must have user_id');
+        assert.ok(colNames.includes('status'), 'orders table must have status');
+        assert.ok(colNames.includes('api_type'), 'orders table must have api_type');
+        assert.ok(colNames.includes('external_order_id'), 'orders table must have external_order_id');
+        assert.ok(colNames.includes('activation_id'), 'orders table must have activation_id');
+
+        const pragmaIndexes = sqliteConn.prepare(`PRAGMA index_list('orders')`).all() as Array<{ name: string }>;
+        const indexNames = pragmaIndexes.map((i) => i.name);
+        assert.ok(indexNames.includes('idx_orders_user_id'), 'idx_orders_user_id index exists');
+        assert.ok(indexNames.includes('idx_orders_status_api'), 'idx_orders_status_api index exists');
+        assert.ok(indexNames.includes('idx_orders_external_id'), 'idx_orders_external_id index exists');
+      }
+    } finally {
+      db2.closePersistence();
+    }
+  } finally {
+    fs.rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});
+
+test('Startup automatically refreshes stale workspace JSON backup when SQLite snapshot is newer', () => {
+  const tmp = makeTempDbPath('sync-stale-backup');
+  const backupFile = path.join(tmp.dir, 'bot-workspace-snapshot.json');
+  try {
+    const db1 = createDatabaseInstance(tmp.file, backupFile);
+    const added = db1.addBotButton({
+      label: '🆕 زر محفوظ في قاعدة البيانات',
+      target_type: 'text',
+      target_value: 'محتوى محفوظ',
+      row_width: 'full',
+      is_active: true,
+    });
+    db1.closePersistence();
+
+    // Simulate stale workspace backup from an older timestamp without the newly added button
+    const staleBackup = JSON.parse(fs.readFileSync(backupFile, 'utf8')) as {
+      updatedAt: string;
+      botButtons: unknown[];
+    };
+    staleBackup.updatedAt = '2020-01-01T00:00:00.000Z';
+    staleBackup.botButtons = [];
+    fs.writeFileSync(backupFile, JSON.stringify(staleBackup, null, 2), 'utf8');
+
+    const db2 = createDatabaseInstance(tmp.file, backupFile);
+    try {
+      assert.equal(db2.getBotButtonById(added.id)?.label, '🆕 زر محفوظ في قاعدة البيانات');
+      const refreshedBackup = JSON.parse(fs.readFileSync(backupFile, 'utf8')) as {
+        updatedAt: string;
+        botButtons: Array<{ id: number; label: string }>;
+      };
+      assert.ok(refreshedBackup.updatedAt > '2020-01-01T00:00:00.000Z');
+      assert.ok(refreshedBackup.botButtons.some((b) => b.id === added.id));
+    } finally {
+      db2.closePersistence();
+    }
+  } finally {
+    fs.rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});

@@ -71,6 +71,53 @@ export function normalizeCurrencyCode(raw: string): string {
     .slice(0, 12);
 }
 
+export const MAX_USD_DECIMALS = 5;
+
+export function roundUsdPrecision(value: number, maxDecimals = MAX_USD_DECIMALS): number {
+  if (!Number.isFinite(value)) return 0;
+  const decimals = Math.min(8, Math.max(0, Math.trunc(maxDecimals)));
+  const factor = 10 ** decimals;
+  const sign = value >= 0 ? 1 : -1;
+  return Math.round((value + sign * Number.EPSILON) * factor) / factor;
+}
+
+export function formatUsdPrice(value: number, maxDecimals = MAX_USD_DECIMALS): string {
+  if (!Number.isFinite(value)) return '0.00';
+  const decimals = Math.min(8, Math.max(2, Math.trunc(maxDecimals)));
+  const rounded = roundUsdPrecision(value, decimals);
+  const safeVal = Object.is(rounded, -0) ? 0 : rounded;
+  return safeVal.toFixed(decimals).replace(/(\.\d{2,}?)0+$/, '$1');
+}
+
+export function formatCurrencyAmountNumeric(value: number, decimals = 2): string {
+  if (!Number.isFinite(value)) return '0.00';
+  const safeDecimals = Math.min(MAX_USD_DECIMALS, Math.max(0, Math.trunc(decimals)));
+  const rounded = roundUsdPrecision(value, MAX_USD_DECIMALS);
+  if (rounded === 0) return (0).toFixed(safeDecimals);
+  const fixedBase = roundUsdPrecision(value, safeDecimals);
+  if (fixedBase === 0 && rounded !== 0) {
+    return formatUsdPrice(value, MAX_USD_DECIMALS);
+  }
+  const str5 = formatUsdPrice(value, MAX_USD_DECIMALS);
+  if (safeDecimals === 2 && /\.\d{3,}$/.test(str5)) {
+    return str5;
+  }
+  return rounded.toFixed(safeDecimals);
+}
+
+export function parseLocalizedNumber(raw: string): number {
+  if (!raw) return Number.NaN;
+  const normalized = raw
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٫]/g, '.')
+    .replace(/[,٬]/g, '')
+    .trim();
+  const match = normalized.match(/[+-]?\d+(?:\.\d+)?/);
+  if (!match) return Number.NaN;
+  return Number.parseFloat(match[0]);
+}
+
 export function sanitizeCurrencyRecord(raw: Partial<CurrencyConfig>): CurrencyConfig | null {
   const code = normalizeCurrencyCode(String(raw.code ?? ''));
   const name = String(raw.name ?? '').trim();
@@ -87,7 +134,7 @@ export function sanitizeCurrencyRecord(raw: Partial<CurrencyConfig>): CurrencyCo
 
   const parsedDecimals = Number.parseInt(String(raw.decimals ?? 2), 10);
   const decimals =
-    Number.isFinite(parsedDecimals) && parsedDecimals >= 0 && parsedDecimals <= 4
+    Number.isFinite(parsedDecimals) && parsedDecimals >= 0 && parsedDecimals <= MAX_USD_DECIMALS
       ? parsedDecimals
       : 2;
 
@@ -194,7 +241,14 @@ export function convertUsdToCurrency(amountUsd: number, currency: CurrencyConfig
 
 export function formatCurrencyNumericValue(amountUsd: number, currency: CurrencyConfig): string {
   const converted = convertUsdToCurrency(amountUsd, currency);
-  const decimals = Math.min(4, Math.max(0, Math.round(currency.decimals ?? 2)));
+  const decimals = Math.min(MAX_USD_DECIMALS, Math.max(0, Math.round(currency.decimals ?? 2)));
+  if (currency.code === 'USD' && decimals === 2) {
+    return formatUsdPrice(converted, MAX_USD_DECIMALS);
+  }
+  const roundedAtDecimals = roundUsdPrecision(converted, decimals);
+  if (converted !== 0 && roundedAtDecimals === 0 && decimals < MAX_USD_DECIMALS) {
+    return formatUsdPrice(converted, MAX_USD_DECIMALS);
+  }
   return converted.toFixed(decimals);
 }
 
@@ -248,9 +302,10 @@ export function validateCurrencyInput(input: {
   }
 
   const parsedDecimals = Number.parseInt(String(input.decimals ?? 2), 10);
-  const decimals = Number.isFinite(parsedDecimals) && parsedDecimals >= 0 && parsedDecimals <= 4
-    ? parsedDecimals
-    : 2;
+  const decimals =
+    Number.isFinite(parsedDecimals) && parsedDecimals >= 0 && parsedDecimals <= MAX_USD_DECIMALS
+      ? parsedDecimals
+      : 2;
 
   const buttonLabel = String(input.buttonLabel ?? '').trim() || `${name} (${symbol})`;
   if (buttonLabel.length > 64) {

@@ -11,6 +11,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
+import { formatUsdPrice } from '../../shared/currencies';
 import { computeSmmTrackingSummary } from '../../shared/smmTracking';
 import type { OrderRecord, ServiceApiType } from '../types';
 import type { NotifyFn } from '../utils/toastQueue';
@@ -226,7 +227,7 @@ export default function TransactionHistoryTable({
               <span>
                 صافي القيمة:{' '}
                 <strong className="font-mono tabular-nums text-emerald-400">
-                  ${summary.totalRevenue.toFixed(2)}
+                  ${formatUsdPrice(summary.totalRevenue)}
                 </strong>
               </span>
               <span aria-hidden="true">·</span>
@@ -555,7 +556,7 @@ export default function TransactionHistoryTable({
                         )}
                       </td>
                       <td className="px-4 py-3 font-mono tabular-nums font-bold text-emerald-400">
-                        ${order.cost.toFixed(2)}
+                        ${formatUsdPrice(order.cost)}
                       </td>
                       <td className="px-4 py-3">
                         <span

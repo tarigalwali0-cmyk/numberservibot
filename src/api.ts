@@ -215,9 +215,8 @@ export const api = {
     methodKey: string;
     amount: number;
     receiptNote: string;
-    currencyCode?: string;
   }) =>
-    request<{ deposit: { id: number; amount: number; currency_code?: string; original_amount?: number; currency_symbol?: string } }>('/api/deposits', {
+    request<{ deposit: { id: number } }>('/api/deposits', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

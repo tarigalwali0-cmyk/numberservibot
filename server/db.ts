@@ -53,7 +53,6 @@ import {
   normalizeCurrencyCode,
   parseCurrenciesJson,
   resolveCurrencyFromList,
-  roundUsdPrecision,
   validateCurrencyInput,
   type CurrencyConfig,
 } from '../shared/currencies.ts';
@@ -118,11 +117,6 @@ export interface DepositRecord {
   account_id?: number;
   method: string;
   amount: number;
-  currency_code?: string;
-  currency_name?: string;
-  currency_symbol?: string;
-  original_amount?: number;
-  exchange_rate?: number;
   receipt_note: string;
   receipt_file_id: string;
   status: 'pending' | 'approved' | 'rejected';
@@ -965,7 +959,7 @@ class InMemoryDatabase {
       const reward = this.getReferralReward();
       const refUser = this.users.get(validReferrer);
       if (refUser) {
-        refUser.balance = roundUsdPrecision(refUser.balance + reward);
+        refUser.balance = Number((refUser.balance + reward).toFixed(2));
       }
       user.referral_rewarded = true;
     }
@@ -982,7 +976,7 @@ class InMemoryDatabase {
       const reward = this.getReferralReward();
       const refUser = this.users.get(user.referred_by);
       if (refUser) {
-        refUser.balance = roundUsdPrecision(refUser.balance + reward);
+        refUser.balance = Number((refUser.balance + reward).toFixed(2));
       }
       user.referral_rewarded = true;
     }
@@ -1012,7 +1006,7 @@ class InMemoryDatabase {
   updateBalance(identifier: number, delta: number): UserRecord | null {
     const user = this.findUserByIdOrAccount(identifier);
     if (!user) return null;
-    const nextBalance = roundUsdPrecision(user.balance + delta);
+    const nextBalance = Number((user.balance + delta).toFixed(2));
     if (nextBalance < 0) return null;
     user.balance = nextBalance;
     this.persist();
@@ -1029,7 +1023,7 @@ class InMemoryDatabase {
 
   getReferralReward(): number {
     const raw = Number.parseFloat(this.getSetting('referral_reward', String(REFERRAL_REWARD)));
-    return Number.isFinite(raw) && raw >= 0 ? roundUsdPrecision(raw) : REFERRAL_REWARD;
+    return Number.isFinite(raw) && raw >= 0 ? raw : REFERRAL_REWARD;
   }
 
   getReferralStats(telegramId: number): { count: number; earnings: number } {
@@ -1037,7 +1031,7 @@ class InMemoryDatabase {
     for (const user of this.users.values()) {
       if (user.referred_by === telegramId) count += 1;
     }
-    const earnings = roundUsdPrecision(count * this.getReferralReward());
+    const earnings = Number((count * this.getReferralReward()).toFixed(2));
     return { count, earnings };
   }
 
@@ -1209,7 +1203,7 @@ class InMemoryDatabase {
       name: name.trim(),
       description: description.trim() || 'تنفيذ تلقائي وسريع',
       reply_message: replyMessage?.trim() || null,
-      price: roundUsdPrecision(price),
+      price: Number(price.toFixed(2)),
       min_amount: minAmount,
       max_amount: maxAmount,
       api_type: apiType,
@@ -1224,7 +1218,7 @@ class InMemoryDatabase {
   updateServicePrice(serviceId: number, newPrice: number): ServiceRecord | null {
     const svc = this.services.get(serviceId);
     if (!svc) return null;
-    svc.price = roundUsdPrecision(newPrice);
+    svc.price = Number(newPrice.toFixed(2));
     this.persist();
     return svc;
   }
@@ -1261,7 +1255,7 @@ class InMemoryDatabase {
       svc.reply_message = updates.reply_message?.trim() || null;
     }
     if (updates.price !== undefined && Number.isFinite(updates.price) && updates.price >= 0) {
-      svc.price = roundUsdPrecision(updates.price);
+      svc.price = Number(updates.price.toFixed(2));
     }
     if (updates.is_active !== undefined) {
       svc.is_active = Boolean(updates.is_active);
@@ -1310,14 +1304,7 @@ class InMemoryDatabase {
     method: string,
     amount: number,
     receiptNote: string,
-    receiptFileId = 'web-receipt',
-    currencyMeta?: {
-      currencyCode?: string;
-      currencyName?: string;
-      currencySymbol?: string;
-      originalAmount?: number;
-      exchangeRate?: number;
-    }
+    receiptFileId = 'web-receipt'
   ): DepositRecord {
     const id = this.nextDepositId++;
     const user = this.users.get(userId);
@@ -1327,16 +1314,7 @@ class InMemoryDatabase {
       user_name: user?.first_name ?? `User ${userId}`,
       account_id: user?.account_id ?? userId,
       method,
-      amount: roundUsdPrecision(amount),
-      ...(currencyMeta?.currencyCode ? { currency_code: currencyMeta.currencyCode } : {}),
-      ...(currencyMeta?.currencyName ? { currency_name: currencyMeta.currencyName } : {}),
-      ...(currencyMeta?.currencySymbol ? { currency_symbol: currencyMeta.currencySymbol } : {}),
-      ...(currencyMeta?.originalAmount !== undefined && Number.isFinite(currencyMeta.originalAmount)
-        ? { original_amount: roundUsdPrecision(currencyMeta.originalAmount) }
-        : {}),
-      ...(currencyMeta?.exchangeRate !== undefined && Number.isFinite(currencyMeta.exchangeRate)
-        ? { exchange_rate: currencyMeta.exchangeRate }
-        : {}),
+      amount: Number(amount.toFixed(2)),
       receipt_note: receiptNote.trim(),
       receipt_file_id: receiptFileId,
       status: 'pending',
@@ -1363,7 +1341,7 @@ class InMemoryDatabase {
     dep.status = 'approved';
     const user = this.users.get(dep.user_id);
     if (user) {
-      user.balance = roundUsdPrecision(user.balance + dep.amount);
+      user.balance = Number((user.balance + dep.amount).toFixed(2));
     }
     this.persist();
     return dep;
@@ -1411,7 +1389,7 @@ class InMemoryDatabase {
       if (patch.customPrice === null || !Number.isFinite(patch.customPrice) || patch.customPrice < 0) {
         delete existing.customPrice;
       } else {
-        existing.customPrice = roundUsdPrecision(patch.customPrice);
+        existing.customPrice = Number(patch.customPrice.toFixed(4));
       }
     }
     if (patch.isDisabled !== undefined) {
@@ -1454,7 +1432,7 @@ class InMemoryDatabase {
       return null;
     }
 
-    user.balance = roundUsdPrecision(user.balance - params.cost);
+    user.balance = Number((user.balance - params.cost).toFixed(2));
     const id = this.nextOrderId++;
     const order: OrderRecord = {
       id,
@@ -1466,7 +1444,7 @@ class InMemoryDatabase {
       api_type: resolvedApiType,
       target_link: params.targetLink,
       quantity: params.quantity,
-      cost: roundUsdPrecision(params.cost),
+      cost: Number(params.cost.toFixed(2)),
       status: 'processing',
       activation_id: params.activationId ?? null,
       phone_number: params.phoneNumber ?? null,
@@ -1719,7 +1697,7 @@ class InMemoryDatabase {
     }
     const user = this.users.get(order.user_id);
     if (user) {
-      user.balance = roundUsdPrecision(user.balance + order.cost);
+      user.balance = Number((user.balance + order.cost).toFixed(2));
     }
     this.indexOrder(order, true);
     this.persist();
@@ -1748,10 +1726,10 @@ class InMemoryDatabase {
     return {
       total_users: this.users.size,
       total_orders: this.orders.size,
-      orders_volume: roundUsdPrecision(ordersVolume),
+      orders_volume: Number(ordersVolume.toFixed(2)),
       approved_deposits: approvedDeposits,
       pending_deposits: pendingDeposits,
-      deposits_volume: roundUsdPrecision(depositsVolume),
+      deposits_volume: Number(depositsVolume.toFixed(2)),
     };
   }
 

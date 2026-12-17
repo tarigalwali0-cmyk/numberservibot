@@ -85,11 +85,11 @@ export default function BackupManagerSection({ onRefreshParent, onNotify }: Prop
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 animate-in fade-in zoom-in-95 duration-300">
       {/* Header Banner */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-xl">
         <div className="flex items-center gap-3">
-          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-amber-400/10 text-amber-400">
+          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-amber-400/10 text-amber-400 animate-pulse">
             <Database className="h-6 w-6" />
           </div>
           <div>
@@ -103,7 +103,7 @@ export default function BackupManagerSection({ onRefreshParent, onNotify }: Prop
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* Export Card */}
-        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4 shadow-xl flex flex-col justify-between">
+        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4 shadow-xl flex flex-col justify-between transition-all hover:border-amber-500/50">
           <div className="space-y-3">
             <div className="flex items-center gap-2 text-emerald-400">
               <Download className="h-5 w-5" />
@@ -117,7 +117,7 @@ export default function BackupManagerSection({ onRefreshParent, onNotify }: Prop
             type="button"
             onClick={handleExport}
             disabled={isExporting}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-xs font-bold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-xs font-bold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50 shadow-lg shadow-emerald-500/20"
           >
             <Download className="h-4 w-4" />
             {isExporting ? 'جاري التصدير...' : 'تصدير وتنزيل ملف النسخة الاحتياطية (JSON)'}
@@ -125,7 +125,7 @@ export default function BackupManagerSection({ onRefreshParent, onNotify }: Prop
         </div>
 
         {/* Import Card */}
-        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4 shadow-xl flex flex-col justify-between">
+        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4 shadow-xl flex flex-col justify-between transition-all hover:border-amber-500/50">
           <div className="space-y-3">
             <div className="flex items-center gap-2 text-amber-400">
               <Upload className="h-5 w-5" />
@@ -156,7 +156,7 @@ export default function BackupManagerSection({ onRefreshParent, onNotify }: Prop
             type="button"
             onClick={handleImport}
             disabled={isImporting || !importText.trim()}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-400 px-4 py-3 text-xs font-bold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-amber-400 px-4 py-3 text-xs font-bold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50 shadow-lg shadow-amber-400/20"
           >
             <Upload className="h-4 w-4" />
             {isImporting ? 'جاري الاستعادة...' : 'استعادة وتطبيق النسخة الاحتياطية'}

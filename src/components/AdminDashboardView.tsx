@@ -29,7 +29,6 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { formatUsdPrice } from '../../shared/currencies';
 import { api } from '../api';
 import type { AdminOverviewData, ServiceApiType, WebhookAuditRecord } from '../types';
 import { REPLY_TEMPLATE_VARIABLES } from '../utils/botStructureStudio';
@@ -247,7 +246,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
       setPaymentDrafts(pmMap);
       const pDrafts: Record<number, string> = {};
       for (const s of data.services) {
-        pDrafts[s.id] = formatUsdPrice(s.price);
+        pDrafts[s.id] = s.price.toFixed(2);
       }
       setPriceDrafts(pDrafts);
     } catch (err) {
@@ -479,7 +478,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
               <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
                 <div className="text-xs text-slate-400">حجم المبيعات</div>
                 <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-emerald-400">
-                  ${formatUsdPrice(overview.stats.orders_volume)}
+                  ${overview.stats.orders_volume.toFixed(2)}
                 </div>
                 <div className="mt-1 text-[11px] text-slate-500">
                   من إجمالي {overview.stats.total_orders} طلب
@@ -488,7 +487,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
               <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
                 <div className="text-xs text-slate-400">الإيداعات المقبولة</div>
                 <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-sky-400">
-                  ${formatUsdPrice(overview.stats.deposits_volume)}
+                  ${overview.stats.deposits_volume.toFixed(2)}
                 </div>
                 <div className="mt-1 text-[11px] text-slate-500">
                   شحنات قيد المراجعة: {overview.stats.pending_deposits}
@@ -716,25 +715,14 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                     className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-950 p-4 sm:flex-row sm:items-center sm:justify-between"
                   >
                     <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <div className="flex items-center gap-2 text-sm">
                         <span className="font-mono text-xs text-slate-400">#{dep.id}</span>
                         <span className="font-bold text-white">
                           {dep.user_name} (ID: #{dep.account_id})
                         </span>
                         <span className="font-mono font-bold tabular-nums text-emerald-400">
-                          ${formatUsdPrice(dep.amount)}
+                          ${dep.amount.toFixed(2)}
                         </span>
-                        {dep.original_amount !== undefined &&
-                          dep.currency_code &&
-                          dep.currency_code !== 'USD' && (
-                            <span className="rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-semibold text-sky-300">
-                              {dep.original_amount} {dep.currency_symbol || dep.currency_code}
-                              {dep.currency_name ? ` (${dep.currency_name})` : ''}
-                              {dep.exchange_rate
-                                ? ` • $1 = ${dep.exchange_rate} ${dep.currency_symbol || dep.currency_code}`
-                                : ''}
-                            </span>
-                          )}
                       </div>
                       <div className="text-xs text-slate-300">
                         {dep.method} — {dep.receipt_note}
@@ -750,7 +738,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                                 await api.approveDeposit(dep.id);
                                 await syncAll();
                                 onNotify(
-                                  `تم قبول طلب الشحن #${dep.id} وإيداع $${formatUsdPrice(dep.amount)}.`
+                                  `تم قبول طلب الشحن #${dep.id} وإيداع $${dep.amount.toFixed(2)}.`
                                 );
                               } catch (err) {
                                 onNotify(
@@ -1049,17 +1037,10 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              setConfirmModal({
-                                isOpen: true,
-                                title: 'تأكيد حذف القسم',
-                                message: `هل أنت متأكد من رغبتك في حذف القسم "${c.name}"؟ سيتم إزالة القسم وتنظيف الأزرار المرتبطة به نهائياً.`,
-                                onConfirm: async () => {
-                                  await api.deleteCategory(c.id);
-                                  await syncAll();
-                                  onNotify('تم حذف القسم وتنظيف الأزرار المرتبطة به.');
-                                },
-                              });
+                            onClick={async () => {
+                              await api.deleteCategory(c.id);
+                              await syncAll();
+                              onNotify('تم حذف القسم وتنظيف الأزرار المرتبطة به.');
                             }}
                             className="rounded-lg p-1.5 text-rose-400 hover:bg-rose-500/15"
                             title="حذف نهائي"
@@ -1279,8 +1260,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                 <div className="grid grid-cols-3 gap-2">
                   <input
                     type="number"
-                    step="0.00001"
-                    min="0"
+                    step="0.01"
                     required
                     placeholder="السعر $"
                     value={svcPrice}
@@ -1464,13 +1444,12 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                           </button>
                           <input
                             type="number"
-                            step="0.00001"
-                            min="0"
-                            value={priceDrafts[s.id] ?? formatUsdPrice(s.price)}
+                            step="0.01"
+                            value={priceDrafts[s.id] ?? s.price.toFixed(2)}
                             onChange={(e) =>
                               setPriceDrafts((prev) => ({ ...prev, [s.id]: e.target.value }))
                             }
-                            className="w-28 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs tabular-nums text-white"
+                            className="w-24 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs tabular-nums text-white"
                           />
                           <button
                             type="button"
@@ -1478,7 +1457,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                               const val = Number.parseFloat(priceDrafts[s.id] ?? String(s.price));
                               await api.updateServicePrice(s.id, val);
                               await syncAll();
-                              onNotify(`تم تحديث سعر الخدمة إلى $${formatUsdPrice(val)}.`);
+                              onNotify(`تم تحديث سعر الخدمة إلى $${val.toFixed(2)}.`);
                             }}
                             className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-sky-400 whitespace-nowrap"
                           >
@@ -1486,17 +1465,10 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              setConfirmModal({
-                                isOpen: true,
-                                title: 'تأكيد حذف الخدمة',
-                                message: `هل أنت متأكد من رغبتك في حذف الخدمة "${s.name}"؟ لن يمكن التراجع عن هذا الإجراء وسيتم إيقاف الأزرار الموجهة لها.`,
-                                onConfirm: async () => {
-                                  await api.deleteService(s.id);
-                                  await syncAll();
-                                  onNotify('تم حذف الخدمة وتنظيف الأزرار المرتبطة بها.');
-                                },
-                              });
+                            onClick={async () => {
+                              await api.deleteService(s.id);
+                              await syncAll();
+                              onNotify('تم حذف الخدمة وتنظيف الأزرار المرتبطة بها.');
                             }}
                             className="rounded-lg p-1.5 text-rose-400 hover:bg-rose-500/15"
                           >
@@ -1659,7 +1631,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                       );
                       await syncAll();
                       onNotify(
-                        `تم تحديث رصيد ${res.user.first_name} (#${res.user.account_id}) إلى $${formatUsdPrice(res.user.balance)}.`
+                        `تم تحديث رصيد ${res.user.first_name} (#${res.user.account_id}) إلى $${res.user.balance.toFixed(2)}.`
                       );
                     } catch (err) {
                       onNotify(err instanceof Error ? err.message : 'تعذر تعديل الرصيد.', 'error');
@@ -1677,7 +1649,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                   />
                   <input
                     type="number"
-                    step="0.00001"
+                    step="0.01"
                     required
                     placeholder="المبلغ (+ أو -)"
                     value={balDelta}
@@ -1723,7 +1695,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                     <div className="text-xs text-slate-400">
                       @{u.username} • الرصيد:{' '}
                       <span className="font-mono font-bold tabular-nums text-emerald-400">
-                        ${formatUsdPrice(u.balance)}
+                        ${u.balance.toFixed(2)}
                       </span>
                     </div>
                   </div>
@@ -1872,8 +1844,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                 </label>
                 <input
                   type="number"
-                  step="0.00001"
-                  min="0"
+                  step="0.01"
                   value={settingsDraft.referral_reward ?? '0.05'}
                   onChange={(e) =>
                     setSettingsDraft((prev) => ({ ...prev, referral_reward: e.target.value }))
@@ -2108,17 +2079,10 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                     </div>
                     <button
                       type="button"
-                      onClick={() => {
-                        setConfirmModal({
-                          isOpen: true,
-                          title: 'تأكيد إزالة القناة',
-                          message: `هل أنت متأكد من إزالة قناة الاشتراك الإجباري "${ch.title}"؟`,
-                          onConfirm: async () => {
-                            await api.deleteChannel(ch.id);
-                            await syncAll();
-                            onNotify('تمت إزالة القناة.');
-                          },
-                        });
+                      onClick={async () => {
+                        await api.deleteChannel(ch.id);
+                        await syncAll();
+                        onNotify('تمت إزالة القناة.');
                       }}
                       className="rounded-lg p-1.5 text-rose-400 hover:bg-rose-500/15"
                     >

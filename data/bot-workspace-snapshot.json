@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-14T23:32:32.658Z",
+  "updatedAt": "2026-12-17T00:45:39.235Z",
   "botButtonsClearedIntentionally": false,
   "botButtons": [
     {
@@ -1045,12 +1045,16 @@
     [
       "currencies_json",
       "[{\"code\":\"USD\",\"name\":\"دولار أمريكي ($)\",\"symbol\":\"$\",\"buttonLabel\":\"دولار أمريكي ($)\",\"ratePerUsd\":1,\"decimals\":2,\"symbolPosition\":\"prefix\",\"isActive\":true,\"isDefault\":true},{\"code\":\"SAR\",\"name\":\"ريال سعودي 🇸🇦\",\"symbol\":\"ريال 🇸🇦\",\"buttonLabel\":\"ريال سعودي 🇸🇦 (ريال 🇸🇦)\",\"ratePerUsd\":3.75,\"decimals\":2,\"symbolPosition\":\"suffix\",\"isActive\":true,\"isDefault\":false},{\"code\":\"YER_N\",\"name\":\"ريال يمني شمال 🇾🇪\",\"symbol\":\"ريال 🇾🇪\",\"buttonLabel\":\"ريال يمني شمال 🇾🇪 (ريال 🇾🇪)\",\"ratePerUsd\":535,\"decimals\":2,\"symbolPosition\":\"suffix\",\"isActive\":true,\"isDefault\":false},{\"code\":\"YER_S\",\"name\":\"ريال يمني جنوب 🇾🇪\",\"symbol\":\"ريال.ج\",\"buttonLabel\":\"ريال يمني جنوب 🇾🇪 (ريال.ج)\",\"ratePerUsd\":1620,\"decimals\":2,\"symbolPosition\":\"suffix\",\"isActive\":true,\"isDefault\":false}]"
+    ],
+    [
+      "human_verification_enabled",
+      "1"
     ]
   ],
   "counters": {
-    "nextCategoryId": 11,
-    "nextServiceId": 30,
-    "nextBotButtonId": 18,
+    "nextCategoryId": 14,
+    "nextServiceId": 31,
+    "nextBotButtonId": 56,
     "nextBotCommandId": 14,
     "nextChannelId": 2
   }

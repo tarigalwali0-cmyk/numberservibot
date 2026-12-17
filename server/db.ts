@@ -53,6 +53,7 @@ import {
   normalizeCurrencyCode,
   parseCurrenciesJson,
   resolveCurrencyFromList,
+  roundUsdPrecision,
   validateCurrencyInput,
   type CurrencyConfig,
 } from '../shared/currencies.ts';
@@ -117,6 +118,11 @@ export interface DepositRecord {
   account_id?: number;
   method: string;
   amount: number;
+  currency_code?: string;
+  currency_name?: string;
+  currency_symbol?: string;
+  original_amount?: number;
+  exchange_rate?: number;
   receipt_note: string;
   receipt_file_id: string;
   status: 'pending' | 'approved' | 'rejected';
@@ -1304,7 +1310,14 @@ class InMemoryDatabase {
     method: string,
     amount: number,
     receiptNote: string,
-    receiptFileId = 'web-receipt'
+    receiptFileId = 'web-receipt',
+    currencyMeta?: {
+      currencyCode?: string;
+      currencyName?: string;
+      currencySymbol?: string;
+      originalAmount?: number;
+      exchangeRate?: number;
+    }
   ): DepositRecord {
     const id = this.nextDepositId++;
     const user = this.users.get(userId);
@@ -1314,7 +1327,16 @@ class InMemoryDatabase {
       user_name: user?.first_name ?? `User ${userId}`,
       account_id: user?.account_id ?? userId,
       method,
-      amount: Number(amount.toFixed(2)),
+      amount: roundUsdPrecision(amount),
+      ...(currencyMeta?.currencyCode ? { currency_code: currencyMeta.currencyCode } : {}),
+      ...(currencyMeta?.currencyName ? { currency_name: currencyMeta.currencyName } : {}),
+      ...(currencyMeta?.currencySymbol ? { currency_symbol: currencyMeta.currencySymbol } : {}),
+      ...(currencyMeta?.originalAmount !== undefined && Number.isFinite(currencyMeta.originalAmount)
+        ? { original_amount: roundUsdPrecision(currencyMeta.originalAmount) }
+        : {}),
+      ...(currencyMeta?.exchangeRate !== undefined && Number.isFinite(currencyMeta.exchangeRate)
+        ? { exchange_rate: currencyMeta.exchangeRate }
+        : {}),
       receipt_note: receiptNote.trim(),
       receipt_file_id: receiptFileId,
       status: 'pending',

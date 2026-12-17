@@ -2184,6 +2184,7 @@ function WebhookAuditSection({ onNotify }: { onNotify: NotifyFn }) {
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<'all' | 'valid' | 'invalid'>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
   const loadLogs = async () => {
     setLoading(true);
@@ -2207,8 +2208,12 @@ function WebhookAuditSection({ onNotify }: { onNotify: NotifyFn }) {
     return () => clearInterval(timer);
   }, []);
 
-  const handleClear = async () => {
-    if (!window.confirm('هل أنت متأكد من مسح جميع سجلات الويب هوك؟')) return;
+  const handleClear = () => {
+    setConfirmClearOpen(true);
+  };
+
+  const confirmClearLogs = async () => {
+    setConfirmClearOpen(false);
     try {
       await api.clearWebhookAuditLogs();
       setLogs([]);
@@ -2392,6 +2397,17 @@ function WebhookAuditSection({ onNotify }: { onNotify: NotifyFn }) {
           </div>
         )}
       </div>
+
+      <ConfirmModal
+        isOpen={confirmClearOpen}
+        title="مسح سجلات الويب هوك"
+        message="هل أنت متأكد من مسح جميع سجلات الويب هوك؟"
+        confirmText="تأكيد المسح"
+        cancelText="إلغاء"
+        isDangerous
+        onConfirm={confirmClearLogs}
+        onCancel={() => setConfirmClearOpen(false)}
+      />
     </div>
   );
 }

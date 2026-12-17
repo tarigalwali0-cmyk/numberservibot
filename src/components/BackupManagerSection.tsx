@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Download, Upload, Database, FileText } from 'lucide-react';
 import { api } from '../api';
 import type { NotifyFn } from '../utils/toastQueue';
+import ConfirmModal from './ConfirmModal';
 
 interface Props {
   onRefreshParent: () => Promise<void>;
@@ -13,18 +14,21 @@ export default function BackupManagerSection({ onRefreshParent, onNotify }: Prop
   const [isExporting, setIsExporting] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const [fileName, setFileName] = useState<string | null>(null);
+  const [pendingBackup, setPendingBackup] = useState<Record<string, unknown> | null>(null);
 
   const handleExport = async () => {
     try {
       setIsExporting(true);
       const backup = await api.exportBackup();
-      const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(backup, null, 2));
+      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json;charset=utf-8' });
+      const blobUrl = URL.createObjectURL(blob);
       const downloadAnchor = document.createElement('a');
-      downloadAnchor.setAttribute('href', dataStr);
+      downloadAnchor.setAttribute('href', blobUrl);
       downloadAnchor.setAttribute('download', `bot-workspace-backup-${new Date().toISOString().slice(0, 10)}.json`);
       document.body.appendChild(downloadAnchor);
       downloadAnchor.click();
       downloadAnchor.remove();
+      URL.revokeObjectURL(blobUrl);
       onNotify('تم تصدير وتنزيل النسخة الاحتياطية بنجاح.', 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'فشل تصدير النسخة الاحتياطية.', 'error');
@@ -47,14 +51,14 @@ export default function BackupManagerSection({ onRefreshParent, onNotify }: Prop
     reader.readAsText(file);
   };
 
-  const handleImport = async () => {
+  const handleImport = () => {
     if (!importText.trim()) {
       onNotify('يرجى اختيار ملف النسخة الاحتياطية أو لصق بيانات JSON أولاً.', 'error');
       return;
     }
-    let parsed: any;
+    let parsed: Record<string, unknown> | null = null;
     try {
-      parsed = JSON.parse(importText);
+      parsed = JSON.parse(importText) as Record<string, unknown>;
     } catch {
       onNotify('ملف JSON غير صالح أو تالف. يرجى التحقق من الصيغة.', 'error');
       return;
@@ -65,14 +69,17 @@ export default function BackupManagerSection({ onRefreshParent, onNotify }: Prop
       return;
     }
 
-    const confirmed = window.confirm(
-      'تحذير: استعادة النسخة الاحتياطية ستؤدي إلى تحديث أزرار البوت، الأقسام، الخدمات، وأوامر التحكم لتطابق الملف المرفق. هل أنت متأكد من المتابعة؟'
-    );
-    if (!confirmed) return;
+    setPendingBackup(parsed);
+  };
+
+  const confirmImportBackup = async () => {
+    if (!pendingBackup) return;
+    const backupPayload = pendingBackup;
+    setPendingBackup(null);
 
     try {
       setIsImporting(true);
-      const res = await api.importBackup(parsed);
+      const res = await api.importBackup(backupPayload);
       onNotify(res.message || 'تمت استعادة النسخة الاحتياطية بنجاح.', 'success');
       setImportText('');
       setFileName(null);
@@ -163,6 +170,17 @@ export default function BackupManagerSection({ onRefreshParent, onNotify }: Prop
           </button>
         </div>
       </div>
+
+      <ConfirmModal
+        isOpen={pendingBackup !== null}
+        title="تأكيد استعادة النسخة الاحتياطية"
+        message="تحذير: استعادة النسخة الاحتياطية ستؤدي إلى تحديث أزرار البوت، الأقسام، الخدمات، وأوامر التحكم لتطابق الملف المرفق. هل أنت متأكد من المتابعة؟"
+        confirmText="تأكيد الاستعادة"
+        cancelText="إلغاء"
+        isDangerous={false}
+        onConfirm={confirmImportBackup}
+        onCancel={() => setPendingBackup(null)}
+      />
     </div>
   );
 }

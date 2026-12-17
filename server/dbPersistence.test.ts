@@ -738,3 +738,69 @@ test('Startup automatically refreshes stale workspace JSON backup when SQLite sn
     fs.rmSync(tmp.dir, { recursive: true, force: true });
   }
 });
+
+test('Startup upgrades stale SQLite container DB when workspace JSON backup is newer and recovers if DB is wiped', () => {
+  const tmp = makeTempDbPath('upgrade-from-newer-backup');
+  const backupFile = path.join(tmp.dir, 'bot-workspace-snapshot.json');
+  try {
+    // 1. Initialize old container DB state with a user, an old button, and one service
+    const dbOld = createDatabaseInstance(tmp.file, backupFile);
+    dbOld.getOrCreateUser(99887766, 'upgrade_tester', 'Tester');
+    const oldButton = dbOld.addBotButton({
+      label: 'زر قديم من حاوية سابقة',
+      target_type: 'text',
+      target_value: 'قديم',
+      row_width: 'full',
+      is_active: true,
+    });
+    const oldBackupSnapshot = JSON.parse(fs.readFileSync(backupFile, 'utf8')) as {
+      updatedAt: string;
+      botButtons: Array<{ id: number; label: string }>;
+      services: unknown[];
+      counters: { nextBotButtonId: number; nextServiceId: number };
+    };
+    dbOld.closePersistence();
+
+    // 2. Make SQLite look older (T1) while workspace snapshot has newer updates (T2 > T1)
+    const newerBackup = structuredClone(oldBackupSnapshot);
+    newerBackup.updatedAt = '2099-01-01T00:00:00.000Z';
+    const maxBtnId = Math.max(oldButton.id + 5, 50);
+    newerBackup.botButtons.push({
+      id: maxBtnId,
+      label: '🆕 زر حديث محفوظ في اللقطة',
+      target_type: 'text',
+      target_value: 'محدث',
+      reply_message: 'رد محدث',
+      parent_button_id: null,
+      row_width: 'full',
+      sort_order: 99,
+      is_active: true,
+      is_system: false,
+      created_at: '2099-01-01T00:00:00.000Z',
+    } as never);
+    newerBackup.counters.nextBotButtonId = maxBtnId + 1;
+    fs.writeFileSync(backupFile, JSON.stringify(newerBackup, null, 2), 'utf8');
+
+    // 3. Reopen: stale SQLite must upgrade from newer workspace snapshot AND keep SQLite users
+    const dbUpgraded = createDatabaseInstance(tmp.file, backupFile);
+    try {
+      assert.equal(dbUpgraded.getBotButtonById(maxBtnId)?.label, '🆕 زر حديث محفوظ في اللقطة');
+      assert.ok(dbUpgraded.getUser(99887766), 'Existing SQLite users must be preserved on upgrade');
+    } finally {
+      dbUpgraded.closePersistence();
+    }
+
+    // 4. Simulate container rebuild wiping only the .db file while workspace snapshot remains
+    fs.rmSync(tmp.file, { force: true });
+    const dbRebuilt = createDatabaseInstance(tmp.file, backupFile);
+    try {
+      assert.equal(dbRebuilt.getBotButtonById(maxBtnId)?.label, '🆕 زر حديث محفوظ في اللقطة');
+      assert.ok(fs.existsSync(tmp.file), 'SQLite DB must be recreated cleanly from workspace snapshot');
+    } finally {
+      dbRebuilt.closePersistence();
+    }
+  } finally {
+    fs.rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});
+

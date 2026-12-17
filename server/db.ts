@@ -272,15 +272,35 @@ class InMemoryDatabase {
     const workspaceBackup = this.persistence.loadWorkspaceBackup();
     if (snapshot) {
       this.hydrateFromSnapshot(snapshot);
-      if (
-        this.botButtons.size === 0 &&
-        !this.botButtonsClearedIntentionally &&
+      const parseIsoMs = (iso?: string | null): number => {
+        if (!iso) return 0;
+        const ms = Date.parse(iso);
+        return Number.isFinite(ms) ? ms : 0;
+      };
+      const snapshotMs = parseIsoMs(snapshot.lastSavedAt);
+      const backupMs = parseIsoMs(workspaceBackup?.updatedAt);
+      const backupIsNewerThanDb = Boolean(
         workspaceBackup &&
-        (workspaceBackup.botButtons.length > 0 || workspaceBackup.botButtonsClearedIntentionally)
+          (backupMs > 0 && snapshotMs > 0
+            ? backupMs > snapshotMs
+            : workspaceBackup.updatedAt > snapshot.lastSavedAt)
+      );
+      const dbIsNewerThanBackup = Boolean(
+        !workspaceBackup ||
+          (snapshotMs > 0 && backupMs > 0
+            ? snapshotMs > backupMs
+            : snapshot.lastSavedAt > workspaceBackup.updatedAt)
+      );
+
+      if (
+        workspaceBackup &&
+        (workspaceBackup.botButtons.length > 0 || workspaceBackup.botButtonsClearedIntentionally) &&
+        ((this.botButtons.size === 0 && !this.botButtonsClearedIntentionally) ||
+          backupIsNewerThanDb)
       ) {
         this.applyWorkspaceBackup(workspaceBackup);
         this.persist();
-      } else if (!workspaceBackup || snapshot.lastSavedAt > workspaceBackup.updatedAt) {
+      } else if (dbIsNewerThanBackup) {
         this.persistence.saveWorkspaceBackup(this.buildSnapshot(), snapshot.lastSavedAt);
       }
     } else {
@@ -367,32 +387,42 @@ class InMemoryDatabase {
   }
 
   private applyWorkspaceBackup(backup: WorkspaceConfigBackup): void {
-    if (backup.categories.length > 0) {
-      this.categories = new Map(backup.categories.map((c) => [c.id, c]));
+    const categories = Array.isArray(backup.categories) ? backup.categories : [];
+    const services = Array.isArray(backup.services) ? backup.services : [];
+    const botButtons = Array.isArray(backup.botButtons) ? backup.botButtons : [];
+    const botCommands = Array.isArray(backup.botCommands) ? backup.botCommands : [];
+    const providerOverrides = Array.isArray(backup.providerOverrides)
+      ? backup.providerOverrides
+      : [];
+    const requiredChannels = Array.isArray(backup.requiredChannels) ? backup.requiredChannels : [];
+    const settings = Array.isArray(backup.settings) ? backup.settings : [];
+
+    if (categories.length > 0) {
+      this.categories = new Map(categories.map((c) => [c.id, c]));
     }
-    if (backup.services.length > 0) {
-      this.services = new Map(backup.services.map((s) => [s.id, s]));
+    if (services.length > 0) {
+      this.services = new Map(services.map((s) => [s.id, s]));
     }
-    this.botButtons = new Map(backup.botButtons.map((b) => [b.id, b]));
+    this.botButtons = new Map(botButtons.map((b) => [b.id, b]));
     this.botButtonsClearedIntentionally =
       this.botButtons.size > 0 ? false : Boolean(backup.botButtonsClearedIntentionally);
 
-    if (backup.botCommands.length > 0) {
-      this.botCommands = new Map(backup.botCommands.map((c) => [c.id, c]));
+    if (botCommands.length > 0) {
+      this.botCommands = new Map(botCommands.map((c) => [c.id, c]));
     }
     if (backup.defaultSystemButtons) {
       this.defaultSystemButtons = structuredClone(backup.defaultSystemButtons);
     }
     this.providerOverrides = new Map(
-      backup.providerOverrides.map((ov) => [this.providerOverrideKey(ov.provider, ov.itemId), ov])
+      providerOverrides.map((ov) => [this.providerOverrideKey(ov.provider, ov.itemId), ov])
     );
-    if (backup.requiredChannels.length > 0) {
-      this.requiredChannels = new Map(backup.requiredChannels.map((ch) => [ch.id, ch]));
+    if (requiredChannels.length > 0) {
+      this.requiredChannels = new Map(requiredChannels.map((ch) => [ch.id, ch]));
     }
     if (backup.paymentMethods && Object.keys(backup.paymentMethods).length > 0) {
       this.paymentMethods = structuredClone(backup.paymentMethods);
     }
-    for (const [k, v] of backup.settings) {
+    for (const [k, v] of settings) {
       if (!isSensitiveSettingKey(k)) {
         this.settings.set(k, v);
       }
@@ -404,29 +434,37 @@ class InMemoryDatabase {
     const maxCmdId = Array.from(this.botCommands.keys()).reduce((m, id) => Math.max(m, id), 0);
     const maxChanId = Array.from(this.requiredChannels.keys()).reduce((m, id) => Math.max(m, id), 0);
 
+    const counters = backup.counters ?? {
+      nextCategoryId: 1,
+      nextServiceId: 1,
+      nextBotButtonId: 1,
+      nextBotCommandId: 1,
+      nextChannelId: 1,
+    };
+
     this.nextCategoryId = Math.max(
       this.nextCategoryId,
-      backup.counters.nextCategoryId || 1,
+      Number(counters.nextCategoryId) || 1,
       maxCatId + 1
     );
     this.nextServiceId = Math.max(
       this.nextServiceId,
-      backup.counters.nextServiceId || 1,
+      Number(counters.nextServiceId) || 1,
       maxSvcId + 1
     );
     this.nextBotButtonId = Math.max(
       this.nextBotButtonId,
-      backup.counters.nextBotButtonId || 1,
+      Number(counters.nextBotButtonId) || 1,
       maxBtnId + 1
     );
     this.nextBotCommandId = Math.max(
       this.nextBotCommandId,
-      backup.counters.nextBotCommandId || 1,
+      Number(counters.nextBotCommandId) || 1,
       maxCmdId + 1
     );
     this.nextChannelId = Math.max(
       this.nextChannelId,
-      backup.counters.nextChannelId || 1,
+      Number(counters.nextChannelId) || 1,
       maxChanId + 1
     );
   }
@@ -965,7 +1003,7 @@ class InMemoryDatabase {
       const reward = this.getReferralReward();
       const refUser = this.users.get(validReferrer);
       if (refUser) {
-        refUser.balance = Number((refUser.balance + reward).toFixed(2));
+        refUser.balance = roundUsdPrecision(refUser.balance + reward);
       }
       user.referral_rewarded = true;
     }
@@ -982,7 +1020,7 @@ class InMemoryDatabase {
       const reward = this.getReferralReward();
       const refUser = this.users.get(user.referred_by);
       if (refUser) {
-        refUser.balance = Number((refUser.balance + reward).toFixed(2));
+        refUser.balance = roundUsdPrecision(refUser.balance + reward);
       }
       user.referral_rewarded = true;
     }
@@ -1012,7 +1050,7 @@ class InMemoryDatabase {
   updateBalance(identifier: number, delta: number): UserRecord | null {
     const user = this.findUserByIdOrAccount(identifier);
     if (!user) return null;
-    const nextBalance = Number((user.balance + delta).toFixed(2));
+    const nextBalance = roundUsdPrecision(user.balance + delta);
     if (nextBalance < 0) return null;
     user.balance = nextBalance;
     this.persist();
@@ -1037,7 +1075,7 @@ class InMemoryDatabase {
     for (const user of this.users.values()) {
       if (user.referred_by === telegramId) count += 1;
     }
-    const earnings = Number((count * this.getReferralReward()).toFixed(2));
+    const earnings = roundUsdPrecision(count * this.getReferralReward());
     return { count, earnings };
   }
 
@@ -1209,7 +1247,7 @@ class InMemoryDatabase {
       name: name.trim(),
       description: description.trim() || 'تنفيذ تلقائي وسريع',
       reply_message: replyMessage?.trim() || null,
-      price: Number(price.toFixed(2)),
+      price: roundUsdPrecision(price),
       min_amount: minAmount,
       max_amount: maxAmount,
       api_type: apiType,
@@ -1224,7 +1262,7 @@ class InMemoryDatabase {
   updateServicePrice(serviceId: number, newPrice: number): ServiceRecord | null {
     const svc = this.services.get(serviceId);
     if (!svc) return null;
-    svc.price = Number(newPrice.toFixed(2));
+    svc.price = roundUsdPrecision(newPrice);
     this.persist();
     return svc;
   }
@@ -1261,7 +1299,7 @@ class InMemoryDatabase {
       svc.reply_message = updates.reply_message?.trim() || null;
     }
     if (updates.price !== undefined && Number.isFinite(updates.price) && updates.price >= 0) {
-      svc.price = Number(updates.price.toFixed(2));
+      svc.price = roundUsdPrecision(updates.price);
     }
     if (updates.is_active !== undefined) {
       svc.is_active = Boolean(updates.is_active);
@@ -1363,7 +1401,7 @@ class InMemoryDatabase {
     dep.status = 'approved';
     const user = this.users.get(dep.user_id);
     if (user) {
-      user.balance = Number((user.balance + dep.amount).toFixed(2));
+      user.balance = roundUsdPrecision(user.balance + dep.amount);
     }
     this.persist();
     return dep;
@@ -1454,7 +1492,7 @@ class InMemoryDatabase {
       return null;
     }
 
-    user.balance = Number((user.balance - params.cost).toFixed(2));
+    user.balance = roundUsdPrecision(user.balance - params.cost);
     const id = this.nextOrderId++;
     const order: OrderRecord = {
       id,
@@ -1466,7 +1504,7 @@ class InMemoryDatabase {
       api_type: resolvedApiType,
       target_link: params.targetLink,
       quantity: params.quantity,
-      cost: Number(params.cost.toFixed(2)),
+      cost: roundUsdPrecision(params.cost),
       status: 'processing',
       activation_id: params.activationId ?? null,
       phone_number: params.phoneNumber ?? null,
@@ -1719,7 +1757,7 @@ class InMemoryDatabase {
     }
     const user = this.users.get(order.user_id);
     if (user) {
-      user.balance = Number((user.balance + order.cost).toFixed(2));
+      user.balance = roundUsdPrecision(user.balance + order.cost);
     }
     this.indexOrder(order, true);
     this.persist();

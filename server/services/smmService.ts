@@ -69,7 +69,7 @@ class JustAnotherPanelClient {
   async getBalance(): Promise<{ ok: boolean; balance?: number; error?: string }> {
     const apiKey = this.getApiKey();
     if (!apiKey) {
-      return { ok: false, error: 'JAP_API_KEY غير مضبوط في إعدادات السيرفر.' };
+      return { ok: false, error: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.' };
     }
 
     try {
@@ -90,7 +90,7 @@ class JustAnotherPanelClient {
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'فشل الاتصال بـ JustAnotherPanel',
+        error: err instanceof Error ? err.message : 'فشل الاتصال بخدمة السوشيال ميديا.',
       };
     }
   }
@@ -125,7 +125,7 @@ class JustAnotherPanelClient {
         ok: false,
         services: [],
         categories: [],
-        error: 'JAP_API_KEY غير مضبوط في إعدادات السيرفر.',
+        error: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.',
       };
     }
 
@@ -158,14 +158,14 @@ class JustAnotherPanelClient {
         ok: false,
         services: [],
         categories: [],
-        error: translateJapError(errObj?.error || 'تعذر جلب خدمات JustAnotherPanel'),
+        error: translateJapError(errObj?.error || 'تعذر جلب خدمات السوشيال ميديا حالياً'),
       };
     } catch (err) {
       return {
         ok: false,
         services: [],
         categories: [],
-        error: err instanceof Error ? err.message : 'فشل الاتصال بـ JustAnotherPanel',
+        error: err instanceof Error ? err.message : 'فشل الاتصال بخدمة السوشيال ميديا.',
       };
     }
   }
@@ -183,7 +183,7 @@ class JustAnotherPanelClient {
   ): Promise<JapOrderResult> {
     const apiKey = this.getApiKey();
     if (!apiKey) {
-      return { ok: false, error: 'JAP_API_KEY غير مضبوط في إعدادات السيرفر.' };
+      return { ok: false, error: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.' };
     }
 
     try {
@@ -211,7 +211,7 @@ class JustAnotherPanelClient {
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'فشل الاتصال بـ JustAnotherPanel',
+        error: err instanceof Error ? err.message : 'فشل الاتصال بخدمة السوشيال ميديا.',
       };
     }
   }
@@ -224,7 +224,7 @@ class JustAnotherPanelClient {
   async getOrderStatus(externalOrderId: string): Promise<JapOrderStatusResult> {
     const apiKey = this.getApiKey();
     if (!apiKey) {
-      return { ok: false, error: 'JAP_API_KEY غير مضبوط في إعدادات السيرفر.' };
+      return { ok: false, error: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.' };
     }
 
     try {
@@ -260,7 +260,7 @@ class JustAnotherPanelClient {
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'تعذر فحص حالة الطلب من JustAnotherPanel',
+        error: err instanceof Error ? err.message : 'تعذر فحص حالة الطلب حالياً.',
       };
     }
   }

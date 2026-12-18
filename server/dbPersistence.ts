@@ -12,9 +12,11 @@ import type {
   DepositRecord,
   OrderRecord,
   ProviderItemOverride,
+  ProviderOrderLogRecord,
   RequiredChannelRecord,
   ServiceRecord,
   UserRecord,
+  WalletTransactionRecord,
 } from './db.ts';
 
 export interface PersistedDatabaseSnapshot {
@@ -33,6 +35,8 @@ export interface PersistedDatabaseSnapshot {
   defaultSystemButtons: DefaultSystemButtonsConfig;
   deferredCancels: DeferredCancelRecord[];
   rejectedPhones: string[];
+  providerLogs?: ProviderOrderLogRecord[];
+  walletTransactions?: WalletTransactionRecord[];
   botButtonsClearedIntentionally?: boolean;
   counters: {
     nextAccountId: number;
@@ -303,6 +307,16 @@ export class SqliteDatabasePersistence {
 
       CREATE TABLE IF NOT EXISTS rejected_phones (
         phone TEXT PRIMARY KEY
+      );
+
+      CREATE TABLE IF NOT EXISTS provider_logs (
+        id INTEGER PRIMARY KEY,
+        payload_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS wallet_transactions (
+        id INTEGER PRIMARY KEY,
+        payload_json TEXT NOT NULL
       );
     `);
     try {
@@ -650,6 +664,32 @@ export class SqliteDatabasePersistence {
       this.sqlite.prepare(`SELECT phone FROM rejected_phones`).all() as Array<{ phone: string }>
     ).map((r) => r.phone);
 
+    let providerLogs: ProviderOrderLogRecord[] = [];
+    try {
+      providerLogs = (
+        this.sqlite
+          .prepare(`SELECT payload_json FROM provider_logs ORDER BY id DESC LIMIT 500`)
+          .all() as Array<{ payload_json: string }>
+      )
+        .map((r) => safeJsonParse<ProviderOrderLogRecord | null>(r.payload_json, null))
+        .filter((x): x is ProviderOrderLogRecord => x !== null);
+    } catch {
+      providerLogs = [];
+    }
+
+    let walletTransactions: WalletTransactionRecord[] = [];
+    try {
+      walletTransactions = (
+        this.sqlite
+          .prepare(`SELECT payload_json FROM wallet_transactions ORDER BY id DESC LIMIT 2000`)
+          .all() as Array<{ payload_json: string }>
+      )
+        .map((r) => safeJsonParse<WalletTransactionRecord | null>(r.payload_json, null))
+        .filter((x): x is WalletTransactionRecord => x !== null);
+    } catch {
+      walletTransactions = [];
+    }
+
     const counters = safeJsonParse<PersistedDatabaseSnapshot['counters']>(
       meta.get('counters_json'),
       {
@@ -693,6 +733,8 @@ export class SqliteDatabasePersistence {
       defaultSystemButtons,
       deferredCancels,
       rejectedPhones,
+      providerLogs,
+      walletTransactions,
       botButtonsClearedIntentionally,
       counters,
       lastSavedAt,
@@ -813,6 +855,8 @@ export class SqliteDatabasePersistence {
         DELETE FROM bot_commands;
         DELETE FROM deferred_cancels;
         DELETE FROM rejected_phones;
+        DELETE FROM provider_logs;
+        DELETE FROM wallet_transactions;
       `);
 
       const insertUser = conn.prepare(
@@ -972,6 +1016,20 @@ export class SqliteDatabasePersistence {
       const insertPhone = conn.prepare(`INSERT INTO rejected_phones (phone) VALUES (?)`);
       for (const p of snapshot.rejectedPhones) {
         insertPhone.run(p);
+      }
+
+      const insertProviderLog = conn.prepare(
+        `INSERT INTO provider_logs (id, payload_json) VALUES (?, ?)`
+      );
+      for (const log of snapshot.providerLogs ?? []) {
+        insertProviderLog.run(log.id, JSON.stringify(log));
+      }
+
+      const insertWalletTx = conn.prepare(
+        `INSERT INTO wallet_transactions (id, payload_json) VALUES (?, ?)`
+      );
+      for (const tx of snapshot.walletTransactions ?? []) {
+        insertWalletTx.run(tx.id, JSON.stringify(tx));
       }
 
       const upsertMeta = conn.prepare(

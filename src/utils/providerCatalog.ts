@@ -384,36 +384,36 @@ export function filterJapServices(
 export function translateHeroSmsError(rawText: string): string {
   const code = rawText.trim().toUpperCase();
   if (code.includes('NO_BALANCE')) {
-    return 'رصيد حسابك في مزود Hero-SMS غير كافٍ حالياً (NO_BALANCE). يرجى شحن حسابك في Hero-SMS أولاً.';
+    return 'الخدمة غير متاحة مؤقتاً بسبب الرصيد التشغيلي للخدمة (NO_BALANCE). يرجى المحاولة لاحقاً أو التواصل مع الدعم.';
   }
   if (code.includes('NO_NUMBERS')) {
-    return 'لا تتوفر أرقام شاغرة لهذه الدولة والبرنامج حالياً في Hero-SMS (NO_NUMBERS). جرّب دولة أخرى.';
+    return 'لا تتوفر أرقام شاغرة لهذه الدولة والبرنامج حالياً (NO_NUMBERS). جرّب دولة أخرى.';
   }
   if (code.includes('BAD_KEY')) {
-    return 'مفتاح API الخاص بـ Hero-SMS غير صالح (BAD_KEY).';
+    return 'إعدادات الربط غير صالحة حالياً (BAD_KEY). يرجى مراجعة الإدارة.';
   }
   if (code.includes('BAD_SERVICE')) {
-    return 'كود البرنامج غير مدعوم حالياً في Hero-SMS (BAD_SERVICE).';
+    return 'كود البرنامج غير مدعوم حالياً (BAD_SERVICE).';
   }
   if (code.includes('WRONG_MAX_PRICE')) {
-    return 'السعر الحالي أعلى من الحد المسموح به في Hero-SMS.';
+    return 'السعر الحالي أعلى من الحد المسموح به للطلب.';
   }
-  return rawText ? `رفض Hero-SMS الطلب: ${rawText}` : 'تعذر حجز رقم من Hero-SMS حالياً.';
+  return rawText ? `تعذر تنفيذ الطلب: ${rawText}` : 'تعذر حجز رقم حالياً.';
 }
 
 export function translateJapError(rawError: string): string {
   const lower = rawError.trim().toLowerCase();
   if (lower.includes('not enough funds') || lower.includes('balance')) {
-    return 'رصيد حسابك في مزود JustAnotherPanel غير كافٍ لتنفيذ هذا الطلب. يرجى شحن حسابك في JAP أولاً.';
+    return 'الخدمة غير متاحة مؤقتاً بسبب الرصيد التشغيلي. يرجى المحاولة لاحقاً أو التواصل مع الدعم.';
   }
   if (lower.includes('invalid api key') || lower.includes('bad key')) {
-    return 'مفتاح API الخاص بـ JustAnotherPanel غير صالح.';
+    return 'إعدادات الربط غير صالحة حالياً.';
   }
   if (lower.includes('link')) {
-    return `الرابط المدخل غير مقبول من JustAnotherPanel: ${rawError}`;
+    return `الرابط المدخل غير مقبول: ${rawError}`;
   }
   if (lower.includes('quantity') || lower.includes('min') || lower.includes('max')) {
-    return `الكمية غير مطابقة لحدود الخدمة في JustAnotherPanel: ${rawError}`;
+    return `الكمية غير مطابقة لحدود الخدمة: ${rawError}`;
   }
-  return rawError ? `رفض JustAnotherPanel الطلب: ${rawError}` : 'تعذر تنفيذ الطلب عبر JustAnotherPanel.';
+  return rawError ? `تعذر تنفيذ الطلب: ${rawError}` : 'تعذر تنفيذ الطلب حالياً.';
 }

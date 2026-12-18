@@ -465,14 +465,14 @@ export async function replaceHeroSmsOrderNumber(
             replaceCount: currentReplaceCount,
             maxFreeReplacements: policy.maxFreeReplacements,
             unlimitedReplacements: policy.unlimitedReplacements,
-            error: `مزود ${providerName} يشترط مهلة قصيرة قبل الإلغاء المجاني (متبقي ~${retrySec} ثانية). تم جدولة الاستبدال التلقائي وسيستبدل البوت الرقم فوراً بدون أي رسوم ($0.00)!`,
+            error: `النظام يشترط مهلة قصيرة قبل الإلغاء المجاني (متبقي ~${retrySec} ثانية). تم جدولة الاستبدال التلقائي وسيستبدل البوت الرقم فوراً بدون أي رسوم ($0.00)!`,
           };
         }
         return {
           status: 'cancel_failed',
           earlyCancel: cancelRes.earlyCancel,
           retryAfterSeconds: retrySec,
-          error: cancelRes.error || `تعذر إلغاء الحجز القديم من موقع ${providerName} حالياً.`,
+          error: cancelRes.error || 'تعذر إلغاء الحجز القديم حالياً.',
           order,
           providerName,
         };
@@ -494,7 +494,7 @@ export async function replaceHeroSmsOrderNumber(
           newBalance: user?.balance ?? 0,
           error:
             freshRes.error ||
-            `تم إلغاء الرقم القديم مجاناً، لكن لا تتوفر أرقام بديلة لهذه الدولة حالياً في ${providerName}. تم استرداد 100% من المبلغ لرصيدك.`,
+            'تم إلغاء الرقم القديم مجاناً، لكن لا تتوفر أرقام بديلة لهذه الدولة حالياً. تم استرداد 100% من المبلغ لرصيدك.',
         };
       }
 
@@ -591,14 +591,14 @@ export async function replaceHeroSmsOrderNumber(
             replaceCount: currentReplaceCount,
             maxFreeReplacements: policy.maxFreeReplacements,
             unlimitedReplacements: policy.unlimitedReplacements,
-            error: `موقع ${providerName} يشترط مرور المهلة النظامية قبل الإلغاء المجاني (متبقي ~${retrySec} ثانية). تم جدولة الاستبدال التلقائي وسيتم منحك رقماً جديداً فوراً بدون خصم أي رسوم ($0.00)!`,
+            error: `النظام يشترط مرور المهلة النظامية قبل الإلغاء المجاني (متبقي ~${retrySec} ثانية). تم جدولة الاستبدال التلقائي وسيتم منحك رقماً جديداً فوراً بدون خصم أي رسوم ($0.00)!`,
           };
         }
         return {
           status: 'cancel_failed',
           earlyCancel: cancelRes.earlyCancel,
           retryAfterSeconds: retrySec,
-          error: cancelRes.error || `تعذر إلغاء الحجز القديم من موقع ${providerName} حالياً.`,
+          error: cancelRes.error || 'تعذر إلغاء الحجز القديم حالياً.',
           order,
           providerName,
         };
@@ -629,7 +629,7 @@ export async function replaceHeroSmsOrderNumber(
           newBalance: user?.balance ?? 0,
           error:
             freshRes.error ||
-            `تم إلغاء الرقم القديم مجاناً، لكن لا تتوفر أرقام بديلة لهذه الدولة حالياً في ${providerName}. تم استرداد 100% من المبلغ لرصيدك.`,
+            'تم إلغاء الرقم القديم مجاناً، لكن لا تتوفر أرقام بديلة لهذه الدولة حالياً. تم استرداد 100% من المبلغ لرصيدك.',
         };
       }
 

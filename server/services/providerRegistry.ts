@@ -308,14 +308,40 @@ export async function checkProviderBalance(
     return { ok: false, providerId, error: 'المزود غير معروف.' };
   }
 
+  const startedAt = Date.now();
+  const recordBalanceLog = (result: ProviderBalanceResult, httpStatus?: number, raw?: string, code?: string) => {
+    try {
+      db.recordProviderOrderLog({
+        providerId: def.id,
+        providerName: def.name,
+        category: def.category,
+        action: 'balance_check',
+        status: result.ok ? 'success' : 'error',
+        httpStatus: httpStatus ?? null,
+        latencyMs: Date.now() - startedAt,
+        rawResponse: raw ?? (result.ok ? `${result.balance} ${result.currency ?? ''}` : result.error),
+        errorCode: result.ok ? null : code ?? 'BALANCE_ERROR',
+        errorMessage: result.ok ? null : result.error ?? null,
+      });
+    } catch {
+      // Ignore non-critical audit error
+    }
+    return result;
+  };
+
   const apiKey = getProviderApiKey(def);
   if (!apiKey) {
-    return {
-      ok: false,
-      providerId: def.id,
-      providerName: def.name,
-      error: `المتغير ${def.envVar} غير مضبوط في إعدادات السيرفر (Secrets).`,
-    };
+    return recordBalanceLog(
+      {
+        ok: false,
+        providerId: def.id,
+        providerName: def.name,
+        error: `المتغير ${def.envVar} غير مضبوط في إعدادات السيرفر (Secrets).`,
+      },
+      undefined,
+      undefined,
+      'MISSING_API_KEY'
+    );
   }
 
   try {
@@ -328,15 +354,24 @@ export async function checkProviderBalance(
       if (text.includes('ACCESS_BALANCE')) {
         const val = Number.parseFloat(text.split(':')[1]?.trim() ?? '');
         if (Number.isFinite(val)) {
-          return { ok: true, providerId: def.id, providerName: def.name, balance: val, currency: 'USD' };
+          return recordBalanceLog(
+            { ok: true, providerId: def.id, providerName: def.name, balance: val, currency: 'USD' },
+            res.status,
+            text
+          );
         }
       }
-      return {
-        ok: false,
-        providerId: def.id,
-        providerName: def.name,
-        error: text || `تعذر قراءة رصيد ${def.name}.`,
-      };
+      return recordBalanceLog(
+        {
+          ok: false,
+          providerId: def.id,
+          providerName: def.name,
+          error: text || `تعذر قراءة رصيد ${def.name}.`,
+        },
+        res.status,
+        text,
+        text.split(':')[0] || `HTTP_${res.status}`
+      );
     }
 
     if (def.protocol === 'smm-v2') {
@@ -350,21 +385,30 @@ export async function checkProviderBalance(
       if (data.balance !== undefined) {
         const val = Number.parseFloat(String(data.balance));
         if (Number.isFinite(val)) {
-          return {
-            ok: true,
-            providerId: def.id,
-            providerName: def.name,
-            balance: val,
-            currency: data.currency || 'USD',
-          };
+          return recordBalanceLog(
+            {
+              ok: true,
+              providerId: def.id,
+              providerName: def.name,
+              balance: val,
+              currency: data.currency || 'USD',
+            },
+            res.status,
+            JSON.stringify(data)
+          );
         }
       }
-      return {
-        ok: false,
-        providerId: def.id,
-        providerName: def.name,
-        error: data.error || `تعذر قراءة رصيد ${def.name}.`,
-      };
+      return recordBalanceLog(
+        {
+          ok: false,
+          providerId: def.id,
+          providerName: def.name,
+          error: data.error || `تعذر قراءة رصيد ${def.name}.`,
+        },
+        res.status,
+        JSON.stringify(data),
+        data.error ? String(data.error) : `HTTP_${res.status}`
+      );
     }
 
     if (def.protocol === '5sim-rest') {
@@ -376,19 +420,33 @@ export async function checkProviderBalance(
         signal: AbortSignal.timeout(15000),
       });
       if (!res.ok) {
-        return {
-          ok: false,
-          providerId: def.id,
-          providerName: def.name,
-          error: `رفض 5sim الطلب (HTTP ${res.status}). تأكد من صحة مفتاح API.`,
-        };
+        return recordBalanceLog(
+          {
+            ok: false,
+            providerId: def.id,
+            providerName: def.name,
+            error: `رفض 5sim الطلب (HTTP ${res.status}). تأكد من صحة مفتاح API.`,
+          },
+          res.status,
+          `HTTP ${res.status}`,
+          `HTTP_${res.status}`
+        );
       }
       const data = (await res.json()) as { balance?: number | string };
       const val = Number.parseFloat(String(data.balance ?? ''));
       if (Number.isFinite(val)) {
-        return { ok: true, providerId: def.id, providerName: def.name, balance: val, currency: 'RUB' };
+        return recordBalanceLog(
+          { ok: true, providerId: def.id, providerName: def.name, balance: val, currency: 'RUB' },
+          res.status,
+          JSON.stringify({ balance: val })
+        );
       }
-      return { ok: false, providerId: def.id, providerName: def.name, error: 'استجابة غير متوقعة من 5sim.' };
+      return recordBalanceLog(
+        { ok: false, providerId: def.id, providerName: def.name, error: 'استجابة غير متوقعة من 5sim.' },
+        res.status,
+        JSON.stringify(data),
+        'UNEXPECTED_RESPONSE'
+      );
     }
 
     if (def.protocol === 'smspool-rest') {
@@ -401,14 +459,23 @@ export async function checkProviderBalance(
       const data = (await res.json()) as { balance?: number | string; message?: string; error?: string };
       const val = Number.parseFloat(String(data.balance ?? ''));
       if (Number.isFinite(val)) {
-        return { ok: true, providerId: def.id, providerName: def.name, balance: val, currency: 'USD' };
+        return recordBalanceLog(
+          { ok: true, providerId: def.id, providerName: def.name, balance: val, currency: 'USD' },
+          res.status,
+          JSON.stringify(data)
+        );
       }
-      return {
-        ok: false,
-        providerId: def.id,
-        providerName: def.name,
-        error: data.message || data.error || 'تعذر قراءة رصيد SMSPool.',
-      };
+      return recordBalanceLog(
+        {
+          ok: false,
+          providerId: def.id,
+          providerName: def.name,
+          error: data.message || data.error || 'تعذر قراءة رصيد SMSPool.',
+        },
+        res.status,
+        JSON.stringify(data),
+        data.error ? String(data.error) : `HTTP_${res.status}`
+      );
     }
 
     if (def.protocol === 'vaksms-rest') {
@@ -418,23 +485,37 @@ export async function checkProviderBalance(
       const data = (await res.json()) as { balance?: number | string; error?: string };
       const val = Number.parseFloat(String(data.balance ?? ''));
       if (Number.isFinite(val)) {
-        return { ok: true, providerId: def.id, providerName: def.name, balance: val, currency: 'RUB' };
+        return recordBalanceLog(
+          { ok: true, providerId: def.id, providerName: def.name, balance: val, currency: 'RUB' },
+          res.status,
+          JSON.stringify(data)
+        );
       }
-      return {
-        ok: false,
-        providerId: def.id,
-        providerName: def.name,
-        error: data.error || 'تعذر قراءة رصيد Vak-SMS.',
-      };
+      return recordBalanceLog(
+        {
+          ok: false,
+          providerId: def.id,
+          providerName: def.name,
+          error: data.error || 'تعذر قراءة رصيد Vak-SMS.',
+        },
+        res.status,
+        JSON.stringify(data),
+        data.error ? String(data.error) : `HTTP_${res.status}`
+      );
     }
 
     return { ok: false, providerId: def.id, providerName: def.name, error: 'بروتوكول مزود غير مدعوم.' };
   } catch (err) {
-    return {
-      ok: false,
-      providerId: def.id,
-      providerName: def.name,
-      error: err instanceof Error ? err.message : `فشل الاتصال بمزود ${def.name}.`,
-    };
+    return recordBalanceLog(
+      {
+        ok: false,
+        providerId: def.id,
+        providerName: def.name,
+        error: err instanceof Error ? err.message : `فشل الاتصال بمزود ${def.name}.`,
+      },
+      undefined,
+      undefined,
+      'NETWORK_EXCEPTION'
+    );
   }
 }

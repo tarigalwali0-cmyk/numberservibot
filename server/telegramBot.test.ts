@@ -1124,7 +1124,12 @@ test('Step-by-step WhatsApp button setup imports provider services and passes li
   assert.equal(report.checks.servicesFoundInButton, 1);
   assert.equal(report.checks.serviceOpensWithProvider, true);
   assert.equal(report.checks.commandExecuted, true);
-  assert.ok(report.steps.some((s) => s.screenText.includes('Grizzly')));
+  const serviceStep = report.steps.find((s) => s.screenText.includes('واتساب السعودية النظيف'));
+  assert.ok(serviceStep);
+  assert.doesNotMatch(
+    serviceStep.screenText,
+    /Hero-SMS|GrizzlySMS|Grizzly SMS|5sim|SMSPool|Vak-SMS|JustAnotherPanel|\bJAP\b|Peakerr|SMMKings|BulkFollows|المزود/i
+  );
 
   // Cleanup test fixtures so default dashboard data stays clean
   db.deleteService(createdSvcId);
@@ -2483,6 +2488,161 @@ test('5-decimal pricing (0.00111) deducts exact amount and Telegram deposit lets
     assert.equal(db.getUser(depUserId)!.balance, Number((beforeBal + 10).toFixed(5)));
   } finally {
     db.setSetting('human_verification_enabled', origHumanVerify);
+    telegramBot.clearConversations();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('Telegram dialogs, buttons, orders, swap/cancel, and watchdog alerts omit provider names while DB preserves provider tracking', async () => {
+  const calls = setupMockTransport();
+  const providerRegex =
+    /Hero-SMS|GrizzlySMS|Grizzly SMS|5sim|SMSPool|Vak-SMS|JustAnotherPanel|\bJAP\b|Peakerr|SMMKings|BulkFollows|hero-sms\.com|justanotherpanel\.com|المزود/i;
+
+  const origHumanVerify = db.getSetting('human_verification_enabled', '1');
+  const origIsConfigured = smsClient.isConfigured.bind(smsClient);
+  const origGetNumberCleanDetailed = smsClient.getNumberCleanDetailed.bind(smsClient);
+  const origGetStatusAndCode = smsClient.getStatusAndCode.bind(smsClient);
+  const origSetStatusDetailed = smsClient.setStatusDetailed.bind(smsClient);
+  const origGetNumberDetailed = smsClient.getNumberDetailed.bind(smsClient);
+
+  db.setSetting('human_verification_enabled', '0');
+  db.resetDefaultBotButtons();
+  db.resetDefaultSystemButtonsConfig();
+
+  smsClient.isConfigured = () => true;
+  smsClient.getNumberCleanDetailed = async () => ({
+    ok: true,
+    data: { id: 'ACT_NOPROV_1', phone: '966501112233' },
+  });
+  smsClient.getStatusAndCode = async () => ({ status: 'waiting', message: 'waiting' });
+  smsClient.setStatusDetailed = async () => ({ ok: true, raw: 'ACCESS_CANCEL' });
+  smsClient.getNumberDetailed = async () => ({
+    ok: true,
+    data: { id: 'ACT_NOPROV_2', phone: '966504445566' },
+  });
+
+  const customerId = 9911223344;
+  const user = db.getOrCreateUser(customerId, 'no_prov_user', 'نايف');
+  db.setUserHumanVerified(customerId, true);
+  db.updateBalance(customerId, 20 - user.balance);
+
+  const catId = db.addCategory('قسم اختبار إخفاء المزود', '📱', 'وصف القسم');
+  const smsSvcId = db.addService(
+    catId,
+    'رقم واتساب سعودي',
+    'تفعيل فوري',
+    1.5,
+    1,
+    1,
+    'sms',
+    'wa:53',
+    'Hero-SMS'
+  );
+
+  try {
+    // 1. /start and categories_menu button labels & texts
+    await telegramBot.handleUpdate({
+      update_id: 9101,
+      message: {
+        message_id: 9101,
+        chat: { id: customerId },
+        from: { id: customerId, first_name: 'نايف' },
+        text: '/start',
+      },
+    });
+    await telegramBot.handleUpdate({
+      update_id: 9102,
+      callback_query: {
+        id: 'cq_np_cats',
+        from: { id: customerId, first_name: 'نايف' },
+        data: 'categories_menu',
+        message: { message_id: 9101, chat: { id: customerId } },
+      },
+    });
+
+    // 2. Service details view & SMS purchase
+    await telegramBot.handleUpdate({
+      update_id: 9103,
+      callback_query: {
+        id: 'cq_np_svc',
+        from: { id: customerId, first_name: 'نايف' },
+        data: `svc_${smsSvcId}`,
+        message: { message_id: 9101, chat: { id: customerId } },
+      },
+    });
+    await telegramBot.handleUpdate({
+      update_id: 9104,
+      callback_query: {
+        id: 'cq_np_buy',
+        from: { id: customerId, first_name: 'نايف' },
+        data: `order_start_${smsSvcId}`,
+        message: { message_id: 9101, chat: { id: customerId } },
+      },
+    });
+
+    const createdOrder = db.getUserOrders(customerId, 5)[0];
+    assert.ok(createdOrder);
+    assert.equal(createdOrder.provider_id, 'herosms');
+    assert.equal(createdOrder.provider_name, 'Hero-SMS');
+
+    // 3. Swap, watchdog notification, and cancel
+    await telegramBot.handleUpdate({
+      update_id: 9105,
+      callback_query: {
+        id: 'cq_np_swap',
+        from: { id: customerId, first_name: 'نايف' },
+        data: `swap_sms_${createdOrder.id}`,
+        message: { message_id: 9102, chat: { id: customerId } },
+      },
+    });
+    await telegramBot.notifyWatchdogOrderEvent({
+      type: 'auto_replaced',
+      order: createdOrder,
+      providerName: 'Hero-SMS',
+      reason: 'banned',
+      oldPhone: '+966501112233',
+      newPhone: '+966504445566',
+    });
+    await telegramBot.handleUpdate({
+      update_id: 9106,
+      callback_query: {
+        id: 'cq_np_cancel',
+        from: { id: customerId, first_name: 'نايف' },
+        data: `cncl_sms_${createdOrder.id}`,
+        message: { message_id: 9102, chat: { id: customerId } },
+      },
+    });
+
+    // 4. Verify zero provider mentions across all outgoing Telegram texts & inline button labels
+    for (const call of calls) {
+      const text = String(call.payload.text ?? call.payload.caption ?? '');
+      assert.doesNotMatch(
+        text,
+        providerRegex,
+        `Telegram ${call.method} text must not mention provider names: ${text}`
+      );
+      const markup = call.payload.reply_markup as
+        | { inline_keyboard?: Array<Array<{ text?: string }>> }
+        | undefined;
+      for (const btn of markup?.inline_keyboard?.flat() ?? []) {
+        assert.doesNotMatch(
+          String(btn.text ?? ''),
+          providerRegex,
+          `Telegram button label must not mention provider names: ${btn.text}`
+        );
+      }
+    }
+  } finally {
+    db.deleteService(smsSvcId);
+    db.deleteCategory(catId);
+    db.resetDefaultBotButtons();
+    db.resetDefaultSystemButtonsConfig();
+    db.setSetting('human_verification_enabled', origHumanVerify);
+    smsClient.isConfigured = origIsConfigured;
+    smsClient.getNumberCleanDetailed = origGetNumberCleanDetailed;
+    smsClient.getStatusAndCode = origGetStatusAndCode;
+    smsClient.setStatusDetailed = origSetStatusDetailed;
+    smsClient.getNumberDetailed = origGetNumberDetailed;
     telegramBot.clearConversations();
     telegramBot.setApiTransport(null);
   }

@@ -195,7 +195,7 @@ export async function fetchProviderFullCatalog(
       envVar: '',
       marginPercent: getProfitMargin(),
       items: [],
-      error: 'المزود غير موجود في قائمة المزودين المعتمدين.',
+      error: 'القسم غير متاح حالياً.',
     };
   }
 
@@ -310,7 +310,7 @@ export async function fetchProviderFullCatalog(
           signal: AbortSignal.timeout(15000),
         });
         if (!res.ok) {
-          throw new Error(`تعذر جلب كتالوج 5sim (HTTP ${res.status})`);
+          throw new Error(`تعذر جلب القائمة حالياً (HTTP ${res.status})`);
         }
         const raw = (await res.json()) as unknown;
         const items = parseFiveSimProducts(raw, margin);
@@ -337,7 +337,7 @@ export async function fetchProviderFullCatalog(
         def.id,
         def.name,
         getFallbackHeroApps(),
-        'تفعيل سريع 5sim (معاينة مرجعية)'
+        'تفعيل سريع (معاينة مرجعية)'
       );
       return {
         ok: true,
@@ -362,7 +362,7 @@ export async function fetchProviderFullCatalog(
           signal: AbortSignal.timeout(15000),
         });
         if (!res.ok) {
-          throw new Error(`تعذر جلب كتالوج SMSPool (HTTP ${res.status})`);
+          throw new Error(`تعذر جلب القائمة حالياً (HTTP ${res.status})`);
         }
         const raw = (await res.json()) as unknown;
         const items = parseSmsPoolServices(raw);
@@ -438,7 +438,7 @@ export async function fetchProviderFullCatalog(
         def.id,
         def.name,
         getFallbackHeroApps(),
-        `برمجيات ${def.name} الجاهزة للربط والتجربة`
+        'تفعيل فوري ومضمون للتطبيقات'
       );
       return {
         ok: true,
@@ -476,7 +476,7 @@ export async function fetchProviderFullCatalog(
             providerName: def.name,
             categoryType: 'sms',
             name: code.toUpperCase(),
-            category: 'أرقام اقتصادية Vak-SMS',
+            category: 'أرقام اقتصادية فورية',
             basePrice: price,
             sellPrice: price > 0 ? roundUsdPrecision(price * (1 + margin / 100)) : 0,
             currency: 'RUB',
@@ -505,7 +505,7 @@ export async function fetchProviderFullCatalog(
         def.id,
         def.name,
         getFallbackHeroApps(),
-        'أرقام اقتصادية Vak-SMS (معاينة مرجعية)'
+        'أرقام اقتصادية فورية (معاينة مرجعية)'
       );
       return {
         ok: true,
@@ -580,7 +580,7 @@ export async function fetchProviderFullCatalog(
       envVar: def.envVar,
       marginPercent: margin,
       items: [],
-      error: 'بروتوكول المزود غير مدعوم.',
+      error: 'الخدمة غير مدعومة حالياً.',
     };
   } catch (err) {
     // Even on transient network error, serve fallback reference catalog cleanly so Dashboard stays usable
@@ -600,7 +600,7 @@ export async function fetchProviderFullCatalog(
       envVar: def.envVar,
       marginPercent: margin,
       items: attachImportedFlags(def.name, fallbackItems),
-      error: err instanceof Error ? err.message : `فشل الاتصال بواجهة API الخاصة بموقع ${def.name}.`,
+      error: err instanceof Error ? err.message : 'تعذر جلب القائمة حالياً. يرجى المحاولة لاحقاً.',
     };
   }
 }
@@ -623,7 +623,7 @@ export async function fetchProviderServiceCountries(
 }> {
   const def = getProviderDefinition(providerId);
   if (!def || def.category !== 'sms') {
-    return { ok: false, countries: [], error: 'مزود الأرقام غير صالح.' };
+    return { ok: false, countries: [], error: 'قسم الأرقام غير صالح.' };
   }
 
   const cleanService = serviceId.trim();
@@ -680,7 +680,7 @@ export async function fetchProviderServiceCountries(
         headers: { Accept: 'application/json' },
         signal: AbortSignal.timeout(15000),
       });
-      if (!res.ok) throw new Error(`تعذر جلب أسعار 5sim (HTTP ${res.status})`);
+      if (!res.ok) throw new Error(`تعذر جلب الأسعار حالياً (HTTP ${res.status})`);
       const raw = (await res.json()) as unknown;
       const countries = parseFiveSimProductPrices(raw, cleanService.toLowerCase(), margin);
       if (countries.length > 0) {
@@ -693,7 +693,7 @@ export async function fetchProviderServiceCountries(
         countries,
         includeHidden,
         countries.length > 0,
-        countries.length === 0 ? 'لا تتوفر دول متاحة لهذه الخدمة في 5sim حالياً.' : undefined
+        countries.length === 0 ? 'لا تتوفر دول متاحة لهذه الخدمة حالياً.' : undefined
       );
     }
 
@@ -704,7 +704,7 @@ export async function fetchProviderServiceCountries(
         headers: { Accept: 'application/json' },
         signal: AbortSignal.timeout(15000),
       });
-      if (!res.ok) throw new Error(`تعذر جلب أسعار SMSPool (HTTP ${res.status})`);
+      if (!res.ok) throw new Error(`تعذر جلب الأسعار حالياً (HTTP ${res.status})`);
       const raw = (await res.json()) as unknown;
       const countries = parseSmsPoolSuggestedCountries(raw, margin);
       if (countries.length > 0) {
@@ -717,7 +717,7 @@ export async function fetchProviderServiceCountries(
         countries,
         includeHidden,
         countries.length > 0,
-        countries.length === 0 ? 'لا تتوفر دول متاحة لهذه الخدمة في SMSPool حالياً.' : undefined
+        countries.length === 0 ? 'لا تتوفر دول متاحة لهذه الخدمة حالياً.' : undefined
       );
     }
 
@@ -811,7 +811,7 @@ export async function fetchProviderServiceCountries(
         includeHidden,
         countries.length > 0,
         countries.length === 0
-          ? `لا تتوفر دول شاغرة حالياً لهذه الخدمة في ${def.name}.`
+          ? 'لا تتوفر دول شاغرة حالياً لهذه الخدمة.'
           : undefined
       );
     }
@@ -884,7 +884,7 @@ export function importProviderServicesToBot(
 } {
   const def = getProviderDefinition(providerId);
   if (!def) {
-    return { ok: false, addedCount: 0, skippedCount: 0, error: 'المزود غير معروف.' };
+    return { ok: false, addedCount: 0, skippedCount: 0, error: 'القسم غير معروف.' };
   }
   if (!Array.isArray(servicesToImport) || servicesToImport.length === 0) {
     return { ok: false, addedCount: 0, skippedCount: 0, error: 'لم يتم تحديد أي خدمات للاستيراد.' };
@@ -909,7 +909,7 @@ export function importProviderServicesToBot(
     resolvedCategoryId = 0;
   } else {
     const targetCatName =
-      def.category === 'sms' ? `خدمات أرقام ${def.name} (API)` : `خدمات سوشيال ${def.name} (API)`;
+      def.category === 'sms' ? 'خدمات الأرقام الفورية' : 'خدمات السوشيال ميديا';
     const targetIcon = def.category === 'sms' ? '📲' : '🚀';
 
     let category = db
@@ -919,7 +919,7 @@ export function importProviderServicesToBot(
       const newCatId = db.addCategory(
         targetCatName,
         targetIcon,
-        `جميع الخدمات المستوردة مباشرة عبر API من موقع ${def.name} للاختبار والتجربة.`
+        'جميع الخدمات المباشرة المضافة للبوت للتنفيذ الفوري.'
       );
       category = db.getCategoryById(newCatId) ?? undefined;
     }
@@ -989,12 +989,12 @@ export function importProviderServicesToBot(
 
     const displayName =
       customNameSingle ||
-      (def.category === 'sms' ? `تفعيل ${cleanName} (${def.name})` : cleanName);
+      (def.category === 'sms' ? `تفعيل ${cleanName}` : cleanName);
 
     const desc =
       def.category === 'sms'
-        ? `خدمة تفعيل رسمية مستوردة عبر API من ${def.name} (كود: ${cleanId})`
-        : `${item.category ? `${item.category} • ` : ''}مستوردة عبر API من ${def.name} (#${cleanId})`;
+        ? `خدمة تفعيل رسمية فورية (كود: ${cleanId})`
+        : `${item.category ? `${item.category} • ` : ''}خدمة تنفيذ فوري (#${cleanId})`;
 
     const replyMsg = (item.replyMessage ?? opts?.replyMessage ?? '').trim() || null;
 
@@ -1067,7 +1067,7 @@ export function importSmsCountryServiceToBot(
 } {
   const def = getProviderDefinition(providerId);
   if (!def || def.category !== 'sms') {
-    return { ok: false, error: 'مزود الأرقام غير معروف.' };
+    return { ok: false, error: 'قسم الأرقام غير معروف.' };
   }
   const cleanSvc = String(opts.serviceId ?? '').trim().toLowerCase();
   const cleanCountry = String(opts.countryId ?? '').trim();
@@ -1101,7 +1101,7 @@ export function importSmsCountryServiceToBot(
   } else if (opts.addToMainMenu) {
     resolvedCategoryId = 0;
   } else {
-    const targetCatName = `خدمات أرقام ${def.name} (API)`;
+    const targetCatName = 'خدمات الأرقام الفورية';
     let category = db
       .getAllCategoriesAdmin()
       .find((c) => c.name.trim().toLowerCase() === targetCatName.toLowerCase());
@@ -1109,7 +1109,7 @@ export function importSmsCountryServiceToBot(
       const newCatId = db.addCategory(
         targetCatName,
         '📲',
-        `خدمات الأرقام المخصصة المستوردة عبر API من موقع ${def.name} للاختبار والتجربة.`
+        'خدمات الأرقام المخصصة للتفعيل الفوري.'
       );
       category = db.getCategoryById(newCatId) ?? undefined;
     }
@@ -1125,8 +1125,8 @@ export function importSmsCountryServiceToBot(
       : 0.75;
 
   const displayName =
-    opts.customName?.trim() || `رقم ${cleanSvcName} — ${cleanCountryName} (${def.name})`;
-  const description = `رقم تفعيل فوري لـ ${cleanSvcName} لدولة ${cleanCountryName} عبر ${def.name} (كود API: ${structuredApiId}) مع استبدال أو إلغاء فوري.`;
+    opts.customName?.trim() || `رقم ${cleanSvcName} — ${cleanCountryName}`;
+  const description = `رقم تفعيل فوري لـ ${cleanSvcName} لدولة ${cleanCountryName} (كود: ${structuredApiId}) مع استبدال أو إلغاء فوري.`;
   const replyMsg = (opts.replyMessage ?? '').trim() || null;
 
   const createdId = db.addService(
@@ -1174,7 +1174,7 @@ export function removeSmsCountryServiceFromBot(
 ): { ok: boolean; removedServiceId?: number; error?: string } {
   const def = getProviderDefinition(providerId);
   if (!def || def.category !== 'sms') {
-    return { ok: false, error: 'مزود الأرقام غير معروف.' };
+    return { ok: false, error: 'قسم الأرقام غير معروف.' };
   }
   const cleanSvc = String(serviceId ?? '').trim().toLowerCase();
   const cleanCountry = String(countryId ?? '').trim().toLowerCase();

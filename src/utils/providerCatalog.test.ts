@@ -119,8 +119,10 @@ test('parseJapServices and filterJapServices parse JAP v2 payload and filter cle
   assert.equal(filterJapServices(services, 'all', 'followers').length, 1);
 });
 
-test('provider error translators map NO_BALANCE and JAP funds errors into clear Arabic', () => {
-  assert.match(translateHeroSmsError('NO_BALANCE'), /Hero-SMS/);
+test('provider error translators map NO_BALANCE and JAP funds errors into clear Arabic without provider names', () => {
+  assert.match(translateHeroSmsError('NO_BALANCE'), /NO_BALANCE/);
+  assert.doesNotMatch(translateHeroSmsError('NO_BALANCE'), /Hero-SMS|مزود/i);
   assert.match(translateHeroSmsError('NO_NUMBERS'), /لا تتوفر أرقام/);
-  assert.match(translateJapError('Not enough funds on balance'), /JustAnotherPanel/);
+  assert.match(translateJapError('Not enough funds on balance'), /الرصيد التشغيلي/);
+  assert.doesNotMatch(translateJapError('Not enough funds on balance'), /JustAnotherPanel|JAP|مزود/i);
 });

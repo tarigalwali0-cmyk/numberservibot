@@ -202,6 +202,37 @@ export interface WebhookAuditRecord {
   error?: string | null;
 }
 
+export type ProviderLogStatus = 'success' | 'error';
+
+export type ProviderLogAction =
+  | 'sms_buy'
+  | 'sms_check'
+  | 'sms_cancel'
+  | 'smm_order'
+  | 'smm_status'
+  | 'balance_check'
+  | 'catalog_sync';
+
+export interface ProviderOrderLogRecord {
+  id: number;
+  timestamp: string;
+  provider_id: string;
+  provider_name: string;
+  category: 'sms' | 'smm';
+  action: ProviderLogAction;
+  status: ProviderLogStatus;
+  order_id?: number | null;
+  external_id?: string | null;
+  service_code?: string | null;
+  country_id?: string | null;
+  phone_number?: string | null;
+  http_status?: number | null;
+  latency_ms?: number | null;
+  raw_response?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+}
+
 export type DeferredCancelStatus = 'pending' | 'cancelled' | 'expired' | 'failed';
 
 export interface DeferredCancelRecord {
@@ -225,6 +256,36 @@ export interface DeferredCancelRecord {
   created_at: string;
 }
 
+export type WalletTransactionType =
+  | 'deposit'
+  | 'order_debit'
+  | 'order_refund'
+  | 'admin_adjustment'
+  | 'referral_bonus';
+
+export type WalletTransactionStatus = 'pending' | 'approved' | 'rejected' | 'completed';
+
+export interface WalletTransactionRecord {
+  id: number;
+  user_id: number;
+  user_name?: string;
+  account_id?: number;
+  type: WalletTransactionType;
+  direction: 'credit' | 'debit';
+  amount: number;
+  balance_after?: number | null;
+  status: WalletTransactionStatus;
+  method_or_source: string;
+  reference_type: 'deposit' | 'order' | 'adjustment' | 'referral';
+  reference_id?: number | null;
+  note?: string;
+  currency_code?: string;
+  currency_symbol?: string;
+  original_amount?: number;
+  exchange_rate?: number;
+  created_at: string;
+}
+
 class InMemoryDatabase {
   private users = new Map<number, UserRecord>();
   private categories = new Map<number, CategoryRecord>();
@@ -241,6 +302,7 @@ class InMemoryDatabase {
   private defaultSystemButtons: DefaultSystemButtonsConfig = createDefaultSystemButtonsConfig();
   private deferredCancels = new Map<number, DeferredCancelRecord>();
   private rejectedPhones = new Set<string>();
+  private walletTransactions: WalletTransactionRecord[] = [];
   private botButtonsClearedIntentionally = false;
 
   private nextAccountId = 1001;
@@ -253,6 +315,7 @@ class InMemoryDatabase {
   private nextBotButtonId = 1;
   private nextBotCommandId = 1;
   private nextDeferredCancelId = 1;
+  private nextWalletTxId = 1;
 
   // High-performance secondary in-memory indexes for fast order/SMS/SMM/user lookups
   private userOrderIndex = new Map<number, number[]>(); // user_id -> order_id[] sorted descending (newest first)
@@ -334,6 +397,8 @@ class InMemoryDatabase {
       defaultSystemButtons: structuredClone(this.defaultSystemButtons),
       deferredCancels: Array.from(this.deferredCancels.values()),
       rejectedPhones: Array.from(this.rejectedPhones.values()),
+      providerLogs: [...this.providerOrderLogs],
+      walletTransactions: [...this.walletTransactions],
       botButtonsClearedIntentionally:
         this.botButtons.size > 0 ? false : this.botButtonsClearedIntentionally,
       counters: {
@@ -493,6 +558,14 @@ class InMemoryDatabase {
     this.defaultSystemButtons = snapshot.defaultSystemButtons;
     this.deferredCancels = new Map(snapshot.deferredCancels.map((dc) => [dc.id, dc]));
     this.rejectedPhones = new Set(snapshot.rejectedPhones);
+    this.providerOrderLogs = Array.isArray(snapshot.providerLogs) ? [...snapshot.providerLogs] : [];
+    const maxLogId = this.providerOrderLogs.reduce((m, l) => Math.max(m, l.id), 0);
+    this.nextProviderLogId = Math.max(this.nextProviderLogId, maxLogId + 1);
+    this.walletTransactions = Array.isArray(snapshot.walletTransactions)
+      ? [...snapshot.walletTransactions]
+      : [];
+    const maxWalletTxId = this.walletTransactions.reduce((m, tx) => Math.max(m, tx.id), 0);
+    this.nextWalletTxId = Math.max(this.nextWalletTxId, maxWalletTxId + 1);
     this.botButtonsClearedIntentionally =
       this.botButtons.size > 0 ? false : Boolean(snapshot.botButtonsClearedIntentionally);
 
@@ -507,6 +580,7 @@ class InMemoryDatabase {
     this.nextBotCommandId = snapshot.counters.nextBotCommandId;
     this.nextDeferredCancelId = snapshot.counters.nextDeferredCancelId;
     this.rebuildIndexes();
+    this.syncMissingWalletTransactions();
   }
 
   private rebuildIndexes(): void {
@@ -1004,6 +1078,18 @@ class InMemoryDatabase {
       const refUser = this.users.get(validReferrer);
       if (refUser) {
         refUser.balance = roundUsdPrecision(refUser.balance + reward);
+        this.recordWalletTransaction({
+          userId: refUser.telegram_id,
+          type: 'referral_bonus',
+          direction: 'credit',
+          amount: reward,
+          balanceAfter: refUser.balance,
+          status: 'completed',
+          methodOrSource: 'مكافأة إحالة مستخدم',
+          referenceType: 'referral',
+          referenceId: user.account_id,
+          note: `دعوة المستخدم ${user.first_name} (#${user.account_id})`,
+        });
       }
       user.referral_rewarded = true;
     }
@@ -1021,6 +1107,18 @@ class InMemoryDatabase {
       const refUser = this.users.get(user.referred_by);
       if (refUser) {
         refUser.balance = roundUsdPrecision(refUser.balance + reward);
+        this.recordWalletTransaction({
+          userId: refUser.telegram_id,
+          type: 'referral_bonus',
+          direction: 'credit',
+          amount: reward,
+          balanceAfter: refUser.balance,
+          status: 'completed',
+          methodOrSource: 'مكافأة إحالة مستخدم',
+          referenceType: 'referral',
+          referenceId: user.account_id,
+          note: `دعوة المستخدم ${user.first_name} (#${user.account_id})`,
+        });
       }
       user.referral_rewarded = true;
     }
@@ -1047,12 +1145,26 @@ class InMemoryDatabase {
     return Array.from(this.users.values()).sort((a, b) => a.account_id - b.account_id);
   }
 
-  updateBalance(identifier: number, delta: number): UserRecord | null {
+  updateBalance(identifier: number, delta: number, note?: string): UserRecord | null {
     const user = this.findUserByIdOrAccount(identifier);
     if (!user) return null;
     const nextBalance = roundUsdPrecision(user.balance + delta);
     if (nextBalance < 0) return null;
     user.balance = nextBalance;
+    if (Math.abs(delta) > 0) {
+      this.recordWalletTransaction({
+        userId: user.telegram_id,
+        type: 'admin_adjustment',
+        direction: delta >= 0 ? 'credit' : 'debit',
+        amount: roundUsdPrecision(Math.abs(delta)),
+        balanceAfter: nextBalance,
+        status: 'completed',
+        methodOrSource: delta >= 0 ? 'إضافة رصيد من الإدارة' : 'خصم رصيد من الإدارة',
+        referenceType: 'adjustment',
+        referenceId: user.account_id,
+        note: note?.trim() || (delta >= 0 ? 'تعديل رصيد بالزيادة' : 'تعديل رصيد بالخصم'),
+      });
+    }
     this.persist();
     return user;
   }
@@ -1381,6 +1493,23 @@ class InMemoryDatabase {
       created_at: new Date().toISOString(),
     };
     this.deposits.set(id, deposit);
+    this.recordWalletTransaction({
+      userId,
+      type: 'deposit',
+      direction: 'credit',
+      amount: deposit.amount,
+      balanceAfter: user?.balance ?? null,
+      status: 'pending',
+      methodOrSource: method,
+      referenceType: 'deposit',
+      referenceId: deposit.id,
+      note: deposit.receipt_note,
+      currencyCode: deposit.currency_code,
+      currencySymbol: deposit.currency_symbol,
+      originalAmount: deposit.original_amount,
+      exchangeRate: deposit.exchange_rate,
+      createdAt: deposit.created_at,
+    });
     this.persist();
     return deposit;
   }
@@ -1403,6 +1532,31 @@ class InMemoryDatabase {
     if (user) {
       user.balance = roundUsdPrecision(user.balance + dep.amount);
     }
+    const existingTx = this.walletTransactions.find(
+      (tx) => tx.reference_type === 'deposit' && tx.reference_id === dep.id
+    );
+    if (existingTx) {
+      existingTx.status = 'approved';
+      existingTx.balance_after = user?.balance ?? existingTx.balance_after ?? null;
+    } else {
+      this.recordWalletTransaction({
+        userId: dep.user_id,
+        type: 'deposit',
+        direction: 'credit',
+        amount: dep.amount,
+        balanceAfter: user?.balance ?? null,
+        status: 'approved',
+        methodOrSource: dep.method,
+        referenceType: 'deposit',
+        referenceId: dep.id,
+        note: dep.receipt_note,
+        currencyCode: dep.currency_code,
+        currencySymbol: dep.currency_symbol,
+        originalAmount: dep.original_amount,
+        exchangeRate: dep.exchange_rate,
+        createdAt: dep.created_at,
+      });
+    }
     this.persist();
     return dep;
   }
@@ -1411,6 +1565,30 @@ class InMemoryDatabase {
     const dep = this.deposits.get(depositId);
     if (!dep || dep.status !== 'pending') return null;
     dep.status = 'rejected';
+    const existingTx = this.walletTransactions.find(
+      (tx) => tx.reference_type === 'deposit' && tx.reference_id === dep.id
+    );
+    if (existingTx) {
+      existingTx.status = 'rejected';
+    } else {
+      this.recordWalletTransaction({
+        userId: dep.user_id,
+        type: 'deposit',
+        direction: 'credit',
+        amount: dep.amount,
+        balanceAfter: this.users.get(dep.user_id)?.balance ?? null,
+        status: 'rejected',
+        methodOrSource: dep.method,
+        referenceType: 'deposit',
+        referenceId: dep.id,
+        note: dep.receipt_note,
+        currencyCode: dep.currency_code,
+        currencySymbol: dep.currency_symbol,
+        originalAmount: dep.original_amount,
+        exchangeRate: dep.exchange_rate,
+        createdAt: dep.created_at,
+      });
+    }
     this.persist();
     return dep;
   }
@@ -1528,6 +1706,21 @@ class InMemoryDatabase {
     this.indexOrder(order, true);
     if (order.phone_number) {
       this.recordRejectedPhone(order.phone_number);
+    }
+    if (order.cost > 0) {
+      this.recordWalletTransaction({
+        userId: user.telegram_id,
+        type: 'order_debit',
+        direction: 'debit',
+        amount: order.cost,
+        balanceAfter: user.balance,
+        status: 'completed',
+        methodOrSource: resolvedName,
+        referenceType: 'order',
+        referenceId: order.id,
+        note: order.phone_number || order.target_link || `طلب #${order.id}`,
+        createdAt: order.created_at,
+      });
     }
     this.persist();
     return order;
@@ -1758,6 +1951,20 @@ class InMemoryDatabase {
     const user = this.users.get(order.user_id);
     if (user) {
       user.balance = roundUsdPrecision(user.balance + order.cost);
+      if (order.cost > 0) {
+        this.recordWalletTransaction({
+          userId: user.telegram_id,
+          type: 'order_refund',
+          direction: 'credit',
+          amount: order.cost,
+          balanceAfter: user.balance,
+          status: 'completed',
+          methodOrSource: `استرداد تلقائي: ${order.service_name || `طلب #${order.id}`}`,
+          referenceType: 'order',
+          referenceId: order.id,
+          note: order.phone_number || order.target_link || `إلغاء طلب #${order.id}`,
+        });
+      }
     }
     this.indexOrder(order, true);
     this.persist();
@@ -2009,6 +2216,137 @@ class InMemoryDatabase {
     this.webhookAuditLogs = [];
   }
 
+  // ---- Provider Order & Error Logs ----
+  private providerOrderLogs: ProviderOrderLogRecord[] = [];
+  private nextProviderLogId = 1;
+
+  private redactProviderSensitiveText(text?: string | null): string | null {
+    if (!text) return null;
+    let cleaned = String(text)
+      .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, 'Bearer [REDACTED]')
+      .replace(/((?:api_?key|apiKey|key|token|secret)=)([^&\s"']+)/gi, '$1[REDACTED]');
+
+    const envSecretNames = [
+      'FIVESIM_API_KEY',
+      'HERO_SMS_API_KEY',
+      'GRIZZLY_SMS_API_KEY',
+      'SMSPOOL_API_KEY',
+      'VAKSMS_API_KEY',
+      'JAP_API_KEY',
+      'PEAKERR_API_KEY',
+      'SMMKINGS_API_KEY',
+      'BULKFOLLOWS_API_KEY',
+      'TELEGRAM_BOT_TOKEN',
+      'ADMIN_PASSCODE',
+    ];
+    for (const envName of envSecretNames) {
+      const val = (process.env[envName] ?? '').trim();
+      if (val && val.length >= 4 && cleaned.includes(val)) {
+        cleaned = cleaned.split(val).join('[REDACTED]');
+      }
+    }
+
+    cleaned = cleaned.trim();
+    return cleaned ? cleaned.slice(0, 500) : null;
+  }
+
+  recordProviderOrderLog(params: {
+    providerId: string;
+    providerName: string;
+    category: 'sms' | 'smm';
+    action: ProviderLogAction;
+    status: ProviderLogStatus;
+    orderId?: number | null;
+    externalId?: string | null;
+    serviceCode?: string | null;
+    countryId?: string | null;
+    phoneNumber?: string | null;
+    httpStatus?: number | null;
+    latencyMs?: number | null;
+    rawResponse?: string | null;
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    persist?: boolean;
+  }): ProviderOrderLogRecord {
+    const redactedErrorCode = this.redactProviderSensitiveText(params.errorCode);
+    const record: ProviderOrderLogRecord = {
+      id: this.nextProviderLogId++,
+      timestamp: new Date().toISOString(),
+      provider_id: params.providerId.trim().toLowerCase(),
+      provider_name: params.providerName.trim() || params.providerId,
+      category: params.category,
+      action: params.action,
+      status: params.status,
+      order_id: params.orderId ?? null,
+      external_id: params.externalId ?? null,
+      service_code: params.serviceCode ?? null,
+      country_id: params.countryId ?? null,
+      phone_number: params.phoneNumber ?? null,
+      http_status: params.httpStatus ?? null,
+      latency_ms: params.latencyMs ?? null,
+      raw_response: this.redactProviderSensitiveText(params.rawResponse),
+      error_code: redactedErrorCode ? redactedErrorCode.slice(0, 100) : null,
+      error_message: this.redactProviderSensitiveText(params.errorMessage),
+    };
+    this.providerOrderLogs.unshift(record);
+    if (this.providerOrderLogs.length > 500) {
+      this.providerOrderLogs = this.providerOrderLogs.slice(0, 500);
+    }
+    if (params.persist !== false) {
+      this.persist();
+    }
+    return record;
+  }
+
+  getProviderOrderLogs(filter?: {
+    providerId?: string;
+    status?: ProviderLogStatus | 'all';
+    action?: ProviderLogAction | 'all';
+    search?: string;
+  }): ProviderOrderLogRecord[] {
+    const provider = (filter?.providerId ?? 'all').trim().toLowerCase();
+    const status = filter?.status ?? 'all';
+    const action = filter?.action ?? 'all';
+    const q = (filter?.search ?? '').trim().toLowerCase();
+
+    return this.providerOrderLogs.filter((log) => {
+      if (provider !== 'all' && log.provider_id !== provider) return false;
+      if (status !== 'all' && log.status !== status) return false;
+      if (action !== 'all' && log.action !== action) return false;
+      if (!q) return true;
+      return (
+        log.provider_id.includes(q) ||
+        log.provider_name.toLowerCase().includes(q) ||
+        (log.external_id ?? '').toLowerCase().includes(q) ||
+        (log.service_code ?? '').toLowerCase().includes(q) ||
+        (log.country_id ?? '').toLowerCase().includes(q) ||
+        (log.phone_number ?? '').toLowerCase().includes(q) ||
+        (log.error_code ?? '').toLowerCase().includes(q) ||
+        (log.error_message ?? '').toLowerCase().includes(q) ||
+        (log.raw_response ?? '').toLowerCase().includes(q)
+      );
+    });
+  }
+
+  clearProviderOrderLogs(providerId?: string): number {
+    const cleanProvider = (providerId ?? '').trim().toLowerCase();
+    const before = this.providerOrderLogs.length;
+    if (!cleanProvider || cleanProvider === 'all') {
+      this.providerOrderLogs = [];
+    } else {
+      this.providerOrderLogs = this.providerOrderLogs.filter((l) => l.provider_id !== cleanProvider);
+    }
+    const removed = before - this.providerOrderLogs.length;
+    if (removed > 0) {
+      this.persist();
+    }
+    return removed;
+  }
+
+  getAllDeferredCancels(): DeferredCancelRecord[] {
+    return Array.from(this.deferredCancels.values()).sort((a, b) => b.id - a.id);
+  }
+
   // ---- Custom & System Bot Menu Buttons ----
   private seedDefaultBotButtons(): void {
     this.botButtons.clear();
@@ -2178,6 +2516,15 @@ class InMemoryDatabase {
         btn.is_active = isActive;
         this.syncBotButtonToSectionSettings(btn);
       }
+    }
+    this.persist();
+    return this.getBotButtons(true);
+  }
+
+  bulkToggleAllBotButtons(isActive: boolean): BotMenuButtonRecord[] {
+    for (const btn of this.botButtons.values()) {
+      btn.is_active = isActive;
+      this.syncBotButtonToSectionSettings(btn);
     }
     this.persist();
     return this.getBotButtons(true);
@@ -2382,8 +2729,8 @@ class InMemoryDatabase {
     this.botButtonsClearedIntentionally = false;
     this.settings.set('show_herosms_section', '1');
     this.settings.set('show_jap_section', '1');
-    this.settings.set('herosms_section_label', '📱 جميع برمجيات Hero-SMS');
-    this.settings.set('jap_section_label', '🚀 جميع خدمات JAP');
+    this.settings.set('herosms_section_label', '📱 جميع برمجيات الأرقام الفورية');
+    this.settings.set('jap_section_label', '🚀 جميع خدمات السوشيال ميديا');
     this.persist();
     return this.getBotButtons(true);
   }
@@ -2713,6 +3060,139 @@ class InMemoryDatabase {
     this.seedDefaultBotCommands();
     this.persist();
     return this.getBotCommands(true);
+  }
+
+  // ---- Financial & Wallet Transactions Ledger ----
+  private recordWalletTransaction(params: {
+    userId: number;
+    type: WalletTransactionType;
+    direction: 'credit' | 'debit';
+    amount: number;
+    balanceAfter?: number | null;
+    status: WalletTransactionStatus;
+    methodOrSource: string;
+    referenceType: 'deposit' | 'order' | 'adjustment' | 'referral';
+    referenceId?: number | null;
+    note?: string;
+    currencyCode?: string;
+    currencySymbol?: string;
+    originalAmount?: number;
+    exchangeRate?: number;
+    createdAt?: string;
+  }): WalletTransactionRecord {
+    const user = this.users.get(params.userId);
+    const tx: WalletTransactionRecord = {
+      id: this.nextWalletTxId++,
+      user_id: params.userId,
+      user_name: user?.first_name ?? `مستخدم #${params.userId}`,
+      account_id: user?.account_id ?? params.userId,
+      type: params.type,
+      direction: params.direction,
+      amount: roundUsdPrecision(Math.max(0, params.amount)),
+      ...(params.balanceAfter !== undefined ? { balance_after: params.balanceAfter } : {}),
+      status: params.status,
+      method_or_source: params.methodOrSource.trim(),
+      reference_type: params.referenceType,
+      ...(params.referenceId !== undefined ? { reference_id: params.referenceId } : {}),
+      ...(params.note ? { note: params.note.trim() } : {}),
+      ...(params.currencyCode ? { currency_code: params.currencyCode } : {}),
+      ...(params.currencySymbol ? { currency_symbol: params.currencySymbol } : {}),
+      ...(params.originalAmount !== undefined ? { original_amount: params.originalAmount } : {}),
+      ...(params.exchangeRate !== undefined ? { exchange_rate: params.exchangeRate } : {}),
+      created_at: params.createdAt ?? new Date().toISOString(),
+    };
+    this.walletTransactions.unshift(tx);
+    if (this.walletTransactions.length > 2000) {
+      this.walletTransactions = this.walletTransactions.slice(0, 2000);
+    }
+    return tx;
+  }
+
+  private syncMissingWalletTransactions(): void {
+    const existingDeposits = new Set<number>();
+    const existingOrderDebits = new Set<number>();
+    const existingOrderRefunds = new Set<number>();
+
+    for (const tx of this.walletTransactions) {
+      if (tx.reference_type === 'deposit' && tx.reference_id != null) {
+        existingDeposits.add(tx.reference_id);
+        const dep = this.deposits.get(tx.reference_id);
+        if (dep && tx.status !== dep.status) {
+          tx.status = dep.status;
+        }
+      } else if (tx.reference_type === 'order' && tx.reference_id != null) {
+        if (tx.type === 'order_debit') existingOrderDebits.add(tx.reference_id);
+        if (tx.type === 'order_refund') existingOrderRefunds.add(tx.reference_id);
+      }
+    }
+
+    for (const dep of this.deposits.values()) {
+      if (existingDeposits.has(dep.id)) continue;
+      this.recordWalletTransaction({
+        userId: dep.user_id,
+        type: 'deposit',
+        direction: 'credit',
+        amount: dep.amount,
+        balanceAfter: null,
+        status: dep.status,
+        methodOrSource: dep.method,
+        referenceType: 'deposit',
+        referenceId: dep.id,
+        note: dep.receipt_note,
+        currencyCode: dep.currency_code,
+        currencySymbol: dep.currency_symbol,
+        originalAmount: dep.original_amount,
+        exchangeRate: dep.exchange_rate,
+        createdAt: dep.created_at,
+      });
+    }
+
+    for (const order of this.orders.values()) {
+      if (order.cost <= 0) continue;
+      if (!existingOrderDebits.has(order.id)) {
+        this.recordWalletTransaction({
+          userId: order.user_id,
+          type: 'order_debit',
+          direction: 'debit',
+          amount: order.cost,
+          balanceAfter: null,
+          status: 'completed',
+          methodOrSource: order.service_name || `طلب #${order.id}`,
+          referenceType: 'order',
+          referenceId: order.id,
+          note: order.phone_number || order.target_link || `طلب #${order.id}`,
+          createdAt: order.created_at,
+        });
+      }
+      if (order.status === 'cancelled' && !existingOrderRefunds.has(order.id)) {
+        this.recordWalletTransaction({
+          userId: order.user_id,
+          type: 'order_refund',
+          direction: 'credit',
+          amount: order.cost,
+          balanceAfter: null,
+          status: 'completed',
+          methodOrSource: `استرداد تلقائي: ${order.service_name || `طلب #${order.id}`}`,
+          referenceType: 'order',
+          referenceId: order.id,
+          note: order.phone_number || order.target_link || `إلغاء طلب #${order.id}`,
+          createdAt: order.created_at,
+        });
+      }
+    }
+  }
+
+  getWalletTransactions(userId?: number): WalletTransactionRecord[] {
+    this.syncMissingWalletTransactions();
+    const list =
+      userId !== undefined
+        ? this.walletTransactions.filter((tx) => tx.user_id === userId)
+        : this.walletTransactions;
+    return [...list].sort((a, b) => {
+      const timeDiff = Date.parse(b.created_at) - Date.parse(a.created_at);
+      if (Number.isFinite(timeDiff) && timeDiff !== 0) return timeDiff;
+      return b.id - a.id;
+    });
   }
 }
 

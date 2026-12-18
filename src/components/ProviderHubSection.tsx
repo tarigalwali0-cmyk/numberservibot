@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  Activity,
   CheckCircle2,
   Copy,
   ExternalLink,
@@ -26,6 +27,7 @@ interface Props {
   profitMarginDraft: string;
   onProfitMarginChange: (value: string) => void;
   onSyncComplete: () => Promise<void>;
+  onOpenLogs?: (providerId?: string) => void;
   onNotify: NotifyFn;
 }
 
@@ -39,6 +41,7 @@ export default function ProviderHubSection({
   profitMarginDraft,
   onProfitMarginChange,
   onSyncComplete,
+  onOpenLogs,
   onNotify,
 }: Props) {
   const [filterTab, setFilterTab] = useState<ProviderFilterTab>('all');
@@ -234,6 +237,16 @@ export default function ProviderHubSection({
               <RefreshCw className={`h-3.5 w-3.5 ${syncingProviders ? 'animate-spin' : ''}`} />
               <span>{syncingProviders ? 'جاري المزامنة...' : 'مزامنة الكتالوج الكامل الآن'}</span>
             </button>
+            {onOpenLogs && (
+              <button
+                type="button"
+                onClick={() => onOpenLogs('all')}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-xs font-bold text-amber-300 transition hover:bg-amber-500/20"
+              >
+                <Activity className="h-3.5 w-3.5" />
+                <span>سجلات وأخطاء المزودين</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -481,6 +494,17 @@ export default function ProviderHubSection({
                     >
                       <Power className="h-3.5 w-3.5" />
                       <span>{provider.enabled ? 'مفعّل' : 'متوقف'}</span>
+                    </button>
+                  )}
+
+                  {onOpenLogs && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenLogs(provider.id)}
+                      className="inline-flex items-center gap-1 whitespace-nowrap rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-bold text-amber-300 transition hover:bg-amber-500/20"
+                    >
+                      <Activity className="h-3.5 w-3.5" />
+                      <span>السجلات والأخطاء</span>
                     </button>
                   )}
                 </div>

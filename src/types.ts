@@ -67,6 +67,36 @@ export interface DepositRecord {
   created_at: string;
 }
 
+export type WalletTransactionType =
+  | 'deposit'
+  | 'order_debit'
+  | 'order_refund'
+  | 'admin_adjustment'
+  | 'referral_bonus';
+
+export type WalletTransactionStatus = 'pending' | 'approved' | 'rejected' | 'completed';
+
+export interface WalletTransactionRecord {
+  id: number;
+  user_id: number;
+  user_name?: string;
+  account_id?: number;
+  type: WalletTransactionType;
+  direction: 'credit' | 'debit';
+  amount: number;
+  balance_after?: number | null;
+  status: WalletTransactionStatus;
+  method_or_source: string;
+  reference_type: 'deposit' | 'order' | 'adjustment' | 'referral';
+  reference_id?: number | null;
+  note?: string;
+  currency_code?: string;
+  currency_symbol?: string;
+  original_amount?: number;
+  exchange_rate?: number;
+  created_at: string;
+}
+
 export interface OrderRecord {
   id: number;
   user_id: number;
@@ -260,6 +290,7 @@ export interface BootstrapData {
   botButtons: BotMenuButtonRecord[];
   userOrders: OrderRecord[];
   userDeposits: DepositRecord[];
+  userWalletTransactions?: WalletTransactionRecord[];
   currencies?: CurrencyConfig[];
   defaultCurrency?: CurrencyConfig;
   replacementPolicy?: SmsReplacementPolicy;
@@ -278,6 +309,83 @@ export interface WebhookAuditRecord {
   update_id?: number | null;
   status_code: number;
   error?: string | null;
+}
+
+export type ProviderLogStatus = 'success' | 'error';
+
+export type ProviderLogAction =
+  | 'sms_buy'
+  | 'sms_check'
+  | 'sms_cancel'
+  | 'smm_order'
+  | 'smm_status'
+  | 'balance_check'
+  | 'catalog_sync';
+
+export interface ProviderOrderLogRecord {
+  id: number;
+  timestamp: string;
+  provider_id: string;
+  provider_name: string;
+  category: 'sms' | 'smm';
+  action: ProviderLogAction;
+  status: ProviderLogStatus;
+  order_id?: number | null;
+  external_id?: string | null;
+  service_code?: string | null;
+  country_id?: string | null;
+  phone_number?: string | null;
+  http_status?: number | null;
+  latency_ms?: number | null;
+  raw_response?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+}
+
+export interface EnrichedProviderOrderRecord extends OrderRecord {
+  resolved_provider_id: string;
+  resolved_provider_name: string;
+}
+
+export interface DeferredCancelAuditRecord {
+  id: number;
+  order_id: number;
+  user_id: number;
+  provider_id: string;
+  provider_name: string;
+  activation_id: string;
+  phone_number: string;
+  reason: 'banned' | 'no_code' | 'manual';
+  status: 'pending' | 'cancelled' | 'expired' | 'failed';
+  attempts: number;
+  max_attempts: number;
+  last_error: string | null;
+  created_at: string;
+}
+
+export interface ProviderMaintenanceSummary {
+  id: string;
+  name: string;
+  category: 'sms' | 'smm';
+  configured: boolean;
+  enabled: boolean;
+  isPrimary: boolean;
+  envVar: string;
+  endpointHost: string;
+  totalLogs: number;
+  errorLogs: number;
+  totalOrders: number;
+  cancelledOrders: number;
+  lastErrorAt: string | null;
+  lastErrorMessage: string | null;
+}
+
+export interface AdminProviderLogsResponse {
+  ok: boolean;
+  logs: ProviderOrderLogRecord[];
+  providerOrders: EnrichedProviderOrderRecord[];
+  deferredCancels: DeferredCancelAuditRecord[];
+  providerSummaries: ProviderMaintenanceSummary[];
 }
 
 export interface DailyPerformancePoint {
@@ -335,6 +443,8 @@ export interface AdminOverviewData {
   bot: { configured: boolean; running: boolean; username: string };
   providers: { heroSmsConfigured: boolean; japConfigured: boolean };
   providerDirectory: ProviderDirectoryItem[];
+  providerErrorCount?: number;
+  walletTransactions?: WalletTransactionRecord[];
 }
 
 export interface AllowlistedSmsProvider {

@@ -112,9 +112,9 @@ export const CHANNEL_BROADCAST_VARIABLES: ReadonlyArray<ChannelBroadcastVariable
   {
     key: 'provider',
     token: '{{provider}}',
-    label: 'المزود',
-    description: 'اسم المزود أو المنصة المنفذة',
-    sampleValue: 'Hero-SMS',
+    label: 'التنفيذ',
+    description: 'نوع التنفيذ التلقائي للخدمة',
+    sampleValue: 'تنفيذ فوري مباشر',
   },
   {
     key: 'customer_name',
@@ -161,7 +161,7 @@ export const CHANNEL_BROADCAST_PRESETS: ReadonlyArray<ChannelBroadcastPreset> = 
       '',
       '📦 الخدمة: *{{service_name}}*',
       '💵 التكلفة: `{{price}}` • الكمية: `{{quantity}}`',
-      '⚡ المزود: {{provider}} • الحالة: {{status}}',
+      '⚡ القسم: {{service_type}} • الحالة: {{status}}',
       '',
       '👇 اطلب نفس الخدمة الآن بضغطة واحدة:',
       '{{button_link}}',
@@ -304,13 +304,7 @@ export function renderChannelBroadcastMessage(
   const priceStr = `$${formatUsdPrice(Number(payload.cost || 0))}`;
   const serviceLink = buildChannelServiceLink(payload.botUsername, payload.serviceId);
   const botLink = buildChannelBotLink(payload.botUsername);
-  const provider =
-    payload.providerName?.trim() ||
-    (payload.apiType === 'sms'
-      ? 'Hero-SMS'
-      : payload.apiType === 'smm'
-        ? 'JustAnotherPanel'
-        : 'تنفيذ مباشر');
+  const provider = payload.providerName?.trim() || 'تنفيذ مباشر';
   const customerName = payload.customerName?.trim() || 'عميل البوت';
   const dateStr = formatDateLabel(payload.createdAt);
 

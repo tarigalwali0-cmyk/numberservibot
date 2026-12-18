@@ -287,6 +287,16 @@ export function registerAdminBotRoutes(app: Express): void {
     });
   });
 
+  app.post('/api/admin/bot-buttons/bulk-toggle', requireAdminAuth, (req, res) => {
+    const { is_active } = (req.body ?? {}) as { is_active?: unknown };
+    const botButtons = db.bulkToggleAllBotButtons(Boolean(is_active));
+    res.json({
+      ok: true,
+      botButtons,
+      settings: db.getAllSettings(),
+    });
+  });
+
   app.patch('/api/admin/default-buttons/system', requireAdminAuth, (req, res) => {
     const body = (req.body ?? {}) as {
       group?: unknown;

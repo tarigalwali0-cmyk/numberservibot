@@ -163,7 +163,7 @@ export class BaseBotController {
           this.activationPhones.set(`${providerId}:${res.activationId}`, cleanPhone);
           await ctx.reply(
             [
-              `🔄 تم تغيير الرقم مجاناً (${res.providerName || providerId})`,
+              `🔄 تم تغيير الرقم مجاناً`,
               `📞 الرقم الجديد: ${cleanPhone}`,
               `🆔 Activation ID: ${res.activationId}`,
               `💰 رسوم التغيير: $0.00`,
@@ -174,7 +174,7 @@ export class BaseBotController {
         }
         await ctx.reply(
           res.status === 'early_cancel_denied'
-            ? `⏳ ${res.error || 'Provider requires the minimum cooldown before free status=8 cancel. Please retry shortly (no extra fee charged).'}`
+            ? `⏳ ${res.error || 'النظام يشترط مرور المهلة النظامية قبل الإلغاء المجاني. يرجى المحاولة بعد لحظات (بدون أي رسوم إضافية).'}`
             : `⚠️ ${res.error || 'Could not replace number right now.'}`
         );
       }
@@ -189,7 +189,7 @@ export class BaseBotController {
       await ctx.reply(
         res.ok
           ? `✅ تم إلغاء شراء الرقم (${activation_id}) واسترداد المبلغ للمحفظة بدون أي رسوم.`
-          : `✅ تم إلغاء الطلب محلياً وإرسال طلب الإلغاء التلقائي للمزود (${activation_id}): ${res.error || 'قيد المعالجة الخلفية'}`
+          : `✅ تم إلغاء الطلب محلياً وجدولة الإلغاء التلقائي (${activation_id}): ${res.error || 'قيد المعالجة الخلفية'}`
       );
     });
 
@@ -246,7 +246,7 @@ export class BaseBotController {
       '📘 Available Bot Commands:',
       ...BaseBotController.REGISTERED_COMMANDS.map((cmd) => `• ${cmd}`),
       '',
-      'Example: /buy wa 53 grizzlysms',
+      'Example: /buy wa 53',
     ];
     await ctx.reply(lines.join('\n'));
   }
@@ -259,7 +259,7 @@ export class BaseBotController {
     }
     const lines = active.map(
       (m) =>
-        `• ${m.buttonLabel} — $${formatUsdPrice(m.priceUsd)} | /buy ${m.service_id} ${m.country_id} ${m.providerId}`
+        `• ${m.buttonLabel} — $${formatUsdPrice(m.priceUsd)} | /buy ${m.service_id} ${m.country_id}`
     );
     await ctx.reply(
       `📋 Active Mapped SMS Services (${active.length}):\n${lines.join('\n')}`,
@@ -276,7 +276,7 @@ export class BaseBotController {
 
     if (!serviceArg || !countryArg) {
       await ctx.reply(
-        'Usage: /buy <service_id> <country_id> [provider_id]\nExample: /buy wa 53 grizzlysms'
+        'Usage: /buy <service_id> <country_id>\nExample: /buy wa 53'
       );
       return;
     }
@@ -395,7 +395,7 @@ export class BaseBotController {
       );
       await ctx.reply(
         [
-          `✅ Number Purchased via ${result.providerName}`,
+          `✅ Number Purchased Successfully`,
           `📞 Number: ${cleanPhone}`,
           `🆔 Activation ID: ${result.activationId}`,
           `🔑 service_id=${params.service_id} | country_id=${params.country_id}`,
@@ -407,8 +407,8 @@ export class BaseBotController {
     }
 
     await ctx.reply(
-      `⚠️ Purchase failed on ${result.providerName} (service_id=${params.service_id}, country_id=${params.country_id}): ${
-        result.error || 'Provider rejected request'
+      `⚠️ Purchase failed (service_id=${params.service_id}, country_id=${params.country_id}): ${
+        result.error || 'Request rejected'
       }`
     );
   }
@@ -480,7 +480,7 @@ export class BaseBotController {
         error: liveRes.error,
         replyText: liveRes.ok
           ? `✅ Live number allocated: ${liveRes.phoneNumber} (ID: ${liveRes.activationId})`
-          : `⚠️ Provider response: ${liveRes.error || 'Request rejected'}`,
+          : `⚠️ Service response: ${liveRes.error || 'Request rejected'}`,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Validation failed.';

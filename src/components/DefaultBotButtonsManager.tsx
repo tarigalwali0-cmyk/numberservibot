@@ -27,6 +27,7 @@ import {
   REPLY_TEMPLATE_VARIABLES,
 } from '../utils/botStructureStudio';
 import type { NotifyFn } from '../utils/toastQueue';
+import ConfirmModal from './ConfirmModal';
 
 interface Props {
   botButtons: BotMenuButtonRecord[];
@@ -131,6 +132,7 @@ export default function DefaultBotButtonsManager({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [expandedReplyId, setExpandedReplyId] = useState<number | null>(null);
   const [confirmResetAll, setConfirmResetAll] = useState(false);
+  const [confirmBulkHideOpen, setConfirmBulkHideOpen] = useState(false);
 
   // Draft states for inline editing
   const [mainLabelDrafts, setMainLabelDrafts] = useState<Record<number, string>>({});
@@ -347,7 +349,7 @@ export default function DefaultBotButtonsManager({
             <button
               type="button"
               disabled={busyKey !== null}
-              onClick={() => void handleBulkDefaultMain(false)}
+              onClick={() => setConfirmBulkHideOpen(true)}
               className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-bold text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 whitespace-nowrap"
             >
               <EyeOff className="h-3.5 w-3.5" />
@@ -1035,6 +1037,20 @@ export default function DefaultBotButtonsManager({
           </div>
         </div>
       </div>
+
+      <ConfirmModal
+        isOpen={confirmBulkHideOpen}
+        title="تأكيد تعطيل وإخفاء الأزرار الافتراضية"
+        message={`هل أنت متأكد من إخفاء جميع الأزرار الافتراضية الرئيسية (${activeMainDefaultCount} زر نشط حالياً) من واجهة البوت دفعة واحدة؟`}
+        confirmText="نعم، إخفاء الكل"
+        cancelText="إلغاء"
+        isDangerous
+        onConfirm={async () => {
+          setConfirmBulkHideOpen(false);
+          await handleBulkDefaultMain(false);
+        }}
+        onCancel={() => setConfirmBulkHideOpen(false)}
+      />
     </div>
   );
 }

@@ -2,6 +2,7 @@ import type {
   AdminAuthStatus,
   AdminCatalogTestResult,
   AdminOverviewData,
+  AdminProviderLogsResponse,
   BootstrapData,
   BotButtonRowWidth,
   BotButtonStyle,
@@ -15,6 +16,7 @@ import type {
   CurrencyConfig,
   DefaultSystemButtonsConfig,
   DeferredCancelRecord,
+  DepositRecord,
   OrderRecord,
   ProviderCatalogSummaryItem,
   ProviderDirectoryItem,
@@ -26,6 +28,7 @@ import type {
   SmsReplacementPolicy,
   TelegrafStatusInfo,
   UserRecord,
+  WalletTransactionRecord,
   WebhookAuditRecord,
 } from './types';
 
@@ -236,6 +239,42 @@ export const api = {
   clearWebhookAuditLogs: () =>
     request<{ ok: boolean }>('/api/admin/webhook-logs/clear', { method: 'POST' }),
 
+  getProviderLogs: (params?: {
+    providerId?: string;
+    status?: 'all' | 'error' | 'success';
+    action?: string;
+    search?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.providerId) qs.set('providerId', params.providerId);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.action) qs.set('action', params.action);
+    if (params?.search) qs.set('search', params.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<AdminProviderLogsResponse>(`/api/admin/provider-logs${suffix}`);
+  },
+
+  clearProviderLogs: (providerId?: string) =>
+    request<{ ok: boolean; removed: number }>('/api/admin/provider-logs/clear', {
+      method: 'POST',
+      body: JSON.stringify({ providerId: providerId ?? 'all' }),
+    }),
+
+  getFinancialLedger: () =>
+    request<{
+      ok: boolean;
+      transactions: WalletTransactionRecord[];
+      deposits: DepositRecord[];
+      stats: {
+        total_users: number;
+        total_orders: number;
+        orders_volume: number;
+        approved_deposits: number;
+        pending_deposits: number;
+        deposits_volume: number;
+      };
+    }>('/api/admin/financial-ledger'),
+
   approveDeposit: (id: number) =>
     request<{ deposit: unknown }>(`/api/admin/deposits/${id}/approve`, { method: 'POST' }),
 
@@ -412,6 +451,15 @@ export const api = {
   bulkToggleDefaultMainButtons: (is_active: boolean) =>
     request<{ ok: boolean; botButtons: BotMenuButtonRecord[]; settings: Record<string, string> }>(
       '/api/admin/bot-buttons/bulk-default',
+      {
+        method: 'POST',
+        body: JSON.stringify({ is_active }),
+      }
+    ),
+
+  bulkToggleAllBotButtons: (is_active: boolean) =>
+    request<{ ok: boolean; botButtons: BotMenuButtonRecord[]; settings: Record<string, string> }>(
+      '/api/admin/bot-buttons/bulk-toggle',
       {
         method: 'POST',
         body: JSON.stringify({ is_active }),

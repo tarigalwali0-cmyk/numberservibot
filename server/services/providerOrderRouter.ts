@@ -336,6 +336,14 @@ async function resolveLiveSmmServiceId(
   return bestItem?.id ?? catalog.items[0]?.id ?? null;
 }
 
+function recordProviderRouterLog(params: Parameters<typeof db.recordProviderOrderLog>[0]): void {
+  try {
+    db.recordProviderOrderLog(params);
+  } catch {
+    // Non-blocking audit logging
+  }
+}
+
 async function executeSingleProviderSmsAttempt(
   def: ProviderDefinition,
   apiKey: string,
@@ -343,6 +351,7 @@ async function executeSingleProviderSmsAttempt(
   cleanCountry: string,
   fetchImpl: typeof fetch
 ): Promise<ProviderSmsBuyResult> {
+  const startedAt = Date.now();
   try {
     // 1. SMS-Activate compatible protocol (Hero-SMS, GrizzlySMS)
     if (def.protocol === 'sms-activate-compat') {
@@ -355,27 +364,59 @@ async function executeSingleProviderSmsAttempt(
 
       const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
       const text = (await res.text()).trim();
+      const latencyMs = Date.now() - startedAt;
       if (text.includes('ACCESS_NUMBER')) {
         const parts = text.split(':');
         if (parts.length >= 3) {
+          const activationId = parts[1].trim();
+          const phoneNumber = normalizePhoneDigits(parts[2]);
+          recordProviderRouterLog({
+            providerId: def.id,
+            providerName: def.name,
+            category: 'sms',
+            action: 'sms_buy',
+            status: 'success',
+            externalId: activationId,
+            serviceCode: cleanService,
+            countryId: cleanCountry,
+            phoneNumber,
+            httpStatus: res.status,
+            latencyMs,
+            rawResponse: text,
+          });
           return {
             ok: true,
             providerLive: true,
             providerId: def.id,
             providerName: def.name,
-            activationId: parts[1].trim(),
-            phoneNumber: normalizePhoneDigits(parts[2]),
+            activationId,
+            phoneNumber,
             smsServiceCode: cleanService,
             smsCountryId: cleanCountry,
           };
         }
       }
+      const errMsg = `${translateHeroSmsError(text)} — لم يتم خصم أي رصيد.`;
+      recordProviderRouterLog({
+        providerId: def.id,
+        providerName: def.name,
+        category: 'sms',
+        action: 'sms_buy',
+        status: 'error',
+        serviceCode: cleanService,
+        countryId: cleanCountry,
+        httpStatus: res.status,
+        latencyMs,
+        rawResponse: text,
+        errorCode: text.split(':')[0] || `HTTP_${res.status}`,
+        errorMessage: errMsg,
+      });
       return {
         ok: false,
         providerLive: true,
         providerId: def.id,
         providerName: def.name,
-        error: `${translateHeroSmsError(text)} (${def.name}) — لم يتم خصم أي رصيد.`,
+        error: errMsg,
       };
     }
 
@@ -393,32 +434,78 @@ async function executeSingleProviderSmsAttempt(
         signal: AbortSignal.timeout(15000),
       });
       const text = (await res.text()).trim();
+      const latencyMs = Date.now() - startedAt;
       if (!res.ok) {
+        const errMsg = `تعذر حجز الرقم (${text || `HTTP ${res.status}`}). لم يتم خصم أي رصيد.`;
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_buy',
+          status: 'error',
+          serviceCode: cleanService,
+          countryId: cleanCountry.toLowerCase() || 'any',
+          httpStatus: res.status,
+          latencyMs,
+          rawResponse: text || `HTTP ${res.status}`,
+          errorCode: `HTTP_${res.status}`,
+          errorMessage: errMsg,
+        });
         return {
           ok: false,
           providerLive: true,
           providerId: def.id,
           providerName: def.name,
-          error: `تعذر حجز الرقم من 5sim (${text || `HTTP ${res.status}`}). لم يتم خصم أي رصيد.`,
+          error: errMsg,
         };
       }
       const data = JSON.parse(text) as { id?: number | string; phone?: string };
       if (!data.id || !data.phone) {
+        const errMsg = 'استجابة غير مكتملة عند حجز الرقم. لم يتم خصم أي رصيد.';
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_buy',
+          status: 'error',
+          serviceCode: cleanService,
+          countryId: cleanCountry.toLowerCase() || 'any',
+          httpStatus: res.status,
+          latencyMs,
+          rawResponse: text,
+          errorCode: 'INCOMPLETE_RESPONSE',
+          errorMessage: errMsg,
+        });
         return {
           ok: false,
           providerLive: true,
           providerId: def.id,
           providerName: def.name,
-          error: 'استجابة غير مكتملة من 5sim عند حجز الرقم. لم يتم خصم أي رصيد.',
+          error: errMsg,
         };
       }
+      const phoneNumber = normalizePhoneDigits(String(data.phone));
+      recordProviderRouterLog({
+        providerId: def.id,
+        providerName: def.name,
+        category: 'sms',
+        action: 'sms_buy',
+        status: 'success',
+        externalId: String(data.id),
+        serviceCode: cleanService,
+        countryId: cleanCountry.toLowerCase() || 'any',
+        phoneNumber,
+        httpStatus: res.status,
+        latencyMs,
+        rawResponse: text,
+      });
       return {
         ok: true,
         providerLive: true,
         providerId: def.id,
         providerName: def.name,
         activationId: String(data.id),
-        phoneNumber: normalizePhoneDigits(String(data.phone)),
+        phoneNumber,
         smsServiceCode: cleanService,
         smsCountryId: cleanCountry.toLowerCase() || 'any',
       };
@@ -454,25 +541,56 @@ async function executeSingleProviderSmsAttempt(
         message?: string;
         error?: string;
       };
+      const latencyMs = Date.now() - startedAt;
       const phone = data.phonenumber || data.number;
       if (data.success && data.order_id && phone) {
+        const phoneNumber = normalizePhoneDigits(String(phone));
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_buy',
+          status: 'success',
+          externalId: String(data.order_id),
+          serviceCode: resolvedService,
+          countryId: cleanCountry || '1',
+          phoneNumber,
+          httpStatus: res.status,
+          latencyMs,
+          rawResponse: JSON.stringify(data),
+        });
         return {
           ok: true,
           providerLive: true,
           providerId: def.id,
           providerName: def.name,
           activationId: String(data.order_id),
-          phoneNumber: normalizePhoneDigits(String(phone)),
+          phoneNumber,
           smsServiceCode: resolvedService,
           smsCountryId: cleanCountry || '1',
         };
       }
+      const errMsg = `${data.message || data.error || 'تعذر حجز الرقم حالياً'} — لم يتم خصم أي رصيد.`;
+      recordProviderRouterLog({
+        providerId: def.id,
+        providerName: def.name,
+        category: 'sms',
+        action: 'sms_buy',
+        status: 'error',
+        serviceCode: resolvedService,
+        countryId: cleanCountry || '1',
+        httpStatus: res.status,
+        latencyMs,
+        rawResponse: JSON.stringify(data),
+        errorCode: data.error ? String(data.error) : `HTTP_${res.status}`,
+        errorMessage: errMsg,
+      });
       return {
         ok: false,
         providerLive: true,
         providerId: def.id,
         providerName: def.name,
-        error: `${data.message || data.error || 'تعذر حجز الرقم من SMSPool'} — لم يتم خصم أي رصيد.`,
+        error: errMsg,
       };
     }
 
@@ -484,24 +602,55 @@ async function executeSingleProviderSmsAttempt(
       url.searchParams.set('country', cleanCountry.toLowerCase() || 'ru');
       const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
       const data = (await res.json()) as { idNum?: string; tel?: number | string; error?: string };
+      const latencyMs = Date.now() - startedAt;
       if (data.idNum && data.tel) {
+        const phoneNumber = normalizePhoneDigits(String(data.tel));
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_buy',
+          status: 'success',
+          externalId: String(data.idNum),
+          serviceCode: cleanService,
+          countryId: cleanCountry.toLowerCase() || 'ru',
+          phoneNumber,
+          httpStatus: res.status,
+          latencyMs,
+          rawResponse: JSON.stringify(data),
+        });
         return {
           ok: true,
           providerLive: true,
           providerId: def.id,
           providerName: def.name,
           activationId: String(data.idNum),
-          phoneNumber: normalizePhoneDigits(String(data.tel)),
+          phoneNumber,
           smsServiceCode: cleanService,
           smsCountryId: cleanCountry.toLowerCase() || 'ru',
         };
       }
+      const errMsg = `${data.error || 'لا تتوفر أرقام شاغرة حالياً'} — لم يتم خصم أي رصيد.`;
+      recordProviderRouterLog({
+        providerId: def.id,
+        providerName: def.name,
+        category: 'sms',
+        action: 'sms_buy',
+        status: 'error',
+        serviceCode: cleanService,
+        countryId: cleanCountry.toLowerCase() || 'ru',
+        httpStatus: res.status,
+        latencyMs,
+        rawResponse: JSON.stringify(data),
+        errorCode: data.error ? String(data.error) : `HTTP_${res.status}`,
+        errorMessage: errMsg,
+      });
       return {
         ok: false,
         providerLive: true,
         providerId: def.id,
         providerName: def.name,
-        error: `${data.error || 'لا تتوفر أرقام شاغرة حالياً في Vak-SMS'} — لم يتم خصم أي رصيد.`,
+        error: errMsg,
       };
     }
 
@@ -510,18 +659,31 @@ async function executeSingleProviderSmsAttempt(
       providerLive: false,
       providerId: def.id,
       providerName: def.name,
-      error: `بروتوكول مزود ${def.name} غير مدعوم.`,
+      error: 'نوع الخدمة غير مدعوم حالياً.',
     };
   } catch (err) {
+    const errMsg =
+      err instanceof Error
+        ? `${err.message}`
+        : 'فشل الاتصال بالخدمة حالياً. لم يتم خصم أي رصيد.';
+    recordProviderRouterLog({
+      providerId: def.id,
+      providerName: def.name,
+      category: 'sms',
+      action: 'sms_buy',
+      status: 'error',
+      serviceCode: cleanService,
+      countryId: cleanCountry,
+      latencyMs: Date.now() - startedAt,
+      errorCode: 'NETWORK_EXCEPTION',
+      errorMessage: errMsg,
+    });
     return {
       ok: false,
       providerLive: true,
       providerId: def.id,
       providerName: def.name,
-      error:
-        err instanceof Error
-          ? `${err.message} (${def.name})`
-          : `فشل الاتصال بـ ${def.name}. لم يتم خصم أي رصيد.`,
+      error: errMsg,
     };
   }
 }
@@ -548,7 +710,7 @@ export async function executeProviderSmsOrder(
       providerLive: false,
       providerId,
       providerName: providerId,
-      error: 'مزود الأرقام المحدد غير مدعوم.',
+      error: 'خدمة الأرقام المحددة غير مدعومة.',
     };
   }
 
@@ -572,12 +734,24 @@ export async function executeProviderSmsOrder(
         smsCountryId: cleanCountry,
       };
     }
+    const errMsg = 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر. لم يتم خصم أي رصيد.';
+    recordProviderRouterLog({
+      providerId: def.id,
+      providerName: def.name,
+      category: 'sms',
+      action: 'sms_buy',
+      status: 'error',
+      serviceCode: cleanService,
+      countryId: cleanCountry,
+      errorCode: 'MISSING_API_KEY',
+      errorMessage: errMsg,
+    });
     return {
       ok: false,
       providerLive: false,
       providerId: def.id,
       providerName: def.name,
-      error: `مفتاح مزود ${def.name} (${def.envVar}) غير مضبوط في إعدادات السيرفر (Secrets). لم يتم خصم أي رصيد.`,
+      error: errMsg,
     };
   }
 
@@ -633,7 +807,7 @@ export async function executeProviderSmsOrder(
       providerLive: true,
       providerId: def.id,
       providerName: def.name,
-      error: `لم تتوفر أرقام نظيفة غير مكررة في ${def.name} حالياً. لم يتم خصم أي رصيد.`,
+      error: 'لم تتوفر أرقام نظيفة غير مكررة حالياً. لم يتم خصم أي رصيد.',
     }
   );
 }
@@ -648,17 +822,18 @@ export async function checkProviderSmsCode(
 ): Promise<ProviderSmsCheckResult> {
   const def = getProviderDefinition(providerId);
   if (!def || def.category !== 'sms') {
-    return { status: 'error', message: 'مزود الأرقام غير معروف.' };
+    return { status: 'error', message: 'خدمة الأرقام غير معروفة.' };
   }
   const apiKey = getProviderApiKey(def);
   if (!apiKey) {
     return {
       status: 'error',
       providerName: def.name,
-      message: `مفتاح ${def.envVar} غير مضبوط في السيرفر.`,
+      message: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.',
     };
   }
 
+  const startedAt = Date.now();
   try {
     if (def.protocol === 'sms-activate-compat') {
       const url = new URL(def.endpointUrl);
@@ -669,13 +844,23 @@ export async function checkProviderSmsCode(
       const text = (await res.text()).trim();
       if (text.includes('STATUS_OK')) {
         const code = text.split(':')[1]?.trim() || text;
-        // Mark activation finished (status=6)
         const finishUrl = new URL(def.endpointUrl);
         finishUrl.searchParams.set('api_key', apiKey);
         finishUrl.searchParams.set('action', 'setStatus');
         finishUrl.searchParams.set('status', '6');
         finishUrl.searchParams.set('id', activationId);
         await fetchImpl(finishUrl, { signal: AbortSignal.timeout(10000) }).catch(() => {});
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_check',
+          status: 'success',
+          externalId: activationId,
+          httpStatus: res.status,
+          latencyMs: Date.now() - startedAt,
+          rawResponse: text,
+        });
         return { status: 'ok', code, providerName: def.name };
       }
       if (text.includes('STATUS_CANCEL')) return { status: 'cancelled', providerName: def.name };
@@ -688,6 +873,24 @@ export async function checkProviderSmsCode(
         headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
         signal: AbortSignal.timeout(15000),
       });
+      if (!res.ok) {
+        const errText = (await res.text()).trim();
+        const errMsg = `فشل فحص الكود (${errText || `HTTP ${res.status}`}).`;
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_check',
+          status: 'error',
+          externalId: activationId,
+          httpStatus: res.status,
+          latencyMs: Date.now() - startedAt,
+          rawResponse: errText || `HTTP ${res.status}`,
+          errorCode: `HTTP_${res.status}`,
+          errorMessage: errMsg,
+        });
+        return { status: 'error', providerName: def.name, message: errMsg };
+      }
       const data = (await res.json()) as {
         status?: string;
         sms?: Array<{ code?: string; text?: string }>;
@@ -698,6 +901,17 @@ export async function checkProviderSmsCode(
           headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
           signal: AbortSignal.timeout(10000),
         }).catch(() => {});
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_check',
+          status: 'success',
+          externalId: activationId,
+          httpStatus: res.status,
+          latencyMs: Date.now() - startedAt,
+          rawResponse: JSON.stringify({ status: data.status, code: firstCode }),
+        });
         return { status: 'ok', code: String(firstCode), providerName: def.name };
       }
       if (data.status === 'CANCELED' || data.status === 'TIMEOUT') {
@@ -715,6 +929,17 @@ export async function checkProviderSmsCode(
       });
       const data = (await res.json()) as { status?: number; sms?: string; full_sms?: string };
       if (data.sms || data.status === 3) {
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_check',
+          status: 'success',
+          externalId: activationId,
+          httpStatus: res.status,
+          latencyMs: Date.now() - startedAt,
+          rawResponse: JSON.stringify(data),
+        });
         return {
           status: 'ok',
           code: String(data.sms || data.full_sms || ''),
@@ -732,17 +957,55 @@ export async function checkProviderSmsCode(
       const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
       const data = (await res.json()) as { smsCode?: string | null; error?: string };
       if (data.smsCode) {
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_check',
+          status: 'success',
+          externalId: activationId,
+          httpStatus: res.status,
+          latencyMs: Date.now() - startedAt,
+          rawResponse: JSON.stringify(data),
+        });
         return { status: 'ok', code: String(data.smsCode), providerName: def.name };
+      }
+      if (data.error) {
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_check',
+          status: 'error',
+          externalId: activationId,
+          httpStatus: res.status,
+          latencyMs: Date.now() - startedAt,
+          rawResponse: JSON.stringify(data),
+          errorCode: String(data.error),
+          errorMessage: data.error,
+        });
       }
       return { status: 'waiting', providerName: def.name };
     }
 
     return { status: 'error', providerName: def.name, message: 'بروتوكول غير مدعوم.' };
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'خطأ في الاتصال بالخدمة حالياً.';
+    recordProviderRouterLog({
+      providerId: def.id,
+      providerName: def.name,
+      category: 'sms',
+      action: 'sms_check',
+      status: 'error',
+      externalId: activationId,
+      latencyMs: Date.now() - startedAt,
+      errorCode: 'NETWORK_EXCEPTION',
+      errorMessage: errMsg,
+    });
     return {
       status: 'error',
       providerName: def.name,
-      message: err instanceof Error ? err.message : `خطأ في الاتصال بمزود ${def.name}.`,
+      message: errMsg,
     };
   }
 }
@@ -757,17 +1020,18 @@ export async function cancelProviderSmsActivation(
 ): Promise<ProviderSmsCancelResult> {
   const def = getProviderDefinition(providerId);
   if (!def || def.category !== 'sms') {
-    return { ok: false, error: 'مزود الأرقام غير معروف.' };
+    return { ok: false, error: 'خدمة الأرقام غير معروفة.' };
   }
   const apiKey = getProviderApiKey(def);
   if (!apiKey) {
     return {
       ok: false,
       providerName: def.name,
-      error: `مفتاح ${def.envVar} غير مضبوط في السيرفر.`,
+      error: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.',
     };
   }
 
+  const startedAt = Date.now();
   try {
     if (def.protocol === 'sms-activate-compat') {
       const url = new URL(def.endpointUrl);
@@ -777,18 +1041,58 @@ export async function cancelProviderSmsActivation(
       url.searchParams.set('id', activationId);
       const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
       const text = (await res.text()).trim();
+      const latencyMs = Date.now() - startedAt;
       if (text.includes('ACCESS') || text.includes('NO_ACTIVATION')) {
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_cancel',
+          status: 'success',
+          externalId: activationId,
+          httpStatus: res.status,
+          latencyMs,
+          rawResponse: text,
+        });
         return { ok: true, providerName: def.name };
       }
       if (text.includes('EARLY_CANCEL_DENIED')) {
+        const errMsg = 'النظام يشترط مرور دقيقتين على الأقل من وقت الحجز قبل إلغاء أو استبدال هذا الرقم.';
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_cancel',
+          status: 'error',
+          externalId: activationId,
+          httpStatus: res.status,
+          latencyMs,
+          rawResponse: text,
+          errorCode: 'EARLY_CANCEL_DENIED',
+          errorMessage: errMsg,
+        });
         return {
           ok: false,
           earlyCancel: true,
           providerName: def.name,
-          error: `مزود ${def.name} يشترط مرور دقيقتين على الأقل من وقت الحجز قبل إلغاء أو استبدال هذا الرقم.`,
+          error: errMsg,
         };
       }
-      return { ok: false, providerName: def.name, error: translateHeroSmsError(text) };
+      const errMsg = translateHeroSmsError(text);
+      recordProviderRouterLog({
+        providerId: def.id,
+        providerName: def.name,
+        category: 'sms',
+        action: 'sms_cancel',
+        status: 'error',
+        externalId: activationId,
+        httpStatus: res.status,
+        latencyMs,
+        rawResponse: text,
+        errorCode: text.split(':')[0] || `HTTP_${res.status}`,
+        errorMessage: errMsg,
+      });
+      return { ok: false, providerName: def.name, error: errMsg };
     }
 
     if (def.protocol === '5sim-rest') {
@@ -797,8 +1101,36 @@ export async function cancelProviderSmsActivation(
         headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
         signal: AbortSignal.timeout(15000),
       });
-      if (res.ok) return { ok: true, providerName: def.name };
-      return { ok: false, providerName: def.name, error: `تعذر إلغاء الحجز لدى 5sim (HTTP ${res.status}).` };
+      const latencyMs = Date.now() - startedAt;
+      if (res.ok) {
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_cancel',
+          status: 'success',
+          externalId: activationId,
+          httpStatus: res.status,
+          latencyMs,
+        });
+        return { ok: true, providerName: def.name };
+      }
+      const errText = (await res.text().catch(() => '')).trim();
+      const errMsg = `تعذر إلغاء الحجز (${errText || `HTTP ${res.status}`}).`;
+      recordProviderRouterLog({
+        providerId: def.id,
+        providerName: def.name,
+        category: 'sms',
+        action: 'sms_cancel',
+        status: 'error',
+        externalId: activationId,
+        httpStatus: res.status,
+        latencyMs,
+        rawResponse: errText || `HTTP ${res.status}`,
+        errorCode: `HTTP_${res.status}`,
+        errorMessage: errMsg,
+      });
+      return { ok: false, providerName: def.name, error: errMsg };
     }
 
     if (def.protocol === 'smspool-rest') {
@@ -809,8 +1141,36 @@ export async function cancelProviderSmsActivation(
         signal: AbortSignal.timeout(15000),
       });
       const data = (await res.json()) as { success?: number | boolean; message?: string };
-      if (data.success) return { ok: true, providerName: def.name };
-      return { ok: false, providerName: def.name, error: data.message || 'تعذر إلغاء الحجز لدى SMSPool.' };
+      const latencyMs = Date.now() - startedAt;
+      if (data.success) {
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_cancel',
+          status: 'success',
+          externalId: activationId,
+          httpStatus: res.status,
+          latencyMs,
+          rawResponse: JSON.stringify(data),
+        });
+        return { ok: true, providerName: def.name };
+      }
+      const errMsg = data.message || 'تعذر إلغاء الحجز حالياً.';
+      recordProviderRouterLog({
+        providerId: def.id,
+        providerName: def.name,
+        category: 'sms',
+        action: 'sms_cancel',
+        status: 'error',
+        externalId: activationId,
+        httpStatus: res.status,
+        latencyMs,
+        rawResponse: JSON.stringify(data),
+        errorCode: 'CANCEL_FAILED',
+        errorMessage: errMsg,
+      });
+      return { ok: false, providerName: def.name, error: errMsg };
     }
 
     if (def.protocol === 'vaksms-rest') {
@@ -820,16 +1180,56 @@ export async function cancelProviderSmsActivation(
       url.searchParams.set('idNum', activationId);
       const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
       const data = (await res.json()) as { status?: string; error?: string };
-      if (data.status === 'update' || !data.error) return { ok: true, providerName: def.name };
-      return { ok: false, providerName: def.name, error: data.error || 'تعذر إلغاء الحجز لدى Vak-SMS.' };
+      const latencyMs = Date.now() - startedAt;
+      if (data.status === 'update' || !data.error) {
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_cancel',
+          status: 'success',
+          externalId: activationId,
+          httpStatus: res.status,
+          latencyMs,
+          rawResponse: JSON.stringify(data),
+        });
+        return { ok: true, providerName: def.name };
+      }
+      const errMsg = data.error || 'تعذر إلغاء الحجز حالياً.';
+      recordProviderRouterLog({
+        providerId: def.id,
+        providerName: def.name,
+        category: 'sms',
+        action: 'sms_cancel',
+        status: 'error',
+        externalId: activationId,
+        httpStatus: res.status,
+        latencyMs,
+        rawResponse: JSON.stringify(data),
+        errorCode: String(data.error || 'CANCEL_FAILED'),
+        errorMessage: errMsg,
+      });
+      return { ok: false, providerName: def.name, error: errMsg };
     }
 
-    return { ok: false, providerName: def.name, error: 'بروتوكول مزود غير مدعوم.' };
+    return { ok: false, providerName: def.name, error: 'نوع الخدمة غير مدعوم.' };
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'تعذر الاتصال بالخدمة حالياً.';
+    recordProviderRouterLog({
+      providerId: def.id,
+      providerName: def.name,
+      category: 'sms',
+      action: 'sms_cancel',
+      status: 'error',
+      externalId: activationId,
+      latencyMs: Date.now() - startedAt,
+      errorCode: 'NETWORK_EXCEPTION',
+      errorMessage: errMsg,
+    });
     return {
       ok: false,
       providerName: def.name,
-      error: err instanceof Error ? err.message : `تعذر الاتصال بـ ${def.name}.`,
+      error: errMsg,
     };
   }
 }
@@ -856,7 +1256,7 @@ export async function executeProviderSmmOrder(
       providerLive: false,
       providerId,
       providerName: providerId,
-      error: 'مزود السوشيال ميديا المحدد غير مدعوم.',
+      error: 'خدمة السوشيال ميديا المحددة غير مدعومة.',
     };
   }
 
@@ -871,15 +1271,27 @@ export async function executeProviderSmmOrder(
         externalOrderId: undefined,
       };
     }
+    const errMsg = 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر. لم يتم خصم أي رصيد.';
+    recordProviderRouterLog({
+      providerId: def.id,
+      providerName: def.name,
+      category: 'smm',
+      action: 'smm_order',
+      status: 'error',
+      serviceCode: opts.apiServiceId ?? opts.serviceName,
+      errorCode: 'MISSING_API_KEY',
+      errorMessage: errMsg,
+    });
     return {
       ok: false,
       providerLive: false,
       providerId: def.id,
       providerName: def.name,
-      error: `مفتاح مزود ${def.name} (${def.envVar}) غير مضبوط في إعدادات السيرفر (Secrets). لم يتم خصم أي رصيد.`,
+      error: errMsg,
     };
   }
 
+  const startedAt = Date.now();
   const resolvedServiceId = await resolveLiveSmmServiceId(
     def,
     opts.apiServiceId,
@@ -889,12 +1301,24 @@ export async function executeProviderSmmOrder(
   );
 
   if (!resolvedServiceId) {
+    const errMsg = 'تعذر مطابقة رقم الخدمة تلقائياً. يرجى مراجعة إدارة البوت.';
+    recordProviderRouterLog({
+      providerId: def.id,
+      providerName: def.name,
+      category: 'smm',
+      action: 'smm_order',
+      status: 'error',
+      serviceCode: opts.apiServiceId ?? opts.serviceName,
+      latencyMs: Date.now() - startedAt,
+      errorCode: 'SERVICE_NOT_RESOLVED',
+      errorMessage: errMsg,
+    });
     return {
       ok: false,
       providerLive: true,
       providerId: def.id,
       providerName: def.name,
-      error: `تعذر مطابقة رقم الخدمة (API Service ID) في موقع ${def.name}. يرجى مراجعة ربط الخدمة.`,
+      error: errMsg,
     };
   }
 
@@ -912,7 +1336,20 @@ export async function executeProviderSmmOrder(
       signal: AbortSignal.timeout(20000),
     });
     const data = (await res.json()) as { order?: number | string; error?: string };
+    const latencyMs = Date.now() - startedAt;
     if (data.order !== undefined) {
+      recordProviderRouterLog({
+        providerId: def.id,
+        providerName: def.name,
+        category: 'smm',
+        action: 'smm_order',
+        status: 'success',
+        externalId: String(data.order),
+        serviceCode: resolvedServiceId,
+        httpStatus: res.status,
+        latencyMs,
+        rawResponse: JSON.stringify(data),
+      });
       return {
         ok: true,
         providerLive: true,
@@ -922,25 +1359,51 @@ export async function executeProviderSmmOrder(
         resolvedServiceId,
       };
     }
+    const errMsg = `${translateJapError(data.error || '')} — لم يتم خصم أي رصيد.`;
+    recordProviderRouterLog({
+      providerId: def.id,
+      providerName: def.name,
+      category: 'smm',
+      action: 'smm_order',
+      status: 'error',
+      serviceCode: resolvedServiceId,
+      httpStatus: res.status,
+      latencyMs,
+      rawResponse: JSON.stringify(data),
+      errorCode: data.error ? String(data.error).slice(0, 60) : `HTTP_${res.status}`,
+      errorMessage: errMsg,
+    });
     return {
       ok: false,
       providerLive: true,
       providerId: def.id,
       providerName: def.name,
       resolvedServiceId,
-      error: `${translateJapError(data.error || '')} (${def.name}) — لم يتم خصم أي رصيد.`,
+      error: errMsg,
     };
   } catch (err) {
+    const errMsg =
+      err instanceof Error
+        ? `${err.message}`
+        : 'فشل إرسال الطلب حالياً. لم يتم خصم أي رصيد.';
+    recordProviderRouterLog({
+      providerId: def.id,
+      providerName: def.name,
+      category: 'smm',
+      action: 'smm_order',
+      status: 'error',
+      serviceCode: resolvedServiceId,
+      latencyMs: Date.now() - startedAt,
+      errorCode: 'NETWORK_EXCEPTION',
+      errorMessage: errMsg,
+    });
     return {
       ok: false,
       providerLive: true,
       providerId: def.id,
       providerName: def.name,
       resolvedServiceId,
-      error:
-        err instanceof Error
-          ? `${err.message} (${def.name})`
-          : `فشل إرسال الطلب إلى ${def.name}. لم يتم خصم أي رصيد.`,
+      error: errMsg,
     };
   }
 }
@@ -955,7 +1418,7 @@ export async function checkProviderSmmOrderStatus(
 ): Promise<ProviderSmmStatusResult> {
   const def = getProviderDefinition(providerId);
   if (!def || def.category !== 'smm') {
-    return { ok: false, providerId, providerName: providerId, error: 'مزود السوشيال غير معروف.' };
+    return { ok: false, providerId, providerName: providerId, error: 'خدمة السوشيال غير معروفة.' };
   }
   const apiKey = getProviderApiKey(def);
   if (!apiKey) {
@@ -963,10 +1426,11 @@ export async function checkProviderSmmOrderStatus(
       ok: false,
       providerId: def.id,
       providerName: def.name,
-      error: `مفتاح ${def.envVar} غير مضبوط في السيرفر.`,
+      error: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.',
     };
   }
 
+  const startedAt = Date.now();
   try {
     const body = new URLSearchParams({
       key: apiKey,
@@ -986,12 +1450,27 @@ export async function checkProviderSmmOrderStatus(
       currency?: string;
       error?: string;
     };
+    const latencyMs = Date.now() - startedAt;
     if (data.error) {
+      const errMsg = translateJapError(data.error);
+      recordProviderRouterLog({
+        providerId: def.id,
+        providerName: def.name,
+        category: 'smm',
+        action: 'smm_status',
+        status: 'error',
+        externalId: externalOrderId,
+        httpStatus: res.status,
+        latencyMs,
+        rawResponse: JSON.stringify(data),
+        errorCode: String(data.error).slice(0, 60),
+        errorMessage: errMsg,
+      });
       return {
         ok: false,
         providerId: def.id,
         providerName: def.name,
-        error: translateJapError(data.error),
+        error: errMsg,
       };
     }
     return {
@@ -1005,11 +1484,23 @@ export async function checkProviderSmmOrderStatus(
       currency: data.currency,
     };
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'تعذر فحص حالة الطلب حالياً.';
+    recordProviderRouterLog({
+      providerId: def.id,
+      providerName: def.name,
+      category: 'smm',
+      action: 'smm_status',
+      status: 'error',
+      externalId: externalOrderId,
+      latencyMs: Date.now() - startedAt,
+      errorCode: 'NETWORK_EXCEPTION',
+      errorMessage: errMsg,
+    });
     return {
       ok: false,
       providerId: def.id,
       providerName: def.name,
-      error: err instanceof Error ? err.message : `تعذر فحص حالة الطلب من ${def.name}.`,
+      error: errMsg,
     };
   }
 }

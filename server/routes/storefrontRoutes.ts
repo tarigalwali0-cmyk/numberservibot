@@ -135,6 +135,7 @@ export function registerStorefrontRoutes(app: Express): void {
       botButtons: db.getBotButtons(false),
       userOrders: db.getUserOrders(currentUser.telegram_id, 25),
       userDeposits: db.getDeposits(currentUser.telegram_id),
+      userWalletTransactions: db.getWalletTransactions(currentUser.telegram_id),
       currencies: db.getCurrencies(false),
       defaultCurrency: db.getDefaultCurrency(),
       replacementPolicy: getSmsReplacementPolicy(),

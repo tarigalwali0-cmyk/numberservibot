@@ -118,6 +118,8 @@ export const BotButtonsManager: React.FC<Props> = ({
   const [clearingAll, setClearingAll] = useState(false);
   const [confirmResetDefaults, setConfirmResetDefaults] = useState(false);
   const [resettingDefaults, setResettingDefaults] = useState(false);
+  const [bulkToggleTarget, setBulkToggleTarget] = useState<boolean | null>(null);
+  const [bulkTogglingAll, setBulkTogglingAll] = useState(false);
 
   // Inline editing state
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -629,6 +631,28 @@ export const BotButtonsManager: React.FC<Props> = ({
       onNotify(err instanceof Error ? err.message : 'تعذر تنظيف الأزرار.', 'error');
     } finally {
       setCleaningUp(false);
+    }
+  };
+
+  const handleBulkToggleAllButtons = async () => {
+    if (bulkToggleTarget === null) return;
+    const nextActive = bulkToggleTarget;
+    setBulkToggleTarget(null);
+    setBulkTogglingAll(true);
+    try {
+      await api.bulkToggleAllBotButtons(nextActive);
+      await onRefresh();
+      onNotify(
+        nextActive
+          ? `تم تفعيل وإظهار جميع أزرار البوت (${buttons.length} زر) بنجاح.`
+          : `تم تعطيل وإخفاء جميع أزرار البوت (${buttons.length} زر) دفعة واحدة.`,
+        nextActive ? 'success' : 'info',
+        { title: nextActive ? 'تفعيل جميع الأزرار' : 'تعطيل جميع الأزرار' }
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر تحديث حالة جميع الأزرار.', 'error');
+    } finally {
+      setBulkTogglingAll(false);
     }
   };
 
@@ -1672,15 +1696,43 @@ export const BotButtonsManager: React.FC<Props> = ({
                   ? `تنظيف المكرر والمعطوب (${issueCount})`
                   : 'تنظيف المكرر والمعطوب'}
             </button>
-            {buttons.length > 0 && !confirmClearAll && (
-              <button
-                type="button"
-                onClick={() => setConfirmClearAll(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-bold text-rose-300 hover:bg-rose-500/20 whitespace-nowrap"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                إلغاء جميع الأزرار (البدء من الصفر)
-              </button>
+            {buttons.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  disabled={bulkTogglingAll}
+                  onClick={() =>
+                    setBulkToggleTarget(buttons.some((b) => b.is_active) ? false : true)
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold whitespace-nowrap disabled:opacity-50 ${
+                    buttons.some((b) => b.is_active)
+                      ? 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                      : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                  }`}
+                >
+                  {buttons.some((b) => b.is_active) ? (
+                    <>
+                      <EyeOff className="h-3.5 w-3.5" />
+                      تعطيل جميع الأزرار
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="h-3.5 w-3.5" />
+                      تفعيل جميع الأزرار
+                    </>
+                  )}
+                </button>
+                {!confirmClearAll && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearAll(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-bold text-rose-300 hover:bg-rose-500/20 whitespace-nowrap"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    إلغاء جميع الأزرار (البدء من الصفر)
+                  </button>
+                )}
+              </>
             )}
             <button
               type="button"
@@ -2456,6 +2508,21 @@ export const BotButtonsManager: React.FC<Props> = ({
           }
         }}
         onCancel={() => setConfirmButton(null)}
+      />
+
+      <ConfirmModal
+        isOpen={bulkToggleTarget !== null}
+        title={bulkToggleTarget ? 'تأكيد تفعيل جميع الأزرار' : 'تأكيد تعطيل جميع الأزرار دفعة واحدة'}
+        message={
+          bulkToggleTarget
+            ? `سيتم تفعيل وإظهار جميع أزرار البوت (${buttons.length} زر) للعملاء. هل أنت متأكد؟`
+            : `تحذير: سيؤدي هذا الإجراء إلى تعطيل وإخفاء جميع أزرار البوت الحالية (${buttons.length} زر) عن المستخدمين دفعة واحدة. هل أنت متأكد من المتابعة؟`
+        }
+        confirmText={bulkToggleTarget ? 'نعم، تفعيل الكل' : 'نعم، تعطيل الكل'}
+        cancelText="إلغاء"
+        isDangerous={bulkToggleTarget === false}
+        onConfirm={handleBulkToggleAllButtons}
+        onCancel={() => setBulkToggleTarget(null)}
       />
     </div>
   );

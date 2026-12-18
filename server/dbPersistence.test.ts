@@ -804,3 +804,110 @@ test('Startup upgrades stale SQLite container DB when workspace JSON backup is n
   }
 });
 
+test('SQLite persistence preserves provider_logs with redacted secrets across restarts and supports provider filtering', () => {
+  const tmp = makeTempDbPath('provider-logs');
+  try {
+    const db1 = createDatabaseInstance(tmp.file);
+    db1.recordProviderOrderLog({
+      providerId: 'fivesim',
+      providerName: '5sim',
+      category: 'sms',
+      action: 'sms_buy',
+      status: 'error',
+      serviceCode: 'whatsapp',
+      countryId: 'usa',
+      httpStatus: 401,
+      latencyMs: 145,
+      errorCode: 'HTTP_401',
+      errorMessage: 'Unauthorized Bearer my_super_secret_5sim_key',
+      rawResponse: 'Authorization: Bearer my_super_secret_5sim_key',
+    });
+    db1.recordProviderOrderLog({
+      providerId: 'grizzlysms',
+      providerName: 'GrizzlySMS',
+      category: 'sms',
+      action: 'sms_buy',
+      status: 'success',
+      externalId: 'GRZ100',
+      phoneNumber: '+12025550111',
+      httpStatus: 200,
+      latencyMs: 88,
+    });
+    db1.closePersistence();
+
+    const db2 = createDatabaseInstance(tmp.file);
+    try {
+      const fiveErrors = db2.getProviderOrderLogs({ providerId: 'fivesim', status: 'error' });
+      assert.equal(fiveErrors.length, 1);
+      assert.equal(fiveErrors[0].http_status, 401);
+      assert.equal(fiveErrors[0].error_message?.includes('my_super_secret_5sim_key'), false);
+      assert.equal(fiveErrors[0].raw_response?.includes('my_super_secret_5sim_key'), false);
+
+      const grizzlySuccess = db2.getProviderOrderLogs({ providerId: 'grizzlysms', status: 'success' });
+      assert.equal(grizzlySuccess.length, 1);
+      assert.equal(grizzlySuccess[0].external_id, 'GRZ100');
+
+      const removed = db2.clearProviderOrderLogs('fivesim');
+      assert.equal(removed, 1);
+      assert.equal(db2.getProviderOrderLogs().length, 1);
+    } finally {
+      db2.closePersistence();
+    }
+  } finally {
+    fs.rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});
+
+test('SQLite persists financial and wallet top-up ledger entries across deposits, orders, refunds, and manual adjustments', () => {
+  const tmp = makeTempDbPath('wallet-ledger');
+  try {
+    const db1 = createDatabaseInstance(tmp.file);
+    const user = db1.getOrCreateUser(910055, 'wallet_tester', 'عميل المحفظة');
+
+    const dep1 = db1.createDeposit(user.telegram_id, 'بنك الكريمي', 25, 'إيصال #101');
+    const dep2 = db1.createDeposit(user.telegram_id, 'USDT', 10, 'إيصال #102');
+    assert.ok(db1.approveDeposit(dep1.id));
+    assert.ok(db1.rejectDeposit(dep2.id));
+    assert.ok(db1.updateBalance(user.telegram_id, 5, 'مكافأة دعم فني'));
+
+    const svc = db1.getActiveServices()[0];
+    assert.ok(svc);
+    const order = db1.createOrder({
+      userId: user.telegram_id,
+      serviceId: svc.id,
+      targetLink: 'https://example.com',
+      quantity: 1,
+      cost: 2,
+    });
+    assert.ok(order);
+    assert.ok(db1.cancelAndRefundOrder(order.id));
+    db1.closePersistence();
+
+    const db2 = createDatabaseInstance(tmp.file);
+    try {
+      const ledger = db2.getWalletTransactions(user.telegram_id);
+      assert.equal(ledger.length, 5);
+
+      const dep1Tx = ledger.find((t) => t.reference_type === 'deposit' && t.reference_id === dep1.id);
+      const dep2Tx = ledger.find((t) => t.reference_type === 'deposit' && t.reference_id === dep2.id);
+      const adjTx = ledger.find((t) => t.type === 'admin_adjustment');
+      const debitTx = ledger.find((t) => t.type === 'order_debit' && t.reference_id === order.id);
+      const refundTx = ledger.find((t) => t.type === 'order_refund' && t.reference_id === order.id);
+
+      assert.equal(dep1Tx?.status, 'approved');
+      assert.equal(dep1Tx?.amount, 25);
+      assert.equal(dep2Tx?.status, 'rejected');
+      assert.equal(adjTx?.direction, 'credit');
+      assert.equal(adjTx?.amount, 5);
+      assert.equal(adjTx?.note, 'مكافأة دعم فني');
+      assert.equal(debitTx?.direction, 'debit');
+      assert.equal(debitTx?.amount, 2);
+      assert.equal(refundTx?.direction, 'credit');
+      assert.equal(refundTx?.amount, 2);
+    } finally {
+      db2.closePersistence();
+    }
+  } finally {
+    fs.rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});

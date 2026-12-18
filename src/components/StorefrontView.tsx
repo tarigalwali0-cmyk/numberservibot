@@ -31,7 +31,15 @@ import {
 } from '../../shared/currencies';
 import { computeSmmTrackingSummary } from '../../shared/smmTracking';
 import { api } from '../api';
-import type { BootstrapData, ServiceRecord } from '../types';
+import type { BootstrapData, ServiceRecord, WalletTransactionStatus } from '../types';
+import {
+  filterDepositRequests,
+  filterWalletTransactions,
+  WALLET_TX_STATUS_LABELS,
+  WALLET_TX_TYPE_LABELS,
+  type FinancialDatePreset,
+} from '../utils/financialLedger';
+import { formatOrderDateTime } from '../utils/orderExport';
 import type { NotifyFn } from '../utils/toastQueue';
 import LiveProvidersCatalog from './LiveProvidersCatalog';
 import MultiProviderCatalogView from './MultiProviderCatalogView';
@@ -116,6 +124,9 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
   const [depositCurrencyCode, setDepositCurrencyCode] = useState<string>(
     () => data.currentUser.preferred_currency || 'USD'
   );
+  const [walletHistoryTab, setWalletHistoryTab] = useState<'deposits' | 'ledger'>('deposits');
+  const [walletStatusFilter, setWalletStatusFilter] = useState<'all' | WalletTransactionStatus>('all');
+  const [walletDatePreset, setWalletDatePreset] = useState<FinancialDatePreset>('all');
 
   const activeCurrencies = useMemo(
     () => (data.currencies ?? DEFAULT_CURRENCIES).filter((c) => c.isActive),
@@ -939,61 +950,185 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
           </div>
 
           <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900 p-5">
-            <h3 className="text-lg font-bold text-white">سجل طلبات الشحن الخاصة بك</h3>
-            {data.userDeposits.length === 0 ? (
-              <p className="rounded-xl border border-dashed border-slate-800 p-6 text-center text-sm text-slate-400">
-                لا توجد طلبات شحن مسجلة بعد. عند إرسال طلب، يمكن للمشرف قبوله مباشرة من لوحة الإدارة.
-              </p>
-            ) : (
-              <div className="space-y-3">
-                {data.userDeposits.map((dep) => (
-                  <div
-                    key={dep.id}
-                    className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono text-xs text-slate-400">طلب #{dep.id}</span>
-                      <span
-                        className={`rounded-md px-2 py-0.5 text-xs font-semibold ${
-                          dep.status === 'approved'
-                            ? 'bg-emerald-500/15 text-emerald-300'
-                            : dep.status === 'rejected'
-                              ? 'bg-rose-500/15 text-rose-300'
-                              : 'bg-amber-500/15 text-amber-300'
-                        }`}
-                      >
-                        {dep.status === 'approved'
-                          ? 'مقبول ومضاف'
-                          : dep.status === 'rejected'
-                            ? 'مرفوض'
-                            : 'قيد المراجعة'}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between text-sm">
-                      <span className="font-semibold text-white">{dep.method}</span>
-                      <span className="font-mono font-bold tabular-nums text-emerald-400">
-                        ${formatUsdPrice(dep.amount)}
-                      </span>
-                    </div>
-                    {dep.original_amount !== undefined &&
-                      dep.currency_code &&
-                      dep.currency_code !== 'USD' && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-sky-300">
-                          <span>
-                            المبلغ المحول: {dep.original_amount} {dep.currency_symbol || dep.currency_code}
-                            {dep.currency_name ? ` (${dep.currency_name})` : ''}
-                          </span>
-                          {dep.exchange_rate ? (
-                            <span className="font-mono text-slate-400" dir="ltr">
-                              $1 = {dep.exchange_rate} {dep.currency_symbol || dep.currency_code}
-                            </span>
-                          ) : null}
-                        </div>
-                      )}
-                    <div className="text-xs text-slate-400">{dep.receipt_note}</div>
-                  </div>
-                ))}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-lg font-bold text-white">سجل الشحن وحركات المحفظة</h3>
+              <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950 p-1">
+                <button
+                  type="button"
+                  onClick={() => setWalletHistoryTab('deposits')}
+                  className={`rounded-lg px-3 py-1 text-xs font-bold transition ${
+                    walletHistoryTab === 'deposits'
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  طلبات الشحن ({data.userDeposits.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWalletHistoryTab('ledger')}
+                  className={`rounded-lg px-3 py-1 text-xs font-bold transition ${
+                    walletHistoryTab === 'ledger'
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  العمليات المالية ({(data.userWalletTransactions ?? []).length})
+                </button>
               </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 border-y border-slate-800/80 py-2.5">
+              <select
+                aria-label="تصفية سجل المحفظة حسب الحالة"
+                value={walletStatusFilter}
+                onChange={(e) =>
+                  setWalletStatusFilter(e.target.value as 'all' | WalletTransactionStatus)
+                }
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+              >
+                <option value="all">الحالة: الكل</option>
+                <option value="pending">قيد المراجعة</option>
+                <option value="approved">مقبول ومضاف</option>
+                <option value="rejected">مرفوض</option>
+                {walletHistoryTab === 'ledger' && <option value="completed">مكتمل</option>}
+              </select>
+
+              <select
+                aria-label="تصفية سجل المحفظة حسب التاريخ"
+                value={walletDatePreset}
+                onChange={(e) => setWalletDatePreset(e.target.value as FinancialDatePreset)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+              >
+                <option value="all">التاريخ: كل الأوقات</option>
+                <option value="today">اليوم</option>
+                <option value="7d">آخر 7 أيام</option>
+                <option value="30d">آخر 30 يوماً</option>
+              </select>
+            </div>
+
+            {walletHistoryTab === 'deposits' ? (
+              (() => {
+                const filteredDeps = filterDepositRequests(data.userDeposits, {
+                  search: '',
+                  status: walletStatusFilter,
+                  datePreset: walletDatePreset,
+                  dateFrom: '',
+                  dateTo: '',
+                });
+                if (filteredDeps.length === 0) {
+                  return (
+                    <p className="rounded-xl border border-dashed border-slate-800 p-6 text-center text-sm text-slate-400">
+                      لا توجد طلبات شحن مطابقة للتصفية الحالية.
+                    </p>
+                  );
+                }
+                return (
+                  <div className="space-y-3">
+                    {filteredDeps.map((dep) => (
+                      <div
+                        key={dep.id}
+                        className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-xs text-slate-400">
+                            طلب #{dep.id} · {formatOrderDateTime(dep.created_at)}
+                          </span>
+                          <span
+                            className={`rounded-md px-2 py-0.5 text-xs font-semibold ${
+                              dep.status === 'approved'
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : dep.status === 'rejected'
+                                  ? 'bg-rose-500/15 text-rose-300'
+                                  : 'bg-amber-500/15 text-amber-300'
+                            }`}
+                          >
+                            {dep.status === 'approved'
+                              ? 'مقبول ومضاف'
+                              : dep.status === 'rejected'
+                                ? 'مرفوض'
+                                : 'قيد المراجعة'}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-sm">
+                          <span className="font-semibold text-white">{dep.method}</span>
+                          <span className="font-mono font-bold tabular-nums text-emerald-400">
+                            ${formatUsdPrice(dep.amount)}
+                          </span>
+                        </div>
+                        {dep.original_amount !== undefined &&
+                          dep.currency_code &&
+                          dep.currency_code !== 'USD' && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-sky-300">
+                              <span>
+                                المبلغ المحول: {dep.original_amount} {dep.currency_symbol || dep.currency_code}
+                                {dep.currency_name ? ` (${dep.currency_name})` : ''}
+                              </span>
+                              {dep.exchange_rate ? (
+                                <span className="font-mono text-slate-400" dir="ltr">
+                                  $1 = {dep.exchange_rate} {dep.currency_symbol || dep.currency_code}
+                                </span>
+                              ) : null}
+                            </div>
+                          )}
+                        <div className="text-xs text-slate-400">{dep.receipt_note}</div>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()
+            ) : (
+              (() => {
+                const filteredTxs = filterWalletTransactions(data.userWalletTransactions ?? [], {
+                  search: '',
+                  type: 'all',
+                  status: walletStatusFilter,
+                  direction: 'all',
+                  datePreset: walletDatePreset,
+                  dateFrom: '',
+                  dateTo: '',
+                });
+                if (filteredTxs.length === 0) {
+                  return (
+                    <p className="rounded-xl border border-dashed border-slate-800 p-6 text-center text-sm text-slate-400">
+                      لا توجد عمليات مالية مطابقة للتصفية الحالية.
+                    </p>
+                  );
+                }
+                return (
+                  <div className="space-y-2.5 max-h-[520px] overflow-y-auto">
+                    {filteredTxs.map((tx) => (
+                      <div
+                        key={tx.id}
+                        className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-mono text-slate-400" dir="ltr">
+                            #{tx.id} · {formatOrderDateTime(tx.created_at)}
+                          </span>
+                          <span className="text-slate-300 font-semibold">
+                            {WALLET_TX_STATUS_LABELS[tx.status]}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-sm">
+                          <span className="font-semibold text-white">
+                            {WALLET_TX_TYPE_LABELS[tx.type]} — {tx.method_or_source}
+                          </span>
+                          <span
+                            className={`font-mono font-bold tabular-nums ${
+                              tx.direction === 'credit' ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                            dir="ltr"
+                          >
+                            {tx.direction === 'credit' ? '+' : '-'}${formatUsdPrice(tx.amount)}
+                          </span>
+                        </div>
+                        {tx.note && <div className="text-xs text-slate-400">{tx.note}</div>}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()
             )}
           </div>
         </div>

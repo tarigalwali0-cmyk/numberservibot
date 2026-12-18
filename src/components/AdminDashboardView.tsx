@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Ban,
   Check,
   Coins,
@@ -26,6 +27,7 @@ import {
   Terminal,
   Trash2,
   Users,
+  Wallet,
   Wand2,
   X,
 } from 'lucide-react';
@@ -43,7 +45,9 @@ import CurrencyManager from './CurrencyManager';
 import DefaultBotButtonsManager from './DefaultBotButtonsManager';
 import MultiProviderCatalogView from './MultiProviderCatalogView';
 import ProviderHubSection from './ProviderHubSection';
+import ProviderLogsSection from './ProviderLogsSection';
 import TransactionHistoryTable from './TransactionHistoryTable';
+import FinancialWalletTrackingSection from './FinancialWalletTrackingSection';
 import BackupManagerSection from './BackupManagerSection';
 import ConfirmModal from './ConfirmModal';
 
@@ -57,6 +61,7 @@ export type AdminTab =
   | 'catalog'
   | 'studio'
   | 'transactions'
+  | 'financial_ledger'
   | 'deposits'
   | 'users'
   | 'texts'
@@ -64,6 +69,7 @@ export type AdminTab =
   | 'channel_template'
   | 'channels'
   | 'providers'
+  | 'provider_logs'
   | 'webhook_logs'
   | 'backup';
 
@@ -110,9 +116,13 @@ const TAB_META: Record<AdminTab, { title: string; subtitle: string }> = {
     title: 'سجل العمليات والطلبات',
     subtitle: 'متابعة طلبات الأرقام الافتراضية وخدمات السوشيال ميديا وإشعارات القناة العامة.',
   },
+  financial_ledger: {
+    title: 'تتبع العمليات المالية وشحن المحفظة',
+    subtitle: 'مراجعة شاملة لجميع حركات المحفظة (الشحن، خصومات الطلبات، الاستردادات، التعديلات اليدوية) مع التصفية بالحالة والتاريخ.',
+  },
   deposits: {
-    title: 'طلبات شحن الرصيد',
-    subtitle: 'مراجعة واعتماد أو رفض إيداعات العملاء وإضافتها تلقائياً للمحفظة.',
+    title: 'طلبات شحن المحفظة',
+    subtitle: 'مراجعة واعتماد أو رفض إيداعات العملاء وإضافتها تلقائياً للمحفظة مع التصفية حسب الحالة والتاريخ.',
   },
   users: {
     title: 'المستخدمون والأرصدة',
@@ -138,6 +148,10 @@ const TAB_META: Record<AdminTab, { title: string; subtitle: string }> = {
     title: 'إدارة مزودي الـ API',
     subtitle: 'فحص أرصدة المزودين، استيراد الخدمات والدول، وضبط هامش الربح التلقائي.',
   },
+  provider_logs: {
+    title: 'سجلات طلبات وأخطاء المزودين (الصيانة)',
+    subtitle: 'مراجعة استدعاءات وأخطاء 5sim و Hero-SMS و GrizzlySMS و SMSPool و Vak-SMS و Peakerr و SMMKings و BulkFollows و JustAnotherPanel.',
+  },
   webhook_logs: {
     title: 'سجل ومراقبة الويب هوك (Webhooks)',
     subtitle: 'مراقبة فورية للطلبات الواردة من تيليجرام، عناوين IP، أوقات الطلب، وحالة التحقق من TELEGRAM_WEBHOOK_SECRET.',
@@ -151,6 +165,7 @@ const TAB_META: Record<AdminTab, { title: string; subtitle: string }> = {
 export default function AdminDashboardView({ onRefreshParent, onNotify, initialTab }: Props) {
   const [overview, setOverview] = useState<AdminOverviewData | null>(null);
   const [tab, setTab] = useState<AdminTab>(initialTab ?? 'overview');
+  const [logsInitialProvider, setLogsInitialProvider] = useState<string>('all');
   const [loading, setLoading] = useState(true);
   const [confirmModal, setConfirmModal] = useState<{
     isOpen: boolean;
@@ -323,6 +338,13 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
           badge: overview.orders.length,
         },
         {
+          id: 'financial_ledger',
+          label: 'المالية وشحن المحفظة',
+          icon: Wallet,
+          badge: (overview.walletTransactions ?? []).length,
+          highlightBadge: overview.stats.pending_deposits > 0,
+        },
+        {
           id: 'deposits',
           label: 'طلبات الشحن',
           icon: CreditCard,
@@ -386,6 +408,13 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
         { id: 'channel_template', label: 'قالب إشعارات القناة', icon: Radio },
         { id: 'channels', label: 'القنوات والإذاعة', icon: Megaphone },
         { id: 'providers', label: 'مزودو الـ API', icon: Plug },
+        {
+          id: 'provider_logs',
+          label: 'سجلات وأخطاء المزودين',
+          icon: AlertTriangle,
+          badge: overview.providerErrorCount ?? 0,
+          highlightBadge: (overview.providerErrorCount ?? 0) > 0,
+        },
         { id: 'webhook_logs', label: 'مراقبة الويب هوك', icon: ShieldCheck },
         { id: 'backup', label: 'النسخ الاحتياطي والاستعادة', icon: Database },
       ],
@@ -484,15 +513,19 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                   من إجمالي {overview.stats.total_orders} طلب
                 </div>
               </div>
-              <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+              <button
+                type="button"
+                onClick={() => setTab('financial_ledger')}
+                className="rounded-2xl border border-slate-800 bg-slate-900 p-4 text-right transition hover:border-sky-500/50"
+              >
                 <div className="text-xs text-slate-400">الإيداعات المقبولة</div>
                 <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-sky-400">
                   ${overview.stats.deposits_volume.toFixed(2)}
                 </div>
                 <div className="mt-1 text-[11px] text-slate-500">
-                  شحنات قيد المراجعة: {overview.stats.pending_deposits}
+                  شحنات قيد المراجعة: {overview.stats.pending_deposits} · عرض السجل المالي
                 </div>
-              </div>
+              </button>
               <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
                 <div className="text-xs text-slate-400">هيكلة البوت النشطة</div>
                 <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-amber-400">
@@ -695,100 +728,68 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
           />
         )}
 
-        {/* TAB: DEPOSITS */}
+        {/* TAB: COMPREHENSIVE FINANCIAL & WALLET TRACKING */}
+        {tab === 'financial_ledger' && (
+          <FinancialWalletTrackingSection
+            key="financial-ledger-view"
+            initialView="ledger"
+            transactions={overview.walletTransactions ?? []}
+            deposits={overview.deposits}
+            onRefresh={syncAll}
+            onNotify={onNotify}
+            onApproveDeposit={async (depositId) => {
+              try {
+                await api.approveDeposit(depositId);
+                await syncAll();
+                onNotify(`تم قبول طلب الشحن #${depositId} وإضافة الرصيد للمحفظة.`);
+              } catch (err) {
+                onNotify(err instanceof Error ? err.message : 'فشل القبول.', 'error');
+              }
+            }}
+            onRejectDeposit={async (depositId) => {
+              try {
+                await api.rejectDeposit(depositId);
+                await syncAll();
+                onNotify(`تم رفض طلب الشحن #${depositId}.`, 'warning', {
+                  title: 'تم رفض الطلب',
+                });
+              } catch (err) {
+                onNotify(err instanceof Error ? err.message : 'فشل الرفض.', 'error');
+              }
+            }}
+          />
+        )}
+
+        {/* TAB: DEPOSITS (TOP-UP REQUESTS WITH STATUS & DATE FILTERING) */}
         {tab === 'deposits' && (
-          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-white">
-                سجل طلبات شحن الرصيد ({overview.deposits.length})
-              </h3>
-            </div>
-            {overview.deposits.length === 0 ? (
-              <p className="rounded-xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-400">
-                لا توجد طلبات شحن حالياً. أرسل طلب شحن من واجهة المستخدم لاختبار القبول والرفض الفوري.
-              </p>
-            ) : (
-              <div className="space-y-3">
-                {overview.deposits.map((dep) => (
-                  <div
-                    key={dep.id}
-                    className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-slate-950 p-4 sm:flex-row sm:items-center sm:justify-between"
-                  >
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2 text-sm">
-                        <span className="font-mono text-xs text-slate-400">#{dep.id}</span>
-                        <span className="font-bold text-white">
-                          {dep.user_name} (ID: #{dep.account_id})
-                        </span>
-                        <span className="font-mono font-bold tabular-nums text-emerald-400">
-                          ${dep.amount.toFixed(2)}
-                        </span>
-                      </div>
-                      <div className="text-xs text-slate-300">
-                        {dep.method} — {dep.receipt_note}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {dep.status === 'pending' ? (
-                        <>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              try {
-                                await api.approveDeposit(dep.id);
-                                await syncAll();
-                                onNotify(
-                                  `تم قبول طلب الشحن #${dep.id} وإيداع $${dep.amount.toFixed(2)}.`
-                                );
-                              } catch (err) {
-                                onNotify(
-                                  err instanceof Error ? err.message : 'فشل القبول.',
-                                  'error'
-                                );
-                              }
-                            }}
-                            className="flex items-center gap-1 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400"
-                          >
-                            <Check className="h-3.5 w-3.5" /> موافقة وإيداع
-                          </button>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              try {
-                                await api.rejectDeposit(dep.id);
-                                await syncAll();
-                                onNotify(`تم رفض طلب الشحن #${dep.id}.`, 'warning', {
-                                  title: 'تم رفض الطلب',
-                                });
-                              } catch (err) {
-                                onNotify(
-                                  err instanceof Error ? err.message : 'فشل الرفض.',
-                                  'error'
-                                );
-                              }
-                            }}
-                            className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/20"
-                          >
-                            <X className="h-3.5 w-3.5" /> رفض
-                          </button>
-                        </>
-                      ) : (
-                        <span
-                          className={`rounded-md px-2.5 py-1 text-xs font-semibold ${
-                            dep.status === 'approved'
-                              ? 'bg-emerald-500/15 text-emerald-300'
-                              : 'bg-rose-500/15 text-rose-300'
-                          }`}
-                        >
-                          {dep.status === 'approved' ? 'مقبول' : 'مرفوض'}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+          <FinancialWalletTrackingSection
+            key="financial-deposits-view"
+            initialView="deposits"
+            transactions={overview.walletTransactions ?? []}
+            deposits={overview.deposits}
+            onRefresh={syncAll}
+            onNotify={onNotify}
+            onApproveDeposit={async (depositId) => {
+              try {
+                await api.approveDeposit(depositId);
+                await syncAll();
+                onNotify(`تم قبول طلب الشحن #${depositId} وإضافة الرصيد للمحفظة.`);
+              } catch (err) {
+                onNotify(err instanceof Error ? err.message : 'فشل القبول.', 'error');
+              }
+            }}
+            onRejectDeposit={async (depositId) => {
+              try {
+                await api.rejectDeposit(depositId);
+                await syncAll();
+                onNotify(`تم رفض طلب الشحن #${depositId}.`, 'warning', {
+                  title: 'تم رفض الطلب',
+                });
+              } catch (err) {
+                onNotify(err instanceof Error ? err.message : 'فشل الرفض.', 'error');
+              }
+            }}
+          />
         )}
 
         {/* TAB: CATALOG (CATEGORIES, SERVICES & PER-SERVICE REPLY MESSAGES) */}
@@ -2151,7 +2152,20 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
             profitMarginDraft={profitMarginDraft}
             onProfitMarginChange={setProfitMarginDraft}
             onSyncComplete={syncAll}
+            onOpenLogs={(providerId) => {
+              setLogsInitialProvider(providerId || 'all');
+              setTab('provider_logs');
+            }}
             onNotify={onNotify}
+          />
+        )}
+
+        {/* TAB: PROVIDER MAINTENANCE LOGS */}
+        {tab === 'provider_logs' && (
+          <ProviderLogsSection
+            initialProviderId={logsInitialProvider}
+            onNotify={onNotify}
+            onRefreshParent={syncAll}
           />
         )}
 

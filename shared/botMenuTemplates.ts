@@ -36,12 +36,12 @@ export const SMM_SOCIAL_SUBMENU_PRESETS: ReadonlyArray<{ label: string; prompt: 
 
 export const BUILTIN_BUTTON_LABELS: Record<string, string> = {
   categories_menu: 'تصفح الأقسام والخدمات',
-  herosms_apps_p_0: 'جميع برمجيات Hero-SMS',
-  jap_cats_p_0: 'جميع خدمات JAP',
-  mp_sms_grizzlysms_p_0: 'جميع برمجيات Grizzly SMS',
-  mp_sms_smspool_p_0: 'جميع برمجيات SMSPool',
-  mp_smm_smmkings_cats_p_0: 'جميع خدمات SMMKings',
-  all_api_providers: 'جميع المواقع المرتبطة (API)',
+  herosms_apps_p_0: 'جميع برمجيات الأرقام الفورية',
+  jap_cats_p_0: 'جميع خدمات السوشيال ميديا',
+  mp_sms_grizzlysms_p_0: 'برمجيات الأرقام الفورية (باقة 2)',
+  mp_sms_smspool_p_0: 'برمجيات الأرقام الفورية (باقة 3)',
+  mp_smm_smmkings_cats_p_0: 'خدمات السوشيال ميديا (باقة 2)',
+  all_api_providers: 'جميع الأقسام والخدمات المباشرة',
   deposit_menu: 'شحن الرصيد',
   my_profile: 'حسابي ومحفظتي',
   my_orders: 'طلباتي الأخيرة',

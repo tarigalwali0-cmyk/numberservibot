@@ -31,6 +31,7 @@ import { formatUsdPrice } from '../shared/currencies';
 import { api, setAdminAuthRequiredHandler, setAdminSessionToken } from './api';
 import AdminAuthGate from './components/AdminAuthGate';
 import AdminDashboardView, { type AdminTab } from './components/AdminDashboardView';
+import ConfirmModal from './components/ConfirmModal';
 import StorefrontView from './components/StorefrontView';
 import ToastContainer from './components/ToastContainer';
 import type {
@@ -63,6 +64,8 @@ export default function App() {
   // ---- SMS Endpoint Mapping & Telegraf Config Dashboard State ----
   const [smsConfig, setSmsConfig] = useState<SmsConfigDashboardResponse | null>(null);
   const [smsConfigLoading, setSmsConfigLoading] = useState(false);
+  const [pendingDeleteMapping, setPendingDeleteMapping] = useState<SmsEndpointMappingRecord | null>(null);
+  const [confirmBulkToggleOpen, setConfirmBulkToggleOpen] = useState(false);
 
   // Create Mapping Form State
   const [cfgProviderId, setCfgProviderId] = useState('grizzlysms');
@@ -334,9 +337,10 @@ export default function App() {
     }
   };
 
-  const handleBulkToggleMappings = async () => {
+  const executeBulkToggleMappings = async () => {
     if (!smsConfig || smsConfig.mappings.length === 0) return;
     const nextActive = !allMappingsActive;
+    setConfirmBulkToggleOpen(false);
     setBulkTogglingMappings(true);
     try {
       const res = await api.setAllSmsEndpointMappingsActive(nextActive);
@@ -354,6 +358,21 @@ export default function App() {
       notify(err instanceof Error ? err.message : 'Bulk toggle failed.', 'error');
     } finally {
       setBulkTogglingMappings(false);
+    }
+  };
+
+  const executeDeleteMapping = async () => {
+    if (!pendingDeleteMapping) return;
+    const target = pendingDeleteMapping;
+    setPendingDeleteMapping(null);
+    try {
+      const res = await api.deleteSmsEndpointMapping(target.id);
+      setSmsConfig((prev) =>
+        prev ? { ...prev, mappings: res.mappings, telegraf: res.telegraf } : prev
+      );
+      notify(`Deleted SMS endpoint mapping (${target.buttonLabel}).`, 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to delete SMS endpoint mapping.', 'error');
     }
   };
 
@@ -928,7 +947,7 @@ export default function App() {
                       <button
                         type="button"
                         disabled={bulkTogglingMappings || smsConfig.mappings.length === 0}
-                        onClick={() => void handleBulkToggleMappings()}
+                        onClick={() => setConfirmBulkToggleOpen(true)}
                         className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold transition disabled:cursor-not-allowed disabled:opacity-50 ${
                           allMappingsActive
                             ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
@@ -1072,15 +1091,7 @@ export default function App() {
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={async () => {
-                                        const res = await api.deleteSmsEndpointMapping(m.id);
-                                        setSmsConfig((prev) =>
-                                          prev
-                                            ? { ...prev, mappings: res.mappings, telegraf: res.telegraf }
-                                            : prev
-                                        );
-                                        notify('Deleted SMS endpoint mapping.', 'info');
-                                      }}
+                                      onClick={() => setPendingDeleteMapping(m)}
                                       className="rounded-lg p-1.5 text-rose-400 hover:bg-rose-500/15"
                                       title="Delete mapping"
                                     >
@@ -1504,6 +1515,33 @@ export default function App() {
           />
         )}
       </main>
+
+      {/* Confirmation Modals for Critical SMS Endpoint Actions */}
+      <ConfirmModal
+        isOpen={pendingDeleteMapping !== null}
+        title="تأكيد حذف نقطة النهاية"
+        message={`هل أنت متأكد من حذف نقطة النهاية "${pendingDeleteMapping?.buttonLabel ?? ''}" (${pendingDeleteMapping?.providerName ?? ''} — ${pendingDeleteMapping?.service_id ?? ''})؟`}
+        confirmText="تأكيد الحذف"
+        cancelText="إلغاء"
+        isDangerous
+        onConfirm={executeDeleteMapping}
+        onCancel={() => setPendingDeleteMapping(null)}
+      />
+
+      <ConfirmModal
+        isOpen={confirmBulkToggleOpen}
+        title={allMappingsActive ? 'تأكيد تعطيل جميع نقاط النهاية' : 'تأكيد تفعيل جميع نقاط النهاية'}
+        message={
+          allMappingsActive
+            ? `سيؤدي هذا الإجراء إلى تعطيل جميع نقاط نهاية SMS (${smsConfig?.mappings.length ?? 0} نقطة) وإيقافها في البوت مؤقتاً. هل أنت متأكد من المتابعة؟`
+            : `سيتم تفعيل جميع نقاط نهاية SMS (${smsConfig?.mappings.length ?? 0} نقطة) دفعة واحدة. هل تريد المتابعة؟`
+        }
+        confirmText={allMappingsActive ? 'تعطيل الكل' : 'تفعيل الكل'}
+        cancelText="إلغاء"
+        isDangerous={allMappingsActive}
+        onConfirm={executeBulkToggleMappings}
+        onCancel={() => setConfirmBulkToggleOpen(false)}
+      />
 
       {/* Customizable Toast Notifications */}
       <ToastContainer toasts={toasts} onDismiss={handleDismissToast} position="bottom-left" />

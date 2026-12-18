@@ -398,3 +398,90 @@ test('5sim picks highest-rate physical SIM operator and executeProviderSmsOrder 
     else process.env.FIVESIM_API_KEY = prevFive;
   }
 });
+
+test('Provider error and order logging records structured diagnostics for 5sim and all providers while redacting API secrets', async () => {
+  const prevFive = process.env.FIVESIM_API_KEY;
+  const prevHero = process.env.HERO_SMS_API_KEY;
+  const prevPeak = process.env.PEAKERR_API_KEY;
+  process.env.FIVESIM_API_KEY = 'secret-5sim-token-999';
+  process.env.HERO_SMS_API_KEY = 'secret-hero-123';
+  process.env.PEAKERR_API_KEY = 'secret-peak-456';
+
+  db.clearProviderOrderLogs('all');
+
+  const errorMockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('5sim.net/v1/guest/prices')) {
+      return mockJsonResponse({});
+    }
+    if (url.includes('5sim.net/v1/user/buy/activation')) {
+      return mockJsonResponse(
+        { message: 'Unauthorized Bearer secret-5sim-token-999 for activation' },
+        401
+      );
+    }
+    if (url.includes('5sim.net/v1/user/cancel')) {
+      return mockTextResponse('order not found or cancel forbidden', 400);
+    }
+    if (url.includes('hero-sms.com')) {
+      return mockTextResponse('NO_BALANCE api_key=secret-hero-123');
+    }
+    if (url.includes('peakerr.com')) {
+      return mockJsonResponse({ error: 'Incorrect request key=secret-peak-456' }, 400);
+    }
+    return mockJsonResponse({ error: 'unknown' }, 500);
+  };
+
+  try {
+    const fiveBuyErr = await executeProviderSmsOrder(
+      'fivesim',
+      { serviceCode: 'whatsapp', countryId: 'usa' },
+      errorMockFetch
+    );
+    assert.equal(fiveBuyErr.ok, false);
+
+    const fiveCancelErr = await cancelProviderSmsActivation('fivesim', '9001', errorMockFetch);
+    assert.equal(fiveCancelErr.ok, false);
+
+    const heroBuyErr = await executeProviderSmsOrder(
+      'herosms',
+      { serviceCode: 'tg', countryId: '187' },
+      errorMockFetch
+    );
+    assert.equal(heroBuyErr.ok, false);
+
+    const peakErr = await executeProviderSmmOrder(
+      'peakerr',
+      {
+        apiServiceId: '1122',
+        serviceName: 'Peakerr Test',
+        targetLink: 'https://example.com',
+        quantity: 100,
+      },
+      errorMockFetch
+    );
+    assert.equal(peakErr.ok, false);
+
+    const fivesimErrLogs = db.getProviderOrderLogs({ providerId: 'fivesim', status: 'error' });
+    assert.ok(fivesimErrLogs.length >= 2, 'Expected 5sim buy + cancel errors to be logged');
+    assert.equal(fivesimErrLogs[0].provider_id, 'fivesim');
+    assert.equal(fivesimErrLogs[0].provider_name, '5sim');
+
+    const serialized = JSON.stringify(db.getProviderOrderLogs());
+    assert.equal(serialized.includes('secret-5sim-token-999'), false, '5sim key must be redacted');
+    assert.equal(serialized.includes('secret-hero-123'), false, 'Hero-SMS key must be redacted');
+    assert.equal(serialized.includes('secret-peak-456'), false, 'Peakerr key must be redacted');
+
+    assert.ok(db.getProviderOrderLogs({ providerId: 'herosms', status: 'error' }).length >= 1);
+    assert.ok(db.getProviderOrderLogs({ providerId: 'peakerr', status: 'error' }).length >= 1);
+  } finally {
+    db.clearProviderOrderLogs('all');
+    if (prevFive === undefined) delete process.env.FIVESIM_API_KEY;
+    else process.env.FIVESIM_API_KEY = prevFive;
+    if (prevHero === undefined) delete process.env.HERO_SMS_API_KEY;
+    else process.env.HERO_SMS_API_KEY = prevHero;
+    if (prevPeak === undefined) delete process.env.PEAKERR_API_KEY;
+    else process.env.PEAKERR_API_KEY = prevPeak;
+  }
+});
+

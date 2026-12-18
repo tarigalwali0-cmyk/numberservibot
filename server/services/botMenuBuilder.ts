@@ -48,12 +48,12 @@ export const BUILTIN_BUTTON_ACTIONS: ReadonlyArray<{
   label: string;
 }> = [
   { value: 'categories_menu', label: 'تصفح الأقسام والخدمات' },
-  { value: 'herosms_apps_p_0', label: 'جميع برمجيات Hero-SMS' },
-  { value: 'jap_cats_p_0', label: 'جميع خدمات JustAnotherPanel (JAP)' },
-  { value: 'mp_sms_grizzlysms_p_0', label: 'جميع برمجيات Grizzly SMS' },
-  { value: 'mp_sms_smspool_p_0', label: 'جميع برمجيات SMSPool' },
-  { value: 'mp_smm_smmkings_cats_p_0', label: 'جميع خدمات SMMKings' },
-  { value: 'all_api_providers', label: 'جميع المواقع المرتبطة (API)' },
+  { value: 'herosms_apps_p_0', label: 'جميع برمجيات الأرقام الفورية' },
+  { value: 'jap_cats_p_0', label: 'جميع خدمات السوشيال ميديا' },
+  { value: 'mp_sms_grizzlysms_p_0', label: 'برمجيات الأرقام الفورية (باقة 2)' },
+  { value: 'mp_sms_smspool_p_0', label: 'برمجيات الأرقام الفورية (باقة 3)' },
+  { value: 'mp_smm_smmkings_cats_p_0', label: 'خدمات السوشيال ميديا (باقة 2)' },
+  { value: 'all_api_providers', label: 'جميع الأقسام والخدمات المباشرة' },
   { value: 'deposit_menu', label: 'شحن الرصيد' },
   { value: 'my_profile', label: 'حسابي ومحفظتي' },
   { value: 'my_orders', label: 'طلباتي الأخيرة' },
@@ -77,7 +77,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     is_system: true,
   },
   {
-    label: '📱 جميع برمجيات Hero-SMS',
+    label: '📱 جميع برمجيات الأرقام الفورية',
     target_type: 'builtin',
     target_value: 'herosms_apps_p_0',
     parent_button_id: null,
@@ -88,7 +88,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     is_system: true,
   },
   {
-    label: '🚀 جميع خدمات JAP',
+    label: '🚀 جميع خدمات السوشيال ميديا',
     target_type: 'builtin',
     target_value: 'jap_cats_p_0',
     parent_button_id: null,
@@ -99,7 +99,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     is_system: true,
   },
   {
-    label: '🐻 جميع برمجيات Grizzly SMS',
+    label: '📲 برمجيات الأرقام (باقة 2)',
     target_type: 'builtin',
     target_value: 'mp_sms_grizzlysms_p_0',
     parent_button_id: null,
@@ -110,7 +110,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     is_system: true,
   },
   {
-    label: '🛡️ جميع برمجيات SMSPool',
+    label: '🛡️ برمجيات الأرقام (باقة 3)',
     target_type: 'builtin',
     target_value: 'mp_sms_smspool_p_0',
     parent_button_id: null,
@@ -121,7 +121,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     is_system: true,
   },
   {
-    label: '👑 جميع خدمات SMMKings',
+    label: '👑 خدمات السوشيال (باقة 2)',
     target_type: 'builtin',
     target_value: 'mp_smm_smmkings_cats_p_0',
     parent_button_id: null,
@@ -132,7 +132,7 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     is_system: true,
   },
   {
-    label: '🌐 جميع المواقع المرتبطة (API)',
+    label: '🌐 جميع الأقسام والخدمات المباشرة',
     target_type: 'builtin',
     target_value: 'all_api_providers',
     parent_button_id: null,

@@ -41,7 +41,18 @@ export function registerAdminCoreRoutes(app: Express): void {
         japConfigured: smmClient.isConfigured(),
       },
       providerDirectory: listProviderDirectory(),
+      providerErrorCount: db.getProviderOrderLogs({ status: 'error' }).length,
+      walletTransactions: db.getWalletTransactions(),
       databaseSummary: db.getDatabaseSummary(),
+    });
+  });
+
+  app.get('/api/admin/financial-ledger', requireAdminAuth, (_req, res) => {
+    res.json({
+      ok: true,
+      transactions: db.getWalletTransactions(),
+      deposits: db.getDeposits(),
+      stats: db.getTotalStats(),
     });
   });
 
@@ -66,6 +77,116 @@ export function registerAdminCoreRoutes(app: Express): void {
   app.post('/api/admin/webhook-logs/clear', requireAdminAuth, (_req, res) => {
     db.clearWebhookLogs();
     res.json({ ok: true });
+  });
+
+  app.get('/api/admin/provider-logs', requireAdminAuth, (req, res) => {
+    const rawProvider = String(req.query.providerId ?? 'all').trim().toLowerCase() || 'all';
+    const rawStatus = String(req.query.status ?? 'all').trim().toLowerCase();
+    const statusFilter =
+      rawStatus === 'error' || rawStatus === 'success' ? rawStatus : ('all' as const);
+    const rawAction = String(req.query.action ?? 'all').trim().toLowerCase();
+    const search = String(req.query.search ?? '').trim();
+
+    const directory = listProviderDirectory();
+    const allLogs = db.getProviderOrderLogs();
+    const allOrders = db.getAllOrders(500);
+    const allDeferredCancels = db.getAllDeferredCancels();
+
+    const enrichedOrders = allOrders.map((order) => {
+      const def = resolveProviderForOrder(order);
+      return {
+        ...order,
+        resolved_provider_id: def?.id ?? (order.provider_id || 'manual'),
+        resolved_provider_name:
+          def?.name ?? (order.provider_name || (order.api_type === 'manual' ? 'تنفيذ مباشر' : 'غير محدد')),
+      };
+    });
+
+    const filteredLogs = db.getProviderOrderLogs({
+      providerId: rawProvider,
+      status: statusFilter,
+      action:
+        rawAction === 'all'
+          ? 'all'
+          : (rawAction as NonNullable<Parameters<typeof db.getProviderOrderLogs>[0]>['action']),
+      search,
+    });
+
+    const q = search.toLowerCase();
+    const filteredOrders = enrichedOrders.filter((order) => {
+      if (rawProvider !== 'all' && order.resolved_provider_id !== rawProvider) return false;
+      if (statusFilter === 'error') {
+        const hasIssue =
+          order.status === 'cancelled' ||
+          Boolean(order.channel_notification_error) ||
+          (order.replace_count ?? 0) > 0;
+        if (!hasIssue) return false;
+      } else if (statusFilter === 'success') {
+        if (order.status === 'cancelled') return false;
+      }
+      if (!q) return true;
+      return (
+        String(order.id).includes(q) ||
+        order.resolved_provider_id.includes(q) ||
+        order.resolved_provider_name.toLowerCase().includes(q) ||
+        (order.service_name ?? '').toLowerCase().includes(q) ||
+        (order.phone_number ?? '').toLowerCase().includes(q) ||
+        (order.activation_id ?? '').toLowerCase().includes(q) ||
+        (order.external_order_id ?? '').toLowerCase().includes(q) ||
+        (order.channel_notification_error ?? '').toLowerCase().includes(q)
+      );
+    });
+
+    const filteredDeferred = allDeferredCancels.filter((dc) => {
+      if (rawProvider !== 'all' && dc.provider_id.toLowerCase() !== rawProvider) return false;
+      if (statusFilter === 'error' && dc.status !== 'failed' && !dc.last_error) return false;
+      if (!q) return true;
+      return (
+        dc.provider_id.toLowerCase().includes(q) ||
+        dc.provider_name.toLowerCase().includes(q) ||
+        dc.activation_id.toLowerCase().includes(q) ||
+        dc.phone_number.toLowerCase().includes(q) ||
+        (dc.last_error ?? '').toLowerCase().includes(q)
+      );
+    });
+
+    const providerSummaries = directory.map((p) => {
+      const pLogs = allLogs.filter((l) => l.provider_id === p.id);
+      const pErrs = pLogs.filter((l) => l.status === 'error');
+      const pOrders = enrichedOrders.filter((o) => o.resolved_provider_id === p.id);
+      const pCancelled = pOrders.filter((o) => o.status === 'cancelled');
+      const lastErr = pErrs[0] ?? null;
+      return {
+        id: p.id,
+        name: p.name,
+        category: p.category,
+        configured: p.configured,
+        enabled: p.enabled,
+        isPrimary: p.isPrimary,
+        envVar: p.envVar,
+        endpointHost: p.endpointHost,
+        totalLogs: pLogs.length,
+        errorLogs: pErrs.length,
+        totalOrders: pOrders.length,
+        cancelledOrders: pCancelled.length,
+        lastErrorAt: lastErr?.timestamp ?? null,
+        lastErrorMessage: lastErr?.error_message ?? null,
+      };
+    });
+
+    res.json({
+      ok: true,
+      logs: filteredLogs,
+      providerOrders: filteredOrders,
+      deferredCancels: filteredDeferred,
+      providerSummaries,
+    });
+  });
+
+  app.post('/api/admin/provider-logs/clear', requireAdminAuth, (req, res) => {
+    const { providerId } = (req.body ?? {}) as { providerId?: string };
+    const removed = db.clearProviderOrderLogs(providerId);
+    res.json({ ok: true, removed });
   });
 
   app.post('/api/admin/database/save', requireAdminAuth, (_req, res) => {
@@ -509,12 +630,14 @@ export function registerAdminCoreRoutes(app: Express): void {
 
   app.post('/api/admin/users/:identifier/balance', requireAdminAuth, (req, res) => {
     const id = parsePositiveInt(req.params.identifier);
-    const amount = Number.parseFloat(String((req.body as { amount?: number }).amount));
+    const body = (req.body ?? {}) as { amount?: number; note?: string };
+    const amount = Number.parseFloat(String(body.amount));
+    const note = typeof body.note === 'string' ? body.note.trim().slice(0, 200) : undefined;
     if (id === null || !Number.isFinite(amount) || Math.abs(amount) > 100_000) {
       res.status(400).json({ error: 'يرجى إدخال معرف ومبلغ صحيحين.' });
       return;
     }
-    const updated = db.updateBalance(id, amount);
+    const updated = db.updateBalance(id, amount, note);
     if (!updated) {
       res.status(400).json({ error: 'تعذر التعديل: المستخدم غير موجود أو الرصيد سيصبح سالباً.' });
       return;

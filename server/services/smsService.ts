@@ -84,7 +84,7 @@ class HeroSMSClient {
   async getBalance(): Promise<{ ok: boolean; balance?: number; error?: string }> {
     const apiKey = this.getApiKey();
     if (!apiKey) {
-      return { ok: false, error: 'HERO_SMS_API_KEY غير مضبوط في إعدادات السيرفر.' };
+      return { ok: false, error: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.' };
     }
     const url = new URL(this.baseUrl);
     url.searchParams.set('api_key', apiKey);
@@ -101,7 +101,7 @@ class HeroSMSClient {
       }
       return { ok: false, error: translateHeroSmsError(text) };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'فشل الاتصال بـ Hero-SMS' };
+      return { ok: false, error: err instanceof Error ? err.message : 'فشل الاتصال بخدمة الأرقام.' };
     }
   }
 
@@ -153,7 +153,7 @@ class HeroSMSClient {
       return {
         ok: fallback.length > 0,
         apps: this.applyAppsOverrides(fallback, includeDisabled),
-        error: err instanceof Error ? err.message : 'تعذر جلب قائمة برمجيات Hero-SMS.',
+        error: err instanceof Error ? err.message : 'تعذر جلب قائمة برمجيات الأرقام حالياً.',
       };
     }
   }
@@ -194,7 +194,7 @@ class HeroSMSClient {
   ): Promise<{ ok: boolean; countries: HeroCountryPriceItem[]; error?: string }> {
     const apiKey = this.getApiKey();
     if (!apiKey) {
-      return { ok: false, countries: [], error: 'HERO_SMS_API_KEY غير مضبوط في إعدادات السيرفر.' };
+      return { ok: false, countries: [], error: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.' };
     }
 
     const cleanCode = serviceCode.trim().toLowerCase();
@@ -245,14 +245,14 @@ class HeroSMSClient {
     return {
       ok: false,
       countries: [],
-      error: 'لا تتوفر دول أو أسعار حالياً لهذا البرنامج في Hero-SMS.',
+      error: 'لا تتوفر دول أو أسعار حالياً لهذا البرنامج.',
     };
   }
 
   async getNumberDetailed(service = 'wa', country = '0'): Promise<HeroSmsOrderResult> {
     const apiKey = this.getApiKey();
     if (!apiKey) {
-      return { ok: false, error: 'HERO_SMS_API_KEY غير مضبوط في إعدادات السيرفر.' };
+      return { ok: false, error: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.' };
     }
 
     const url = new URL(this.baseUrl);
@@ -282,7 +282,7 @@ class HeroSMSClient {
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'فشل الاتصال بـ Hero-SMS',
+        error: err instanceof Error ? err.message : 'فشل الاتصال بخدمة الأرقام.',
       };
     }
   }
@@ -346,7 +346,7 @@ class HeroSMSClient {
   async getStatusAndCode(activationId: string): Promise<HeroSmsCodeStatus> {
     const apiKey = this.getApiKey();
     if (!apiKey) {
-      return { status: 'error', message: 'HERO_SMS_API_KEY غير مضبوط على السيرفر.' };
+      return { status: 'error', message: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.' };
     }
 
     const url = new URL(this.baseUrl);
@@ -384,7 +384,7 @@ class HeroSMSClient {
   ): Promise<{ ok: boolean; raw: string; earlyCancel?: boolean; error?: string }> {
     const apiKey = this.getApiKey();
     if (!apiKey) {
-      return { ok: false, raw: 'NO_KEY', error: 'HERO_SMS_API_KEY غير مضبوط في إعدادات السيرفر.' };
+      return { ok: false, raw: 'NO_KEY', error: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.' };
     }
 
     const url = new URL(this.baseUrl);
@@ -405,7 +405,7 @@ class HeroSMSClient {
           raw: text,
           earlyCancel: true,
           error:
-            'مزود Hero-SMS يشترط مرور دقيقتين على الأقل من وقت الحجز قبل إلغاء أو استبدال هذا الرقم. حاول مرة أخرى بعد لحظات.',
+            'النظام يشترط مرور دقيقتين على الأقل من وقت الحجز قبل إلغاء أو استبدال هذا الرقم. حاول مرة أخرى بعد لحظات.',
         };
       }
       return { ok: false, raw: text, error: translateHeroSmsError(text) };
@@ -413,7 +413,7 @@ class HeroSMSClient {
       return {
         ok: false,
         raw: 'NETWORK_ERROR',
-        error: err instanceof Error ? err.message : 'تعذر الاتصال بموقع Hero-SMS.',
+        error: err instanceof Error ? err.message : 'تعذر الاتصال بخدمة الأرقام حالياً.',
       };
     }
   }

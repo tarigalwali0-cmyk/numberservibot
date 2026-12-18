@@ -415,6 +415,363 @@ test('Telegram /admin can hide/show categories and edit category custom text man
   }
 });
 
+test('Telegram bot clears stale conversation state on navigation callbacks and recovers gracefully from stale non-admin buttons', async () => {
+  const calls = setupMockTransport();
+  const userId = 99881100;
+  db.getOrCreateUser(userId, 'nav_escape_user', 'خالد');
+  db.setUserHumanVerified(userId, true);
+  db.resetDefaultBotButtons();
+  db.resetDefaultSystemButtonsConfig();
+
+  try {
+    // 1. Trigger a text prompt (herosms_search_apps)
+    await telegramBot.handleUpdate({
+      update_id: 9201,
+      callback_query: {
+        id: 'cq_start_search',
+        from: { id: userId, first_name: 'خالد' },
+        data: 'herosms_search_apps',
+        message: { message_id: 501, chat: { id: userId } },
+      },
+    });
+
+    // 2. User taps main_menu instead of replying with text — must clear active conversation state
+    await telegramBot.handleUpdate({
+      update_id: 9202,
+      callback_query: {
+        id: 'cq_escape_home',
+        from: { id: userId, first_name: 'خالد' },
+        data: 'main_menu',
+        message: { message_id: 501, chat: { id: userId } },
+      },
+    });
+
+    const callCountBeforeText = calls.length;
+    // 3. User now sends text 'طلباتي' — must open orders screen, NOT get hijacked as a search query
+    await telegramBot.handleUpdate({
+      update_id: 9203,
+      message: {
+        message_id: 502,
+        from: { id: userId, first_name: 'خالد' },
+        chat: { id: userId },
+        text: 'طلباتي',
+      },
+    });
+
+    const afterTextMsgs = calls.slice(callCountBeforeText).filter((c) => c.method === 'sendMessage');
+    assert.ok(
+      afterTextMsgs.some((c) => String(c.payload.text ?? '').includes('لا توجد طلبات مسجلة')),
+      'Stale search prompt should have been cleared upon clicking main_menu'
+    );
+
+    // 4. Stale/unknown non-admin callback recovers gracefully to main_menu without admin-denied error
+    const countBeforeStale = calls.length;
+    await telegramBot.handleUpdate({
+      update_id: 9204,
+      callback_query: {
+        id: 'cq_stale_cb',
+        from: { id: userId, first_name: 'خالد' },
+        data: 'legacy_expired_button_xyz',
+        message: { message_id: 503, chat: { id: userId } },
+      },
+    });
+    const staleAnswer = calls
+      .slice(countBeforeStale)
+      .find((c) => c.method === 'answerCallbackQuery');
+    assert.ok(staleAnswer);
+    assert.doesNotMatch(String(staleAnswer.payload.text ?? ''), /للإدارة/);
+    const recoveredMenu = calls
+      .slice(countBeforeStale)
+      .find((c) => c.method === 'editMessageText' || c.method === 'sendMessage');
+    assert.ok(recoveredMenu, 'Stale non-admin callback should render recovered main menu');
+  } finally {
+    telegramBot.clearConversations();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('Deep SMS & SMM navigation preserves paginated Back targets alongside Home button and handles empty searches', async () => {
+  const calls = setupMockTransport();
+  const userId = 99882200;
+  db.getOrCreateUser(userId, 'deep_nav_user', 'سعيد');
+  db.setUserHumanVerified(userId, true);
+
+  const origGetServicesList = smsClient.getServicesList.bind(smsClient);
+  const origGetCountries = smsClient.getCountriesForService.bind(smsClient);
+  const origGetSmmServices = smmClient.getServices.bind(smmClient);
+  const origGetSmmById = smmClient.getServiceById.bind(smmClient);
+
+  const fakeApps = Array.from({ length: 20 }, (_, i) => ({
+    code: i === 18 ? 'wa' : `app${i}`,
+    englishName: i === 18 ? 'WhatsApp' : `App ${i}`,
+    arabicName: i === 18 ? 'واتساب' : `تطبيق ${i}`,
+  }));
+  const fakeSmmCategories = Array.from({ length: 12 }, (_, i) => `قسم رقم ${i}`);
+  const fakeSmmServices = [
+    ...fakeSmmCategories.slice(0, 11).map((cat, idx) => ({
+      service: String(100 + idx),
+      name: `خدمة ${idx}`,
+      type: 'Default',
+      category: cat,
+      rate: 1.0,
+      sellRate: 1.2,
+      min: 10,
+      max: 1000,
+      refill: true,
+      cancel: false,
+    })),
+    ...Array.from({ length: 10 }, (_, j) => ({
+      service: String(500 + j),
+      name: `متابعين مميز ${j}`,
+      type: 'Default',
+      category: fakeSmmCategories[11],
+      rate: 1.5,
+      sellRate: 1.8,
+      min: 10,
+      max: 5000,
+      refill: true,
+      cancel: true,
+    })),
+  ];
+
+  smsClient.getServicesList = async () => ({
+    ok: true,
+    apps: fakeApps.map((a) => ({
+      code: a.code,
+      name: a.englishName,
+      englishName: a.englishName,
+      arabicName: a.arabicName,
+    })),
+  });
+  smsClient.getCountriesForService = async () => ({
+    ok: true,
+    countries: [
+      {
+        countryId: '0',
+        countryName: 'Russia',
+        arabicCountryName: 'روسيا',
+        englishCountryName: 'Russia',
+        cost: 0.2,
+        sellPrice: 0.3,
+        count: 50,
+      },
+    ],
+  });
+  smmClient.getServices = async () => ({
+    ok: true,
+    services: fakeSmmServices,
+    categories: fakeSmmCategories,
+  });
+  smmClient.getServiceById = async (id: string) =>
+    fakeSmmServices.find((s) => s.service === id) ?? null;
+
+  try {
+    // 1. SMS: Browse apps page 1 -> open 'wa' countries -> Back must point to herosms_apps_p_1 + main_menu
+    await telegramBot.handleUpdate({
+      update_id: 9301,
+      callback_query: {
+        id: 'cq_sms_p1',
+        from: { id: userId, first_name: 'سعيد' },
+        data: 'herosms_apps_p_1',
+        message: { message_id: 601, chat: { id: userId } },
+      },
+    });
+    await telegramBot.handleUpdate({
+      update_id: 9302,
+      callback_query: {
+        id: 'cq_sms_wa',
+        from: { id: userId, first_name: 'سعيد' },
+        data: 'herosms_app_wa_p_0',
+        message: { message_id: 601, chat: { id: userId } },
+      },
+    });
+    const smsCountriesCall = [...calls]
+      .reverse()
+      .find((c) => c.method === 'editMessageText' || c.method === 'sendMessage');
+    assert.ok(smsCountriesCall);
+    const smsBtns = (
+      smsCountriesCall.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(
+      smsBtns.some((b) => b.callback_data === 'herosms_apps_p_1'),
+      'Countries screen Back button should return to paginated page 1 (herosms_apps_p_1)'
+    );
+    assert.ok(
+      smsBtns.some((b) => b.callback_data === 'main_menu'),
+      'Countries screen should include main_menu home button'
+    );
+
+    // 2. Empty SMS search includes reset button to show all apps
+    await telegramBot.handleUpdate({
+      update_id: 9303,
+      callback_query: {
+        id: 'cq_sms_search_empty',
+        from: { id: userId, first_name: 'سعيد' },
+        data: 'herosms_search_apps',
+        message: { message_id: 602, chat: { id: userId } },
+      },
+    });
+    await telegramBot.handleUpdate({
+      update_id: 9304,
+      message: {
+        message_id: 603,
+        from: { id: userId, first_name: 'سعيد' },
+        chat: { id: userId },
+        text: 'NONEXISTENT_APP_XYZ',
+      },
+    });
+    const emptySearchCall = [...calls].reverse().find((c) => c.method === 'sendMessage');
+    assert.ok(emptySearchCall);
+    const emptyBtns = (
+      emptySearchCall.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(emptyBtns.some((b) => b.callback_data === 'herosms_apps_p_0'));
+
+    // 3. SMM: jap_cats_p_1 -> jap_cat_11_p_1 -> jap_svc_508
+    await telegramBot.handleUpdate({
+      update_id: 9305,
+      callback_query: {
+        id: 'cq_smm_cats_p1',
+        from: { id: userId, first_name: 'سعيد' },
+        data: 'jap_cats_p_1',
+        message: { message_id: 604, chat: { id: userId } },
+      },
+    });
+    await telegramBot.handleUpdate({
+      update_id: 9306,
+      callback_query: {
+        id: 'cq_smm_cat11_p1',
+        from: { id: userId, first_name: 'سعيد' },
+        data: 'jap_cat_11_p_1',
+        message: { message_id: 604, chat: { id: userId } },
+      },
+    });
+    const catServicesCall = [...calls]
+      .reverse()
+      .find((c) => c.method === 'editMessageText' || c.method === 'sendMessage');
+    const catServicesBtns = (
+      catServicesCall!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(
+      catServicesBtns.some((b) => b.callback_data === 'jap_cats_p_1'),
+      'Category services page Back button should preserve jap_cats_p_1'
+    );
+
+    await telegramBot.handleUpdate({
+      update_id: 9307,
+      callback_query: {
+        id: 'cq_smm_svc_508',
+        from: { id: userId, first_name: 'سعيد' },
+        data: 'jap_svc_508',
+        message: { message_id: 604, chat: { id: userId } },
+      },
+    });
+    const svcDetailsCall = [...calls]
+      .reverse()
+      .find((c) => c.method === 'editMessageText' || c.method === 'sendMessage');
+    const svcDetailsBtns = (
+      svcDetailsCall!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(
+      svcDetailsBtns.some((b) => b.callback_data === 'jap_cat_11_p_1'),
+      'SMM service details Back button should return to exact category page jap_cat_11_p_1'
+    );
+    assert.ok(
+      svcDetailsBtns.some((b) => b.callback_data === 'main_menu'),
+      'SMM service details should include main_menu home button'
+    );
+  } finally {
+    smsClient.getServicesList = origGetServicesList;
+    smsClient.getCountriesForService = origGetCountries;
+    smmClient.getServices = origGetSmmServices;
+    smmClient.getServiceById = origGetSmmById;
+    telegramBot.clearConversations();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('my_orders supports smooth pagination across pages and refresh action', async () => {
+  const calls = setupMockTransport();
+  const userId = 99883300;
+  const user = db.getOrCreateUser(userId, 'orders_pager_user', 'رامي');
+  db.setUserHumanVerified(userId, true);
+  if (user.balance < 50) {
+    db.updateBalance(userId, 50 - user.balance);
+  }
+  const catId = db.addCategory('قسم اختبار الطلبات', '📦');
+  const svcId = db.addService(catId, 'خدمة اختبار التصفح', 'وصف', 1);
+
+  try {
+    for (let i = 0; i < 7; i += 1) {
+      db.createOrder({
+        userId,
+        serviceId: svcId,
+        targetLink: `https://example.com/${i}`,
+        quantity: 1,
+        cost: 1,
+      });
+    }
+
+    // Page 0
+    await telegramBot.handleUpdate({
+      update_id: 9401,
+      callback_query: {
+        id: 'cq_orders_p0',
+        from: { id: userId, first_name: 'رامي' },
+        data: 'my_orders',
+        message: { message_id: 701, chat: { id: userId } },
+      },
+    });
+    const page0Call = [...calls]
+      .reverse()
+      .find((c) => c.method === 'editMessageText' || c.method === 'sendMessage');
+    assert.ok(page0Call);
+    assert.match(String(page0Call.payload.text), /صفحة 1 من 2/);
+    const page0Btns = (
+      page0Call.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(page0Btns.some((b) => b.callback_data === 'my_orders_p_1'));
+
+    // Page 1
+    await telegramBot.handleUpdate({
+      update_id: 9402,
+      callback_query: {
+        id: 'cq_orders_p1',
+        from: { id: userId, first_name: 'رامي' },
+        data: 'my_orders_p_1',
+        message: { message_id: 701, chat: { id: userId } },
+      },
+    });
+    const page1Call = [...calls]
+      .reverse()
+      .find((c) => c.method === 'editMessageText' || c.method === 'sendMessage');
+    assert.ok(page1Call);
+    assert.match(String(page1Call.payload.text), /صفحة 2 من 2/);
+    const page1Btns = (
+      page1Call.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data?: string }>>;
+      }
+    ).inline_keyboard.flat();
+    assert.ok(page1Btns.some((b) => b.callback_data === 'my_orders_p_0'));
+  } finally {
+    db.deleteService(svcId);
+    db.deleteCategory(catId);
+    telegramBot.clearConversations();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+
 test('Telegram /admin can hide/show individual services and live Hero-SMS/JAP sections and edit their texts', async () => {
   const calls = setupMockTransport();
   const origSvcDesc = db.getServiceById(1)!.description;

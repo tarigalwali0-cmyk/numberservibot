@@ -108,11 +108,19 @@ export const api = {
       method: 'POST',
     }),
 
-  changeAdminPasscode: (newPasscode: string) =>
-    request<{ ok: boolean }>('/api/admin/auth/change-passcode', {
-      method: 'POST',
-      body: JSON.stringify({ newPasscode }),
-    }),
+  changeAdminPasscode: async (newPasscode: string, currentPasscode?: string) => {
+    const res = await request<{ ok: boolean; token?: string; expiresAt?: string }>(
+      '/api/admin/auth/change-passcode',
+      {
+        method: 'POST',
+        body: JSON.stringify({ newPasscode, currentPasscode }),
+      }
+    );
+    if (res.token) {
+      setAdminSessionToken(res.token);
+    }
+    return res;
+  },
 
   exportBackup: async () => {
     const headers: Record<string, string> = {};
@@ -159,10 +167,13 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  checkSmsCode: (orderId: number) =>
+  checkSmsCode: (orderId: number, userId?: number) =>
     request<{ status: string; code?: string; simulated?: boolean; message?: string; order: OrderRecord }>(
       `/api/orders/${orderId}/check-sms`,
-      { method: 'POST' }
+      {
+        method: 'POST',
+        ...(userId !== undefined ? { body: JSON.stringify({ userId }) } : {}),
+      }
     ),
 
   cancelSmsOrder: (orderId: number, userId?: number) =>
@@ -203,6 +214,9 @@ export const api = {
       unlimitedReplacements?: boolean;
       backgroundCancelQueued?: boolean;
       deferredCancelJobId?: number;
+      stackedLimitReached?: boolean;
+      pendingBackgroundCount?: number;
+      maxStackedSwaps?: number;
       error?: string;
     }>(`/api/orders/${orderId}/replace-sms`, {
       method: 'POST',
@@ -276,10 +290,36 @@ export const api = {
     }>('/api/admin/financial-ledger'),
 
   approveDeposit: (id: number) =>
-    request<{ deposit: unknown }>(`/api/admin/deposits/${id}/approve`, { method: 'POST' }),
+    request<{ deposit: DepositRecord }>(`/api/admin/deposits/${id}/approve`, { method: 'POST' }),
 
-  rejectDeposit: (id: number) =>
-    request<{ deposit: unknown }>(`/api/admin/deposits/${id}/reject`, { method: 'POST' }),
+  rejectDeposit: (id: number, reason?: string) =>
+    request<{ deposit: DepositRecord }>(`/api/admin/deposits/${id}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason?.trim() || undefined }),
+    }),
+
+  fetchDepositReceiptBlobUrl: async (id: number): Promise<string> => {
+    const headers: Record<string, string> = {};
+    if (adminBearerToken) {
+      headers.Authorization = `Bearer ${adminBearerToken}`;
+    }
+    const res = await fetch(`/api/admin/deposits/${id}/receipt`, {
+      headers,
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      let msg = 'تعذر تحميل صورة الإيصال.';
+      try {
+        const err = (await res.json()) as { error?: string };
+        if (err?.error) msg = err.error;
+      } catch {
+        // Keep default Arabic error
+      }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  },
 
   addCategory: (name: string, icon: string, description?: string) =>
     request('/api/admin/categories', {
@@ -860,7 +900,7 @@ export const api = {
       }
     ),
 
-  checkSmmOrderStatus: (orderId: number) =>
+  checkSmmOrderStatus: (orderId: number, userId?: number) =>
     request<{
       ok: boolean;
       status?: string;
@@ -873,7 +913,10 @@ export const api = {
       currentCount?: number | null;
       statusLabelAr?: string;
       order: OrderRecord;
-    }>(`/api/orders/${orderId}/check-smm`, { method: 'POST' }),
+    }>(`/api/orders/${orderId}/check-smm`, {
+      method: 'POST',
+      ...(userId !== undefined ? { body: JSON.stringify({ userId }) } : {}),
+    }),
 
   checkActiveSmmOrders: () =>
     request<{

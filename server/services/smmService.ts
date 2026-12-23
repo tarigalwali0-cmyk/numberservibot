@@ -1,6 +1,7 @@
 import { JAP_API_KEY, isPlaceholderValue } from '../config.ts';
 import { db } from '../db.ts';
 import { getActivePrimaryProvider, getProviderApiKey } from './providerRegistry.ts';
+import { providerFetch } from './providerFetch.ts';
 import {
   parseJapServices,
   translateJapError,
@@ -74,10 +75,11 @@ class JustAnotherPanelClient {
 
     try {
       const body = new URLSearchParams({ key: apiKey, action: 'balance' });
-      const res = await fetch(this.apiUrl, {
+      const res = await providerFetch(this.apiUrl, {
         method: 'POST',
         body,
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
+        retries: 2,
       });
       const data = (await res.json()) as { balance?: string | number; error?: string };
       if (data.balance !== undefined) {
@@ -90,7 +92,9 @@ class JustAnotherPanelClient {
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'فشل الاتصال بخدمة السوشيال ميديا.',
+        error: err instanceof Error
+          ? (db.redactProviderSensitiveText(err.message) ?? 'فشل الاتصال بخدمة السوشيال ميديا.')
+          : 'فشل الاتصال بخدمة السوشيال ميديا.',
       };
     }
   }
@@ -141,10 +145,11 @@ class JustAnotherPanelClient {
 
     try {
       const body = new URLSearchParams({ key: apiKey, action: 'services' });
-      const res = await fetch(this.apiUrl, {
+      const res = await providerFetch(this.apiUrl, {
         method: 'POST',
         body,
-        signal: AbortSignal.timeout(25000),
+        timeoutMs: 25000,
+        retries: 2,
       });
       const data = (await res.json()) as unknown;
       if (Array.isArray(data)) {
@@ -165,7 +170,9 @@ class JustAnotherPanelClient {
         ok: false,
         services: [],
         categories: [],
-        error: err instanceof Error ? err.message : 'فشل الاتصال بخدمة السوشيال ميديا.',
+        error: err instanceof Error
+          ? (db.redactProviderSensitiveText(err.message) ?? 'فشل الاتصال بخدمة السوشيال ميديا.')
+          : 'فشل الاتصال بخدمة السوشيال ميديا.',
       };
     }
   }
@@ -194,10 +201,11 @@ class JustAnotherPanelClient {
         link,
         quantity: String(quantity),
       });
-      const res = await fetch(this.apiUrl, {
+      const res = await providerFetch(this.apiUrl, {
         method: 'POST',
         body,
-        signal: AbortSignal.timeout(20000),
+        timeoutMs: 20000,
+        retries: 0,
       });
       const data = (await res.json()) as { order?: number | string; error?: string };
       if (data.order !== undefined) {
@@ -211,7 +219,9 @@ class JustAnotherPanelClient {
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'فشل الاتصال بخدمة السوشيال ميديا.',
+        error: err instanceof Error
+          ? (db.redactProviderSensitiveText(err.message) ?? 'فشل الاتصال بخدمة السوشيال ميديا.')
+          : 'فشل الاتصال بخدمة السوشيال ميديا.',
       };
     }
   }
@@ -233,10 +243,11 @@ class JustAnotherPanelClient {
         action: 'status',
         order: externalOrderId,
       });
-      const res = await fetch(this.apiUrl, {
+      const res = await providerFetch(this.apiUrl, {
         method: 'POST',
         body,
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
+        retries: 2,
       });
       const data = (await res.json()) as {
         status?: string;
@@ -260,7 +271,9 @@ class JustAnotherPanelClient {
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'تعذر فحص حالة الطلب حالياً.',
+        error: err instanceof Error
+          ? (db.redactProviderSensitiveText(err.message) ?? 'تعذر فحص حالة الطلب حالياً.')
+          : 'تعذر فحص حالة الطلب حالياً.',
       };
     }
   }

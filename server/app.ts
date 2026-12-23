@@ -6,7 +6,10 @@ import { registerAdminCoreRoutes } from './routes/adminCoreRoutes.ts';
 import { registerProviderCatalogRoutes } from './routes/providerCatalogRoutes.ts';
 import { registerSmsConfigRoutes } from './routes/smsConfigRoutes.ts';
 import { registerStorefrontRoutes } from './routes/storefrontRoutes.ts';
-import { runAutoReplaceWatchdogSweep } from './services/smsOrderActions.ts';
+import {
+  registerDeferredCancelAlertHandler,
+  runAutoReplaceWatchdogSweep,
+} from './services/smsOrderActions.ts';
 import { telegramBot } from './telegramBot.ts';
 
 export function createApp(): express.Express {
@@ -32,11 +35,21 @@ export function createApp(): express.Express {
 export const app = createApp();
 
 // ---- Background Zero-Fee Auto-Replace Watchdog (GrizzlySMS & SMS Orders) ----
+registerDeferredCancelAlertHandler((job, kind) =>
+  telegramBot.notifyAdminDeferredCancelAlert(job, kind)
+);
+
 let watchdogRunning = false;
 const autoReplaceWatchdogTimer = setInterval(() => {
   if (watchdogRunning) return;
   watchdogRunning = true;
-  void runAutoReplaceWatchdogSweep((event) => telegramBot.notifyWatchdogOrderEvent(event))
+  void runAutoReplaceWatchdogSweep(
+    (event) => telegramBot.notifyWatchdogOrderEvent(event),
+    {
+      onDeferredCancelAlert: (job, kind) =>
+        telegramBot.notifyAdminDeferredCancelAlert(job, kind),
+    }
+  )
     .catch((err) => {
       console.error('[SmsAutoReplaceWatchdog] Sweep error:', err);
     })

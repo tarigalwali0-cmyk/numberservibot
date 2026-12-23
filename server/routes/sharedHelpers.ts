@@ -70,6 +70,13 @@ export function resolveCustomerContext(
   return { ok: true, isAdmin, user: target };
 }
 
+export function checkMaintenanceForCaller(caller: { isAdmin: boolean }): string | null {
+  if (!caller.isAdmin && db.isMaintenanceModeEnabled()) {
+    return db.getMaintenanceMessage();
+  }
+  return null;
+}
+
 export function resolveBootstrapUser(req: Request, rawUserId?: unknown): {
   isAdmin: boolean;
   user: UserRecord;
@@ -110,19 +117,96 @@ export function verifyOrderCallerAccess(
   }
 
   const parsedUserId = parsePositiveInt(rawUserId);
-  if (parsedUserId !== null && parsedUserId !== order.user_id) {
+  if (parsedUserId === null || parsedUserId !== order.user_id) {
     return {
       ok: false,
       status: 403,
-      error: 'غير مصرح لك بالوصول إلى طلب مستخدم آخر.',
+      error: 'غير مصرح لك بالوصول إلى طلب لا يخص حسابك.',
     };
   }
 
   return {
     ok: true,
     isAdmin: false,
-    requestingUserId: parsedUserId ?? order.user_id,
+    requestingUserId: parsedUserId,
   };
+}
+
+export function sanitizePublicErrorMessage(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const redacted = (db.redactProviderSensitiveText(raw) ?? '').replace(/\s+/g, ' ').trim();
+  if (!redacted) return fallback;
+  if (/(?:\/app\/|node_modules|\.ts:\d+|at\s+\w+\s*\()/i.test(redacted)) {
+    return fallback;
+  }
+  return redacted.slice(0, 260);
+}
+
+const CONTROL_CHAR_REGEX = /[\u0000-\u001F\u007F]/;
+const HTML_TAG_REGEX = /<[^>]*>/;
+
+export function validateCleanText(
+  raw: unknown,
+  opts: {
+    fieldLabel: string;
+    minLength?: number;
+    maxLength?: number;
+    allowNewlines?: boolean;
+    rejectHtml?: boolean;
+  }
+): { ok: true; value: string } | { ok: false; error: string } {
+  const clean = String(raw ?? '').trim();
+  const minLength = opts.minLength ?? 1;
+  const maxLength = opts.maxLength ?? 500;
+
+  if (clean.length < minLength) {
+    return {
+      ok: false,
+      error:
+        minLength <= 1
+          ? `يرجى إدخال ${opts.fieldLabel}.`
+          : `${opts.fieldLabel} يجب أن يحتوي على ${minLength} أحرف على الأقل.`,
+    };
+  }
+  if (clean.length > maxLength) {
+    return {
+      ok: false,
+      error: `${opts.fieldLabel} طويل جداً (الحد الأقصى ${maxLength} حرف).`,
+    };
+  }
+
+  const forbiddenCtrl = opts.allowNewlines
+    ? /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/
+    : CONTROL_CHAR_REGEX;
+  if (forbiddenCtrl.test(clean)) {
+    return {
+      ok: false,
+      error: `${opts.fieldLabel} يحتوي على محارف تحكم غير مسموح بها.`,
+    };
+  }
+
+  if (opts.rejectHtml !== false && (/<[^>]*script/i.test(clean) || HTML_TAG_REGEX.test(clean))) {
+    return {
+      ok: false,
+      error: `${opts.fieldLabel} يحتوي على وسوم أو شيفرات غير مسموح بها أمنياً.`,
+    };
+  }
+
+  return { ok: true, value: clean };
+}
+
+export function validateIdentifierCode(
+  raw: unknown,
+  fieldLabel = 'المعرّف'
+): { ok: true; value: string } | { ok: false; error: string } {
+  const clean = String(raw ?? '').trim();
+  if (!clean || !/^[a-zA-Z0-9_.:-]{1,64}$/.test(clean)) {
+    return {
+      ok: false,
+      error: `${fieldLabel} غير صالح.`,
+    };
+  }
+  return { ok: true, value: clean };
 }
 
 export function validateSafeTargetLink(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
@@ -130,11 +214,34 @@ export function validateSafeTargetLink(raw: unknown): { ok: true; value: string 
   if (!clean) {
     return { ok: false, error: 'يرجى إدخال الرابط أو الحساب المستهدف.' };
   }
+  if (clean.length < 2) {
+    return { ok: false, error: 'الرابط أو المعرّف المستهدف قصير جداً.' };
+  }
   if (clean.length > 500) {
     return { ok: false, error: 'الرابط المستهدف طويل جداً (الحد الأقصى 500 حرف).' };
   }
-  if (/^(javascript|data|vbscript):/i.test(clean) || /<[^>]*script/i.test(clean)) {
+  if (CONTROL_CHAR_REGEX.test(clean)) {
+    return { ok: false, error: 'الرابط أو النص المستهدف يحتوي على محارف غير صالحة.' };
+  }
+  if (
+    /^(javascript|data|vbscript|file|about):/i.test(clean) ||
+    /<[^>]*script/i.test(clean) ||
+    HTML_TAG_REGEX.test(clean)
+  ) {
     return { ok: false, error: 'تنسيق الرابط أو النص المستهدف غير مسموح به أمنياً.' };
+  }
+  if (/^https?:\/\//i.test(clean)) {
+    if (/\s/.test(clean)) {
+      return { ok: false, error: 'الرابط لا يجب أن يحتوي على مسافات.' };
+    }
+    try {
+      const parsed = new URL(clean);
+      if (!parsed.hostname || !parsed.hostname.includes('.')) {
+        return { ok: false, error: 'صيغة رابط الموقع غير مكتملة.' };
+      }
+    } catch {
+      return { ok: false, error: 'صيغة الرابط غير صالحة.' };
+    }
   }
   return { ok: true, value: clean };
 }
@@ -163,29 +270,59 @@ export async function finalizeOrderPurchaseResponse(
   };
 }
 
-export async function checkSmsActivationCodeUnified(order: OrderRecord): Promise<
+export async function checkSmsActivationCodeUnified(
+  order: OrderRecord,
+  opts?: { skipTelegramNotify?: boolean; fetchImpl?: typeof fetch }
+): Promise<
   | { status: 'ok'; code: string; simulated?: boolean; order: OrderRecord }
   | { status: 'waiting' | 'cancelled' | 'error'; code?: string; message?: string; raw?: string; order: OrderRecord }
 > {
+  if (order.status === 'cancelled') {
+    return { status: 'cancelled', message: 'تم إلغاء هذا الطلب مسبقاً.', order };
+  }
   if (order.sms_code) {
     return { status: 'ok', code: order.sms_code, order };
+  }
+  if (!order.activation_id) {
+    return { status: 'error', message: 'لا يوجد معرف تفعيل لهذا الطلب.', order };
   }
 
   const provider = resolveProviderForOrder(order);
   const providerId = provider?.id ?? 'herosms';
-  const isSimulated = Boolean(order.activation_id?.startsWith('SIM'));
+  const isSimulated = order.activation_id.startsWith('SIM');
 
-  if (!isSimulated && order.activation_id) {
-    if (providerId === 'herosms' && smsClient.isConfigured()) {
+  if (!isSimulated) {
+    if (providerId === 'herosms' && !opts?.fetchImpl && smsClient.isConfigured()) {
       const statusRes = await smsClient.getStatusAndCode(order.activation_id);
       if (statusRes.status === 'ok' && statusRes.code) {
         await smsClient.setStatus(order.activation_id, 6).catch(() => {});
-        db.completeSmsOrder(order.id, statusRes.code);
+        const completedOrder = db.completeSmsOrder(order.id, statusRes.code) ?? order;
+        if (!opts?.skipTelegramNotify) {
+          void telegramBot.notifyCustomerOrderStatusUpdate(completedOrder, {
+            code: statusRes.code,
+            deduplicateKey: 'completed',
+          });
+        }
         return {
           status: 'ok',
           code: statusRes.code,
-          order: db.getOrderById(order.id) ?? order,
+          order: completedOrder,
         };
+      }
+      if (statusRes.status === 'cancelled' && order.status === 'processing' && !order.sms_code) {
+        const refunded = db.cancelAndRefundOrder(order.id);
+        if (refunded) {
+          if (!opts?.skipTelegramNotify) {
+            void telegramBot.notifyCustomerOrderStatusUpdate(refunded, {
+              deduplicateKey: 'cancelled',
+            });
+          }
+          return {
+            status: 'cancelled',
+            message: 'تم إلغاء هذا الرقم لدى المزود وتم استرداد المبلغ تلقائياً لمحفظتك.',
+            order: refunded,
+          };
+        }
       }
       return {
         ...statusRes,
@@ -195,14 +332,35 @@ export async function checkSmsActivationCodeUnified(order: OrderRecord): Promise
     }
 
     if (provider && getProviderApiKey(provider)) {
-      const statusRes = await checkProviderSmsCode(provider.id, order.activation_id);
+      const statusRes = await checkProviderSmsCode(provider.id, order.activation_id, opts?.fetchImpl);
       if (statusRes.status === 'ok' && statusRes.code) {
-        db.completeSmsOrder(order.id, statusRes.code);
+        const completedOrder = db.completeSmsOrder(order.id, statusRes.code) ?? order;
+        if (!opts?.skipTelegramNotify) {
+          void telegramBot.notifyCustomerOrderStatusUpdate(completedOrder, {
+            code: statusRes.code,
+            deduplicateKey: 'completed',
+          });
+        }
         return {
           status: 'ok',
           code: statusRes.code,
-          order: db.getOrderById(order.id) ?? order,
+          order: completedOrder,
         };
+      }
+      if (statusRes.status === 'cancelled' && order.status === 'processing' && !order.sms_code) {
+        const refunded = db.cancelAndRefundOrder(order.id);
+        if (refunded) {
+          if (!opts?.skipTelegramNotify) {
+            void telegramBot.notifyCustomerOrderStatusUpdate(refunded, {
+              deduplicateKey: 'cancelled',
+            });
+          }
+          return {
+            status: 'cancelled',
+            message: 'تم إلغاء هذا الرقم لدى المزود وتم استرداد المبلغ تلقائياً لمحفظتك.',
+            order: refunded,
+          };
+        }
       }
       return {
         ...statusRes,
@@ -210,15 +368,28 @@ export async function checkSmsActivationCodeUnified(order: OrderRecord): Promise
         order,
       };
     }
+
+    // Never fall back to fake simulated OTP codes for live provider activations
+    return {
+      status: 'error',
+      message: 'تعذر التحقق من الكود لأن مزود الخدمة غير مفعّل أو غير متاح حالياً. لم يتم إغلاق الطلب.',
+      order,
+    };
   }
 
   const simulatedCode = generateSecureNumericCode(6);
-  db.completeSmsOrder(order.id, simulatedCode);
+  const completedSimOrder = db.completeSmsOrder(order.id, simulatedCode) ?? order;
+  if (!opts?.skipTelegramNotify) {
+    void telegramBot.notifyCustomerOrderStatusUpdate(completedSimOrder, {
+      code: simulatedCode,
+      deduplicateKey: 'completed',
+    });
+  }
   return {
     status: 'ok',
     simulated: true,
     code: simulatedCode,
-    order: db.getOrderById(order.id) ?? order,
+    order: completedSimOrder,
   };
 }
 
@@ -293,7 +464,15 @@ export async function resolveServerCatalogUnitPrice(params: {
   countryId?: string;
   categoryType: 'sms' | 'smm';
   fallbackPriceHint?: unknown;
-}): Promise<{ price: number; countryName?: string; min?: number; max?: number; source: 'live_country' | 'catalog' | 'minimum' }> {
+  allowFallbackHint?: boolean;
+}): Promise<{
+  found: boolean;
+  price: number;
+  countryName?: string;
+  min?: number;
+  max?: number;
+  source: 'live_country' | 'catalog' | 'minimum' | 'not_found';
+}> {
   if (params.categoryType === 'sms' && params.countryId) {
     try {
       const countriesRes = await fetchProviderServiceCountries(
@@ -304,6 +483,7 @@ export async function resolveServerCatalogUnitPrice(params: {
       const matched = countriesRes.countries.find((c) => c.countryId === params.countryId);
       if (matched && Number.isFinite(matched.sellPrice) && matched.sellPrice > 0) {
         return {
+          found: true,
           price: roundUsdPrecision(matched.sellPrice),
           countryName: matched.countryName,
           source: 'live_country',
@@ -321,6 +501,7 @@ export async function resolveServerCatalogUnitPrice(params: {
     );
     if (matchedItem && Number.isFinite(matchedItem.sellPrice) && matchedItem.sellPrice > 0) {
       return {
+        found: true,
         price: roundUsdPrecision(matchedItem.sellPrice),
         min: matchedItem.min,
         max: matchedItem.max,
@@ -328,15 +509,24 @@ export async function resolveServerCatalogUnitPrice(params: {
       };
     }
   } catch {
-    // Fall through to safe minimum floor
+    // Fall through
   }
 
-  const parsedHint = Number(params.fallbackPriceHint);
-  const floor = params.categoryType === 'sms' ? 0.5 : 0.00001;
-  const safeFallback =
-    Number.isFinite(parsedHint) && parsedHint >= floor ? roundUsdPrecision(parsedHint) : floor;
+  if (params.allowFallbackHint === true) {
+    const parsedHint = Number(params.fallbackPriceHint);
+    const floor = params.categoryType === 'sms' ? 0.5 : 0.00001;
+    const safeFallback =
+      Number.isFinite(parsedHint) && parsedHint >= floor ? roundUsdPrecision(parsedHint) : floor;
+    return {
+      found: true,
+      price: safeFallback,
+      source: 'minimum',
+    };
+  }
+
   return {
-    price: safeFallback,
-    source: 'minimum',
+    found: false,
+    price: 0,
+    source: 'not_found',
   };
 }

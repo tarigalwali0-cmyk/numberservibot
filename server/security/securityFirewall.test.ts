@@ -4,6 +4,7 @@ import http from 'node:http';
 import { app } from '../app.ts';
 import { ADMIN_ID } from '../config.ts';
 import { db } from '../db.ts';
+import { sanitizeExternalHref } from '../../src/utils/safeHref.ts';
 
 async function withServer(fn: (baseUrl: string) => Promise<void>): Promise<void> {
   const server = http.createServer(app);
@@ -305,3 +306,439 @@ test('Anti-Tampering & IDOR: server-authoritative pricing, unsafe link rejection
     }
   });
 });
+
+test('Strict Input Validation: rejects invalid quantities, malformed links, invalid referrals, short/HTML deposit notes, and malformed provider/service codes', async () => {
+  await withServer(async (baseUrl) => {
+    const customer = db.getOrCreateUser(500100300, 'strict_val_user', 'مختبر التحقق');
+    db.updateBalance(customer.telegram_id, 50);
+
+    // 1. Invalid quantity on direct SMM catalog order must return 400 (never silently default to 100)
+    for (const badQty of ['abc', -10, 0, 12.5]) {
+      const qtyRes = await fetch(`${baseUrl}/api/providers/catalog/bulkfollows/order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: customer.telegram_id,
+          serviceId: 'bf_1',
+          serviceName: 'Instagram Followers',
+          targetLink: 'https://instagram.com/validuser',
+          quantity: badQty,
+          unitPrice: 1.0,
+        }),
+      });
+      assert.equal(qtyRes.status, 400, `quantity=${String(badQty)} should be rejected with 400`);
+    }
+
+    // 2. Malformed URL / HTML tag / file: URI in targetLink must return 400
+    for (const badLink of ['file:///etc/passwd', '<img src=x onerror=alert(1)>', 'https://bad url.com/test', 'a']) {
+      const linkRes = await fetch(`${baseUrl}/api/providers/catalog/bulkfollows/order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: customer.telegram_id,
+          serviceId: 'bf_1',
+          serviceName: 'Instagram Followers',
+          targetLink: badLink,
+          quantity: 100,
+          unitPrice: 1.0,
+        }),
+      });
+      assert.equal(linkRes.status, 400, `targetLink=${badLink} should be rejected with 400`);
+    }
+
+    // 3. Invalid referrerId format on /api/users/register returns 400
+    const badRefRes = await fetch(`${baseUrl}/api/users/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ firstName: 'مستخدم صحيح', referrerId: 'invalid_ref_xyz' }),
+    });
+    assert.equal(badRefRes.status, 400);
+
+    // 4. Short or HTML-injected receiptNote on /api/deposits returns 400; valid deposit succeeds
+    const shortNoteRes = await fetch(`${baseUrl}/api/deposits`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: customer.telegram_id,
+        methodKey: 'kuraimi',
+        amount: 10,
+        currencyCode: 'USD',
+        receiptNote: 'ab',
+      }),
+    });
+    assert.equal(shortNoteRes.status, 400);
+
+    const htmlNoteRes = await fetch(`${baseUrl}/api/deposits`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: customer.telegram_id,
+        methodKey: 'kuraimi',
+        amount: 10,
+        currencyCode: 'USD',
+        receiptNote: '<script>alert(1)</script>',
+      }),
+    });
+    assert.equal(htmlNoteRes.status, 400);
+
+    const validDepositRes = await fetch(`${baseUrl}/api/deposits`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: customer.telegram_id,
+        methodKey: 'kuraimi',
+        amount: 10,
+        currencyCode: 'USD',
+        receiptNote: 'رقم الإشعار 994411 - تم التحويل',
+      }),
+    });
+    assert.equal(validDepositRes.status, 201);
+
+    // 5. Malformed service code in /api/providers/catalog/:providerId/countries returns 400
+    const badCodeRes = await fetch(
+      `${baseUrl}/api/providers/catalog/grizzlysms/countries?service=${encodeURIComponent('<bad code>')}`
+    );
+    assert.equal(badCodeRes.status, 400);
+  });
+});
+
+test('Audit Remediations: secret redaction, session epoch rotation, unlisted price spoofing, check-sms IDOR, backup sanitization, safe hrefs, and webhook replay dedup', async () => {
+  await withServer(async (baseUrl) => {
+    const prevEnvPass = process.env.ADMIN_PASSCODE;
+    delete process.env.ADMIN_PASSCODE;
+    db.setSetting('admin_passcode_hash', '');
+    db.setSetting('herosms_api_key', 'hero_secret_test_key_123456');
+    db.setSetting('jap_api_key', 'jap_secret_test_key_987654');
+    const workspaceBefore = db.exportWorkspaceConfig();
+
+    try {
+      // 1. Sensitive settings must NEVER be exposed via GET /api/bootstrap or db.getAllSettings()
+      const bootRes = await fetch(`${baseUrl}/api/bootstrap`);
+      assert.equal(bootRes.status, 200);
+      const bootJson = (await bootRes.json()) as { settings: Record<string, string> };
+      assert.equal(bootJson.settings.herosms_api_key, undefined);
+      assert.equal(bootJson.settings.jap_api_key, undefined);
+      assert.equal(bootJson.settings.admin_passcode_hash, undefined);
+      assert.equal(bootJson.settings.admin_session_epoch, undefined);
+
+      // 2. Changing admin passcode invalidates ALL previously issued tokens immediately
+      const claimRes = await fetch(`${baseUrl}/api/admin/auth/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'FirstStrong#2026' }),
+      });
+      assert.equal(claimRes.status, 201);
+      const { token: staleToken } = (await claimRes.json()) as { token: string };
+
+      const secondLoginRes = await fetch(`${baseUrl}/api/admin/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'FirstStrong#2026' }),
+      });
+      assert.equal(secondLoginRes.status, 200);
+      const { token: activeToken } = (await secondLoginRes.json()) as { token: string };
+
+      const changeRes = await fetch(`${baseUrl}/api/admin/auth/change-passcode`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${activeToken}`,
+        },
+        body: JSON.stringify({
+          currentPasscode: 'FirstStrong#2026',
+          newPasscode: 'RotatedStrong#2027',
+        }),
+      });
+      assert.equal(changeRes.status, 200);
+      const { token: freshToken } = (await changeRes.json()) as { token: string };
+      assert.ok(freshToken);
+
+      // Both previous tokens must now fail with 401
+      const staleCheck = await fetch(`${baseUrl}/api/admin/overview`, {
+        headers: { Authorization: `Bearer ${staleToken}` },
+      });
+      assert.equal(staleCheck.status, 401);
+
+      const oldActiveCheck = await fetch(`${baseUrl}/api/admin/overview`, {
+        headers: { Authorization: `Bearer ${activeToken}` },
+      });
+      assert.equal(oldActiveCheck.status, 401);
+
+      const freshCheck = await fetch(`${baseUrl}/api/admin/overview`, {
+        headers: { Authorization: `Bearer ${freshToken}` },
+      });
+      assert.equal(freshCheck.status, 200);
+
+      // 3. Unlisted catalog service + spoofed low unitPrice is rejected with 404 (no balance deducted)
+      const customerA = db.getOrCreateUser(500100401, 'audit_cust_a', 'عميل التدقيق أ');
+      const customerB = db.getOrCreateUser(500100402, 'audit_cust_b', 'عميل التدقيق ب');
+      db.updateBalance(customerA.telegram_id, 50);
+      const balBeforeSpoof = db.getUser(customerA.telegram_id)!.balance;
+
+      const spoofRes = await fetch(`${baseUrl}/api/providers/catalog/bulkfollows/order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: customerA.telegram_id,
+          serviceId: 'spoofed_999999',
+          serviceName: 'Spoofed Service',
+          targetLink: 'https://instagram.com/validprofile',
+          quantity: 100,
+          unitPrice: 0.00001,
+        }),
+      });
+      assert.equal(spoofRes.status, 404);
+      assert.equal(db.getUser(customerA.telegram_id)!.balance, balBeforeSpoof);
+
+      // 4. IDOR on POST /api/orders/:id/check-sms requires matching userId for non-admin callers
+      const smsOrderRes = await fetch(`${baseUrl}/api/providers/catalog/grizzlysms/order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: customerA.telegram_id,
+          serviceId: 'wa',
+          serviceName: 'WhatsApp',
+          countryId: '187',
+          countryName: 'USA',
+          unitPrice: 1,
+        }),
+      });
+      assert.equal(smsOrderRes.status, 201);
+      const { order: smsOrder } = (await smsOrderRes.json()) as { order: { id: number } };
+
+      const missingUserCheck = await fetch(`${baseUrl}/api/orders/${smsOrder.id}/check-sms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(missingUserCheck.status, 403);
+
+      const wrongUserCheck = await fetch(`${baseUrl}/api/orders/${smsOrder.id}/check-sms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: customerB.telegram_id }),
+      });
+      assert.equal(wrongUserCheck.status, 403);
+
+      const ownerCheck = await fetch(`${baseUrl}/api/orders/${smsOrder.id}/check-sms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: customerA.telegram_id }),
+      });
+      assert.equal(ownerCheck.status, 200);
+
+      // 5. Backup import strips dangerous javascript: URLs and refuses sensitive setting overrides
+      const backupRes = await fetch(`${baseUrl}/api/admin/backup/import`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${freshToken}`,
+        },
+        body: JSON.stringify({
+          categories: workspaceBefore.categories,
+          services: workspaceBefore.services,
+          botButtons: [
+            {
+              label: 'Evil JS Link',
+              target_type: 'url',
+              target_value: 'javascript:alert(document.domain)',
+              row_width: 'full',
+              is_active: true,
+            },
+            {
+              label: 'Valid Link',
+              target_type: 'url',
+              target_value: 'https://t.me/example_support',
+              row_width: 'full',
+              is_active: true,
+            },
+          ],
+          requiredChannels: [
+            { channel_id: '@bad', title: 'Bad', invite_link: 'data:text/html,<script>1</script>' },
+            { channel_id: '@good', title: 'Good', invite_link: 'https://t.me/good_channel' },
+          ],
+          settings: {
+            herosms_api_key: 'overwritten_by_backup',
+            admin_passcode_hash: 'overwritten_hash',
+            welcome_text: 'أهلاً بكم',
+          },
+        }),
+      });
+      assert.equal(backupRes.status, 200);
+
+      const importedButtons = db.getBotButtons(true);
+      assert.ok(
+        importedButtons.every((b) => b.target_value !== 'javascript:alert(document.domain)'),
+        'javascript: URL button must be stripped during backup import'
+      );
+      assert.ok(
+        db.getRequiredChannels().every((c) => !c.invite_link.startsWith('data:')),
+        'data: invite link must be stripped during backup import'
+      );
+      assert.equal(db.getSetting('herosms_api_key'), 'hero_secret_test_key_123456');
+
+      // SanitizeExternalHref direct verification
+      assert.equal(sanitizeExternalHref('javascript:alert(1)'), null);
+      assert.equal(sanitizeExternalHref('data:text/html,hi'), null);
+      assert.equal(sanitizeExternalHref('https://t.me/channel'), 'https://t.me/channel');
+
+      // 6. Telegram webhook rejects invalid payload structure (400) and deduplicates replayed update_id
+      const prevWebhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
+      process.env.TELEGRAM_WEBHOOK_SECRET = 'tg_audit_secret_789';
+      try {
+        const badShapeRes = await fetch(`${baseUrl}/api/telegram/webhook`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-telegram-bot-api-secret-token': 'tg_audit_secret_789',
+          },
+          body: JSON.stringify([{ update_id: 1 }]),
+        });
+        assert.equal(badShapeRes.status, 400);
+
+        const firstUpdate = await fetch(`${baseUrl}/api/telegram/webhook`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-telegram-bot-api-secret-token': 'tg_audit_secret_789',
+          },
+          body: JSON.stringify({ update_id: 987654 }),
+        });
+        assert.equal(firstUpdate.status, 200);
+        const firstBody = (await firstUpdate.json()) as { ok: boolean; deduplicated?: boolean };
+        assert.equal(firstBody.ok, true);
+        assert.equal(firstBody.deduplicated, undefined);
+
+        const replayUpdate = await fetch(`${baseUrl}/api/telegram/webhook`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-telegram-bot-api-secret-token': 'tg_audit_secret_789',
+          },
+          body: JSON.stringify({ update_id: 987654 }),
+        });
+        assert.equal(replayUpdate.status, 200);
+        const replayBody = (await replayUpdate.json()) as { ok: boolean; deduplicated?: boolean };
+        assert.equal(replayBody.ok, true);
+        assert.equal(replayBody.deduplicated, true);
+      } finally {
+        if (prevWebhookSecret !== undefined) process.env.TELEGRAM_WEBHOOK_SECRET = prevWebhookSecret;
+        else delete process.env.TELEGRAM_WEBHOOK_SECRET;
+      }
+    } finally {
+      db.importWorkspaceConfig(workspaceBefore);
+      db.setSetting('herosms_api_key', '');
+      db.setSetting('jap_api_key', '');
+      db.setSetting('admin_passcode_hash', '');
+      if (prevEnvPass !== undefined) process.env.ADMIN_PASSCODE = prevEnvPass;
+      else delete process.env.ADMIN_PASSCODE;
+    }
+  });
+});
+
+test('Maintenance Mode API: admin toggles maintenance_mode via /api/admin/settings and non-admin purchases/deposits return 503 until disabled', async () => {
+  await withServer(async (baseUrl) => {
+    const prevEnvPass = process.env.ADMIN_PASSCODE;
+    const prevMaintMode = db.getSetting('maintenance_mode', '0');
+    const prevMaintText = db.getSetting('maintenance_text', '');
+    process.env.ADMIN_PASSCODE = 'MaintAdmin#2026';
+
+    try {
+      const customer = db.getOrCreateUser(500100350, 'maint_api_user', 'عميل المتجر');
+      db.updateBalance(customer.telegram_id, 25);
+
+      const loginRes = await fetch(`${baseUrl}/api/admin/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'MaintAdmin#2026' }),
+      });
+      assert.equal(loginRes.status, 200);
+      const { token } = (await loginRes.json()) as { token: string };
+
+      const enableRes = await fetch(`${baseUrl}/api/admin/settings`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          maintenance_mode: '1',
+          maintenance_text: 'نعمل على تحديث السيرفرات وسوف تعود الخدمة بأقرب وقت.',
+        }),
+      });
+      assert.equal(enableRes.status, 200);
+      const enableJson = (await enableRes.json()) as { settings: Record<string, string> };
+      assert.equal(enableJson.settings.maintenance_mode, '1');
+
+      const bootRes = await fetch(`${baseUrl}/api/bootstrap`);
+      const bootJson = (await bootRes.json()) as { settings: Record<string, string> };
+      assert.equal(bootJson.settings.maintenance_mode, '1');
+      assert.equal(
+        bootJson.settings.maintenance_text,
+        'نعمل على تحديث السيرفرات وسوف تعود الخدمة بأقرب وقت.'
+      );
+
+      // Non-admin order & deposit requests must be blocked with 503 during maintenance
+      const orderBlocked = await fetch(`${baseUrl}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: customer.telegram_id,
+          serviceId: 1,
+          targetLink: 'https://instagram.com/maint_test',
+          quantity: 100,
+        }),
+      });
+      assert.equal(orderBlocked.status, 503);
+      const orderBlockedJson = (await orderBlocked.json()) as { maintenanceMode?: boolean; error?: string };
+      assert.equal(orderBlockedJson.maintenanceMode, true);
+      assert.match(String(orderBlockedJson.error), /تعود الخدمة بأقرب وقت/);
+
+      const depBlocked = await fetch(`${baseUrl}/api/deposits`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: customer.telegram_id,
+          methodKey: 'kuraimi',
+          amount: 10,
+          currencyCode: 'USD',
+          receiptNote: 'حوالة اختبار الصيانة 112233',
+        }),
+      });
+      assert.equal(depBlocked.status, 503);
+
+      // Admin turns maintenance OFF
+      const disableRes = await fetch(`${baseUrl}/api/admin/settings`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ maintenance_mode: '0' }),
+      });
+      assert.equal(disableRes.status, 200);
+
+      const depAllowed = await fetch(`${baseUrl}/api/deposits`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: customer.telegram_id,
+          methodKey: 'kuraimi',
+          amount: 10,
+          currencyCode: 'USD',
+          receiptNote: 'حوالة بعد انتهاء الصيانة 445566',
+        }),
+      });
+      assert.equal(depAllowed.status, 201);
+    } finally {
+      db.setSetting('maintenance_mode', prevMaintMode);
+      if (prevMaintText) db.setSetting('maintenance_text', prevMaintText);
+      if (prevEnvPass !== undefined) process.env.ADMIN_PASSCODE = prevEnvPass;
+      else delete process.env.ADMIN_PASSCODE;
+    }
+  });
+});
+
+
+
+

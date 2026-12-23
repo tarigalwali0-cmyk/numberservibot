@@ -6,6 +6,7 @@ import {
   type ProviderDefinition,
 } from './providerRegistry.ts';
 import { fetchProviderFullCatalog } from './multiProviderCatalogService.ts';
+import { providerFetch } from './providerFetch.ts';
 import {
   translateHeroSmsError,
   translateJapError,
@@ -24,6 +25,9 @@ export interface ProviderSmsBuyResult {
   phoneNumber?: string;
   smsServiceCode?: string;
   smsCountryId?: string;
+  providerCost?: number;
+  activationExpiresAt?: string;
+  canGetAnotherSms?: boolean;
   error?: string;
 }
 
@@ -34,11 +38,30 @@ export interface ProviderSmsCheckResult {
   providerName?: string;
 }
 
+export type SmsCancelReason = 'banned' | 'no_code' | 'manual';
+
+export interface CancelProviderSmsOptions {
+  reason?: SmsCancelReason;
+  fetchImpl?: typeof fetch;
+}
+
 export interface ProviderSmsCancelResult {
   ok: boolean;
   earlyCancel?: boolean;
+  badStatus?: boolean;
   error?: string;
   providerName?: string;
+}
+
+export interface HeroSmsV1ReplaceResult {
+  ok: boolean;
+  providerName: string;
+  activationId?: string;
+  phoneNumber?: string;
+  earlyCancel?: boolean;
+  unsupported?: boolean;
+  httpStatus?: number;
+  error?: string;
 }
 
 export interface ProviderSmmOrderResult {
@@ -349,54 +372,200 @@ async function executeSingleProviderSmsAttempt(
   apiKey: string,
   cleanService: string,
   cleanCountry: string,
-  fetchImpl: typeof fetch
+  fetchImpl: typeof fetch,
+  extra?: { maxPrice?: number; phoneException?: string }
 ): Promise<ProviderSmsBuyResult> {
   const startedAt = Date.now();
   try {
     // 1. SMS-Activate compatible protocol (Hero-SMS, GrizzlySMS)
     if (def.protocol === 'sms-activate-compat') {
-      const url = new URL(def.endpointUrl);
-      url.searchParams.set('api_key', apiKey);
-      url.searchParams.set('action', 'getNumber');
-      url.searchParams.set('service', cleanService);
-      url.searchParams.set('country', cleanCountry);
-      url.searchParams.set('verification', 'false');
+      const buildCompatBuyUrl = (actionName: 'getNumberV2' | 'getNumber'): URL => {
+        const u = new URL(def.endpointUrl);
+        u.searchParams.set('api_key', apiKey);
+        u.searchParams.set('action', actionName);
+        u.searchParams.set('service', cleanService);
+        u.searchParams.set('country', cleanCountry);
+        if (def.id !== 'grizzlysms') {
+          u.searchParams.set('verification', 'false');
+        }
+        if (typeof extra?.maxPrice === 'number' && Number.isFinite(extra.maxPrice) && extra.maxPrice > 0) {
+          u.searchParams.set('maxPrice', String(extra.maxPrice));
+        }
+        if (extra?.phoneException?.trim()) {
+          u.searchParams.set('phoneException', extra.phoneException.trim());
+        }
+        return u;
+      };
 
-      const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
-      const text = (await res.text()).trim();
-      const latencyMs = Date.now() - startedAt;
-      if (text.includes('ACCESS_NUMBER')) {
-        const parts = text.split(':');
-        if (parts.length >= 3) {
-          const activationId = parts[1].trim();
-          const phoneNumber = normalizePhoneDigits(parts[2]);
+      const parseV2Json = (
+        rawText: string
+      ): {
+        activationId: string;
+        phoneNumber: string;
+        providerCost?: number;
+        activationExpiresAt?: string;
+        canGetAnotherSms?: boolean;
+      } | null => {
+        if (!rawText.startsWith('{')) return null;
+        try {
+          const data = JSON.parse(rawText) as Record<string, unknown>;
+          const idRaw = data.activationId ?? data.id ?? data.activation_id;
+          const phoneRaw = data.phoneNumber ?? data.phone ?? data.phone_number ?? data.number;
+          if (!idRaw || !phoneRaw) return null;
+          const activationId = String(idRaw).trim();
+          const phoneNumber = normalizePhoneDigits(String(phoneRaw));
+          if (!activationId || !phoneNumber) return null;
+          const costRaw = Number(data.activationCost ?? data.cost ?? data.price);
+          const providerCost = Number.isFinite(costRaw) && costRaw >= 0 ? costRaw : undefined;
+          let activationExpiresAt: string | undefined;
+          const endRaw = data.activationEndTime ?? data.endTime ?? data.expiresAt;
+          if (typeof endRaw === 'string' && endRaw.trim()) {
+            const parsedMs = Date.parse(endRaw.trim().replace(' ', 'T'));
+            if (Number.isFinite(parsedMs)) {
+              activationExpiresAt = new Date(parsedMs).toISOString();
+            }
+          }
+          const anotherRaw = data.canGetAnotherSms;
+          const canGetAnotherSms =
+            typeof anotherRaw === 'boolean'
+              ? anotherRaw
+              : anotherRaw === 1 || anotherRaw === '1' || anotherRaw === 'true'
+              ? true
+              : anotherRaw === 0 || anotherRaw === '0' || anotherRaw === 'false'
+              ? false
+              : undefined;
+          return {
+            activationId,
+            phoneNumber,
+            providerCost,
+            activationExpiresAt,
+            canGetAnotherSms,
+          };
+        } catch {
+          return null;
+        }
+      };
+
+      const actionsToTry: ReadonlyArray<'getNumberV2' | 'getNumber'> =
+        def.id === 'grizzlysms' ? ['getNumberV2', 'getNumber'] : ['getNumber'];
+
+      let lastResStatus = 0;
+      let lastText = '';
+
+      for (let i = 0; i < actionsToTry.length; i++) {
+        const actionName = actionsToTry[i];
+        const url = buildCompatBuyUrl(actionName);
+        const res = await providerFetch(url, { timeoutMs: 15000, retries: 0, fetchImpl });
+        const text = (await res.text()).trim();
+        const latencyMs = Date.now() - startedAt;
+        lastResStatus = res.status;
+        lastText = text;
+
+        // Safe fallback to legacy getNumber ONLY when getNumberV2 is explicitly unsupported
+        const v2Unsupported =
+          actionName === 'getNumberV2' &&
+          i < actionsToTry.length - 1 &&
+          (text.includes('BAD_ACTION') || res.status === 404 || res.status === 405 || res.status === 501);
+        if (v2Unsupported) {
+          continue;
+        }
+
+        if (!res.ok) {
+          const errMsg = `تعذر حجز الرقم (HTTP ${res.status}${text ? ` — ${text}` : ''}) — لم يتم خصم أي رصيد.`;
           recordProviderRouterLog({
             providerId: def.id,
             providerName: def.name,
             category: 'sms',
             action: 'sms_buy',
-            status: 'success',
-            externalId: activationId,
+            status: 'error',
             serviceCode: cleanService,
             countryId: cleanCountry,
-            phoneNumber,
             httpStatus: res.status,
             latencyMs,
-            rawResponse: text,
+            rawResponse: text || `HTTP ${res.status}`,
+            errorCode: `HTTP_${res.status}`,
+            errorMessage: errMsg,
           });
           return {
-            ok: true,
+            ok: false,
             providerLive: true,
             providerId: def.id,
             providerName: def.name,
-            activationId,
-            phoneNumber,
-            smsServiceCode: cleanService,
-            smsCountryId: cleanCountry,
+            error: errMsg,
           };
         }
+
+        if (actionName === 'getNumberV2') {
+          const v2 = parseV2Json(text);
+          if (v2) {
+            recordProviderRouterLog({
+              providerId: def.id,
+              providerName: def.name,
+              category: 'sms',
+              action: 'sms_buy',
+              status: 'success',
+              externalId: v2.activationId,
+              serviceCode: cleanService,
+              countryId: cleanCountry,
+              phoneNumber: v2.phoneNumber,
+              httpStatus: res.status,
+              latencyMs,
+              rawResponse: text,
+            });
+            return {
+              ok: true,
+              providerLive: true,
+              providerId: def.id,
+              providerName: def.name,
+              activationId: v2.activationId,
+              phoneNumber: v2.phoneNumber,
+              smsServiceCode: cleanService,
+              smsCountryId: cleanCountry,
+              providerCost: v2.providerCost,
+              activationExpiresAt: v2.activationExpiresAt,
+              canGetAnotherSms: v2.canGetAnotherSms,
+            };
+          }
+        }
+
+        if (text.includes('ACCESS_NUMBER')) {
+          const parts = text.split(':');
+          if (parts.length >= 3) {
+            const activationId = parts[1].trim();
+            const phoneNumber = normalizePhoneDigits(parts[2]);
+            recordProviderRouterLog({
+              providerId: def.id,
+              providerName: def.name,
+              category: 'sms',
+              action: 'sms_buy',
+              status: 'success',
+              externalId: activationId,
+              serviceCode: cleanService,
+              countryId: cleanCountry,
+              phoneNumber,
+              httpStatus: res.status,
+              latencyMs,
+              rawResponse: text,
+            });
+            return {
+              ok: true,
+              providerLive: true,
+              providerId: def.id,
+              providerName: def.name,
+              activationId,
+              phoneNumber,
+              smsServiceCode: cleanService,
+              smsCountryId: cleanCountry,
+            };
+          }
+        }
+
+        // Known buy error or non-JSON legacy failure -> stop immediately (never double-buy)
+        break;
       }
-      const errMsg = `${translateHeroSmsError(text)} — لم يتم خصم أي رصيد.`;
+
+      const latencyMs = Date.now() - startedAt;
+      const errMsg = `${translateHeroSmsError(lastText)} — لم يتم خصم أي رصيد.`;
       recordProviderRouterLog({
         providerId: def.id,
         providerName: def.name,
@@ -405,10 +574,10 @@ async function executeSingleProviderSmsAttempt(
         status: 'error',
         serviceCode: cleanService,
         countryId: cleanCountry,
-        httpStatus: res.status,
+        httpStatus: lastResStatus,
         latencyMs,
-        rawResponse: text,
-        errorCode: text.split(':')[0] || `HTTP_${res.status}`,
+        rawResponse: lastText,
+        errorCode: lastText.split(':')[0] || `HTTP_${lastResStatus}`,
         errorMessage: errMsg,
       });
       return {
@@ -664,7 +833,7 @@ async function executeSingleProviderSmsAttempt(
   } catch (err) {
     const errMsg =
       err instanceof Error
-        ? `${err.message}`
+        ? (db.redactProviderSensitiveText(err.message) ?? 'فشل الاتصال بالخدمة حالياً. لم يتم خصم أي رصيد.')
         : 'فشل الاتصال بالخدمة حالياً. لم يتم خصم أي رصيد.';
     recordProviderRouterLog({
       providerId: def.id,
@@ -700,6 +869,9 @@ export async function executeProviderSmsOrder(
     allowSimulationWhenUnconfigured?: boolean;
     avoidPhones?: ReadonlySet<string>;
     maxDuplicateRetries?: number;
+    maxPrice?: number;
+    phoneException?: string;
+    ownerOrderId?: number;
   },
   fetchImpl: typeof fetch = fetch
 ): Promise<ProviderSmsBuyResult> {
@@ -764,7 +936,8 @@ export async function executeProviderSmsOrder(
       apiKey,
       cleanService,
       cleanCountry,
-      fetchImpl
+      fetchImpl,
+      { maxPrice: opts.maxPrice, phoneException: opts.phoneException }
     );
     lastResult = res;
 
@@ -785,10 +958,13 @@ export async function executeProviderSmsOrder(
     if (avoidSet instanceof Set) {
       avoidSet.add(normalizedDigits);
     }
-    const dupCancel = await cancelProviderSmsActivation(def.id, res.activationId, fetchImpl);
+    const dupCancel = await cancelProviderSmsActivation(def.id, res.activationId, {
+      reason: 'banned',
+      fetchImpl,
+    });
     if (!dupCancel.ok && dupCancel.earlyCancel) {
       db.enqueueDeferredCancel({
-        orderId: 0,
+        orderId: opts.ownerOrderId ?? 0,
         userId: 0,
         providerId: def.id,
         providerName: def.name,
@@ -840,8 +1016,26 @@ export async function checkProviderSmsCode(
       url.searchParams.set('api_key', apiKey);
       url.searchParams.set('action', 'getStatus');
       url.searchParams.set('id', activationId);
-      const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
+      const res = await providerFetch(url, { timeoutMs: 15000, retries: 2, fetchImpl });
       const text = (await res.text()).trim();
+      const latencyMs = Date.now() - startedAt;
+      if (!res.ok) {
+        const errMsg = `فشل فحص الكود (${text || `HTTP ${res.status}`}).`;
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_check',
+          status: 'error',
+          externalId: activationId,
+          httpStatus: res.status,
+          latencyMs,
+          rawResponse: text || `HTTP ${res.status}`,
+          errorCode: `HTTP_${res.status}`,
+          errorMessage: errMsg,
+        });
+        return { status: 'error', providerName: def.name, message: errMsg };
+      }
       if (text.includes('STATUS_OK')) {
         const code = text.split(':')[1]?.trim() || text;
         const finishUrl = new URL(def.endpointUrl);
@@ -849,7 +1043,7 @@ export async function checkProviderSmsCode(
         finishUrl.searchParams.set('action', 'setStatus');
         finishUrl.searchParams.set('status', '6');
         finishUrl.searchParams.set('id', activationId);
-        await fetchImpl(finishUrl, { signal: AbortSignal.timeout(10000) }).catch(() => {});
+        await providerFetch(finishUrl, { timeoutMs: 10000, retries: 1, fetchImpl }).catch(() => {});
         recordProviderRouterLog({
           providerId: def.id,
           providerName: def.name,
@@ -858,20 +1052,43 @@ export async function checkProviderSmsCode(
           status: 'success',
           externalId: activationId,
           httpStatus: res.status,
-          latencyMs: Date.now() - startedAt,
+          latencyMs,
           rawResponse: text,
         });
         return { status: 'ok', code, providerName: def.name };
       }
       if (text.includes('STATUS_CANCEL')) return { status: 'cancelled', providerName: def.name };
-      return { status: 'waiting', providerName: def.name };
+      if (
+        text.includes('STATUS_WAIT_CODE') ||
+        text.includes('STATUS_WAIT_RETRY') ||
+        text.includes('STATUS_WAIT_RESEND')
+      ) {
+        return { status: 'waiting', providerName: def.name };
+      }
+      const errMsg = translateHeroSmsError(text);
+      recordProviderRouterLog({
+        providerId: def.id,
+        providerName: def.name,
+        category: 'sms',
+        action: 'sms_check',
+        status: 'error',
+        externalId: activationId,
+        httpStatus: res.status,
+        latencyMs,
+        rawResponse: text,
+        errorCode: text.split(':')[0] || 'UNKNOWN_STATUS',
+        errorMessage: errMsg,
+      });
+      return { status: 'error', providerName: def.name, message: errMsg };
     }
 
     if (def.protocol === '5sim-rest') {
       const safeId = encodeURIComponent(activationId);
-      const res = await fetchImpl(`${def.endpointUrl}/user/check/${safeId}`, {
+      const res = await providerFetch(`${def.endpointUrl}/user/check/${safeId}`, {
         headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
+        retries: 2,
+        fetchImpl,
       });
       if (!res.ok) {
         const errText = (await res.text()).trim();
@@ -897,9 +1114,11 @@ export async function checkProviderSmsCode(
       };
       const firstCode = data.sms?.[0]?.code || data.sms?.[0]?.text;
       if (firstCode) {
-        await fetchImpl(`${def.endpointUrl}/user/finish/${safeId}`, {
+        await providerFetch(`${def.endpointUrl}/user/finish/${safeId}`, {
           headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-          signal: AbortSignal.timeout(10000),
+          timeoutMs: 10000,
+          retries: 1,
+          fetchImpl,
         }).catch(() => {});
         recordProviderRouterLog({
           providerId: def.id,
@@ -922,10 +1141,12 @@ export async function checkProviderSmsCode(
 
     if (def.protocol === 'smspool-rest') {
       const body = new URLSearchParams({ key: apiKey, orderid: activationId });
-      const res = await fetchImpl(`${def.endpointUrl}/sms/check`, {
+      const res = await providerFetch(`${def.endpointUrl}/sms/check`, {
         method: 'POST',
         body,
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
+        retries: 2,
+        fetchImpl,
       });
       const data = (await res.json()) as { status?: number; sms?: string; full_sms?: string };
       if (data.sms || data.status === 3) {
@@ -954,7 +1175,7 @@ export async function checkProviderSmsCode(
       const url = new URL(`${def.endpointUrl}/getSmsCode/`);
       url.searchParams.set('apiKey', apiKey);
       url.searchParams.set('idNum', activationId);
-      const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
+      const res = await providerFetch(url, { timeoutMs: 15000, retries: 2, fetchImpl });
       const data = (await res.json()) as { smsCode?: string | null; error?: string };
       if (data.smsCode) {
         recordProviderRouterLog({
@@ -990,7 +1211,9 @@ export async function checkProviderSmsCode(
 
     return { status: 'error', providerName: def.name, message: 'بروتوكول غير مدعوم.' };
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : 'خطأ في الاتصال بالخدمة حالياً.';
+    const errMsg = err instanceof Error
+      ? (db.redactProviderSensitiveText(err.message) ?? 'خطأ في الاتصال بالخدمة حالياً.')
+      : 'خطأ في الاتصال بالخدمة حالياً.';
     recordProviderRouterLog({
       providerId: def.id,
       providerName: def.name,
@@ -1011,13 +1234,17 @@ export async function checkProviderSmsCode(
 }
 
 /**
- * Cancels an SMS activation directly against the exact provider that issued it.
+ * Cancels or reports-banned an SMS activation directly against the exact provider that issued it.
  */
 export async function cancelProviderSmsActivation(
   providerId: string,
   activationId: string,
-  fetchImpl: typeof fetch = fetch
+  fetchOrOptions: typeof fetch | CancelProviderSmsOptions = fetch
 ): Promise<ProviderSmsCancelResult> {
+  const fetchImpl = typeof fetchOrOptions === 'function' ? fetchOrOptions : (fetchOrOptions?.fetchImpl ?? fetch);
+  const reason: SmsCancelReason =
+    typeof fetchOrOptions === 'function' ? 'manual' : (fetchOrOptions?.reason ?? 'manual');
+
   const def = getProviderDefinition(providerId);
   if (!def || def.category !== 'sms') {
     return { ok: false, error: 'خدمة الأرقام غير معروفة.' };
@@ -1039,10 +1266,27 @@ export async function cancelProviderSmsActivation(
       url.searchParams.set('action', 'setStatus');
       url.searchParams.set('status', '8');
       url.searchParams.set('id', activationId);
-      const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
+      const res = await providerFetch(url, { timeoutMs: 15000, retries: 1, fetchImpl });
       const text = (await res.text()).trim();
       const latencyMs = Date.now() - startedAt;
-      if (text.includes('ACCESS') || text.includes('NO_ACTIVATION')) {
+      if (!res.ok) {
+        const errMsg = `تعذر إلغاء الحجز (${text || `HTTP ${res.status}`}).`;
+        recordProviderRouterLog({
+          providerId: def.id,
+          providerName: def.name,
+          category: 'sms',
+          action: 'sms_cancel',
+          status: 'error',
+          externalId: activationId,
+          httpStatus: res.status,
+          latencyMs,
+          rawResponse: text || `HTTP ${res.status}`,
+          errorCode: `HTTP_${res.status}`,
+          errorMessage: errMsg,
+        });
+        return { ok: false, providerName: def.name, error: errMsg };
+      }
+      if (/\bACCESS_(?:CANCEL|ACTIVATION|READY|RETRY_GET)\b/.test(text) || text.includes('NO_ACTIVATION')) {
         recordProviderRouterLog({
           providerId: def.id,
           providerName: def.name,
@@ -1078,6 +1322,7 @@ export async function cancelProviderSmsActivation(
           error: errMsg,
         };
       }
+      const isBadStatus = text.includes('BAD_STATUS');
       const errMsg = translateHeroSmsError(text);
       recordProviderRouterLog({
         providerId: def.id,
@@ -1089,17 +1334,20 @@ export async function cancelProviderSmsActivation(
         httpStatus: res.status,
         latencyMs,
         rawResponse: text,
-        errorCode: text.split(':')[0] || `HTTP_${res.status}`,
+        errorCode: isBadStatus ? 'BAD_STATUS' : (text.split(':')[0] || `HTTP_${res.status}`),
         errorMessage: errMsg,
       });
-      return { ok: false, providerName: def.name, error: errMsg };
+      return { ok: false, badStatus: isBadStatus || undefined, providerName: def.name, error: errMsg };
     }
 
     if (def.protocol === '5sim-rest') {
       const safeId = encodeURIComponent(activationId);
-      const res = await fetchImpl(`${def.endpointUrl}/user/cancel/${safeId}`, {
+      const fiveAction = reason === 'banned' ? 'ban' : 'cancel';
+      const res = await providerFetch(`${def.endpointUrl}/user/${fiveAction}/${safeId}`, {
         headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
+        retries: 1,
+        fetchImpl,
       });
       const latencyMs = Date.now() - startedAt;
       if (res.ok) {
@@ -1112,11 +1360,15 @@ export async function cancelProviderSmsActivation(
           externalId: activationId,
           httpStatus: res.status,
           latencyMs,
+          rawResponse: `5sim:${fiveAction}`,
         });
         return { ok: true, providerName: def.name };
       }
       const errText = (await res.text().catch(() => '')).trim();
-      const errMsg = `تعذر إلغاء الحجز (${errText || `HTTP ${res.status}`}).`;
+      const isEarlyLock = /cannot cancel yet|too early|try again later|wait|cooldown/i.test(errText);
+      const errMsg = isEarlyLock
+        ? 'النظام يشترط مرور مهلة قصيرة قبل إلغاء أو استبدال هذا الرقم، سيتم الإلغاء تلقائياً بالخلفية.'
+        : `تعذر إلغاء الحجز (${errText || `HTTP ${res.status}`}).`;
       recordProviderRouterLog({
         providerId: def.id,
         providerName: def.name,
@@ -1127,18 +1379,25 @@ export async function cancelProviderSmsActivation(
         httpStatus: res.status,
         latencyMs,
         rawResponse: errText || `HTTP ${res.status}`,
-        errorCode: `HTTP_${res.status}`,
+        errorCode: isEarlyLock ? 'EARLY_CANCEL_DENIED' : `HTTP_${res.status}`,
         errorMessage: errMsg,
       });
-      return { ok: false, providerName: def.name, error: errMsg };
+      return {
+        ok: false,
+        earlyCancel: isEarlyLock || undefined,
+        providerName: def.name,
+        error: errMsg,
+      };
     }
 
     if (def.protocol === 'smspool-rest') {
       const body = new URLSearchParams({ key: apiKey, orderid: activationId });
-      const res = await fetchImpl(`${def.endpointUrl}/sms/cancel`, {
+      const res = await providerFetch(`${def.endpointUrl}/sms/cancel`, {
         method: 'POST',
         body,
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
+        retries: 1,
+        fetchImpl,
       });
       const data = (await res.json()) as { success?: number | boolean; message?: string };
       const latencyMs = Date.now() - startedAt;
@@ -1156,7 +1415,13 @@ export async function cancelProviderSmsActivation(
         });
         return { ok: true, providerName: def.name };
       }
-      const errMsg = data.message || 'تعذر إلغاء الحجز حالياً.';
+      const rawMessage = String(data.message || '');
+      const isEarlyLock = /cannot be cancelled yet|cannot cancel yet|try again later|too early|wait|cooldown/i.test(
+        rawMessage
+      );
+      const errMsg = isEarlyLock
+        ? 'النظام يشترط مرور مهلة قصيرة قبل إلغاء أو استبدال هذا الرقم، سيتم الإلغاء تلقائياً بالخلفية.'
+        : rawMessage || 'تعذر إلغاء الحجز حالياً.';
       recordProviderRouterLog({
         providerId: def.id,
         providerName: def.name,
@@ -1167,21 +1432,31 @@ export async function cancelProviderSmsActivation(
         httpStatus: res.status,
         latencyMs,
         rawResponse: JSON.stringify(data),
-        errorCode: 'CANCEL_FAILED',
+        errorCode: isEarlyLock ? 'EARLY_CANCEL_DENIED' : 'CANCEL_FAILED',
         errorMessage: errMsg,
       });
-      return { ok: false, providerName: def.name, error: errMsg };
+      return {
+        ok: false,
+        earlyCancel: isEarlyLock || undefined,
+        providerName: def.name,
+        error: errMsg,
+      };
     }
 
     if (def.protocol === 'vaksms-rest') {
       const url = new URL(`${def.endpointUrl}/setStatus/`);
       url.searchParams.set('apiKey', apiKey);
-      url.searchParams.set('status', 'end');
+      url.searchParams.set('status', reason === 'banned' ? 'bad' : 'end');
       url.searchParams.set('idNum', activationId);
-      const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
+      const res = await providerFetch(url, { timeoutMs: 15000, retries: 1, fetchImpl });
       const data = (await res.json()) as { status?: string; error?: string };
       const latencyMs = Date.now() - startedAt;
-      if (data.status === 'update' || !data.error) {
+      const statusNorm = String(data.status || '').toLowerCase();
+      const isSuccess =
+        res.ok &&
+        (statusNorm === 'update' ||
+          (!data.error && statusNorm !== 'wait' && statusNorm !== 'error' && statusNorm !== 'fail'));
+      if (isSuccess) {
         recordProviderRouterLog({
           providerId: def.id,
           providerName: def.name,
@@ -1195,7 +1470,11 @@ export async function cancelProviderSmsActivation(
         });
         return { ok: true, providerName: def.name };
       }
-      const errMsg = data.error || 'تعذر إلغاء الحجز حالياً.';
+      const rawErr = String(data.error || data.status || '');
+      const isEarlyLock = /wait|later|early|cooldown|cannot/i.test(rawErr);
+      const errMsg = isEarlyLock
+        ? 'النظام يشترط مرور مهلة قصيرة قبل إلغاء أو استبدال هذا الرقم، سيتم الإلغاء تلقائياً بالخلفية.'
+        : rawErr || 'تعذر إلغاء الحجز حالياً.';
       recordProviderRouterLog({
         providerId: def.id,
         providerName: def.name,
@@ -1206,15 +1485,22 @@ export async function cancelProviderSmsActivation(
         httpStatus: res.status,
         latencyMs,
         rawResponse: JSON.stringify(data),
-        errorCode: String(data.error || 'CANCEL_FAILED'),
+        errorCode: isEarlyLock ? 'EARLY_CANCEL_DENIED' : String(data.error || 'CANCEL_FAILED'),
         errorMessage: errMsg,
       });
-      return { ok: false, providerName: def.name, error: errMsg };
+      return {
+        ok: false,
+        earlyCancel: isEarlyLock || undefined,
+        providerName: def.name,
+        error: errMsg,
+      };
     }
 
     return { ok: false, providerName: def.name, error: 'نوع الخدمة غير مدعوم.' };
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : 'تعذر الاتصال بالخدمة حالياً.';
+    const errMsg = err instanceof Error
+      ? (db.redactProviderSensitiveText(err.message) ?? 'تعذر الاتصال بالخدمة حالياً.')
+      : 'تعذر الاتصال بالخدمة حالياً.';
     recordProviderRouterLog({
       providerId: def.id,
       providerName: def.name,
@@ -1229,6 +1515,234 @@ export async function cancelProviderSmsActivation(
     return {
       ok: false,
       providerName: def.name,
+      error: errMsg,
+    };
+  }
+}
+
+export const HERO_SMS_API_V1_BASE_URL = 'https://hero-sms.com/api/v1';
+
+/**
+ * Calls Hero-SMS's official REST API v1 number-replacement endpoint:
+ * `POST https://hero-sms.com/api/v1/activations/{activationId}/replace`
+ * with `Authorization: ApiKey <HERO_SMS_API_KEY>`.
+ *
+ * Uses `retries: 0` so a state-changing number swap is never duplicated automatically.
+ * Returns structured status flags (`unsupported`, `earlyCancel`) so callers can safely
+ * fall back to the legacy `status=8` + `getNumber` / background cancel flow when needed.
+ */
+export async function replaceHeroSmsActivationV1(
+  activationId: string,
+  opts?: { apiKeyOverride?: string; fetchImpl?: typeof fetch }
+): Promise<HeroSmsV1ReplaceResult> {
+  const def = getProviderDefinition('herosms');
+  const providerName = def?.name ?? 'Hero-SMS';
+  const apiKey = (opts?.apiKeyOverride ?? (def ? getProviderApiKey(def) : '')).trim();
+  const fetchImpl = opts?.fetchImpl ?? fetch;
+
+  if (!apiKey) {
+    return {
+      ok: false,
+      providerName,
+      unsupported: true,
+      error: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.',
+    };
+  }
+
+  const cleanId = String(activationId ?? '').trim();
+  if (!cleanId) {
+    return {
+      ok: false,
+      providerName,
+      error: 'معرف التفعيل غير صالح.',
+    };
+  }
+
+  const startedAt = Date.now();
+  const safeId = encodeURIComponent(cleanId);
+  const endpoint = `${HERO_SMS_API_V1_BASE_URL}/activations/${safeId}/replace`;
+
+  try {
+    const res = await providerFetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `ApiKey ${apiKey}`,
+        Accept: 'application/json',
+      },
+      timeoutMs: 15000,
+      retries: 0,
+      fetchImpl,
+    });
+    const latencyMs = Date.now() - startedAt;
+    const rawText = (await res.text().catch(() => '')).trim();
+
+    let parsed: Record<string, unknown> | null = null;
+    if (rawText) {
+      try {
+        const jsonVal = JSON.parse(rawText) as unknown;
+        if (jsonVal && typeof jsonVal === 'object' && !Array.isArray(jsonVal)) {
+          parsed = jsonVal as Record<string, unknown>;
+        }
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (!res.ok) {
+      const errSource =
+        (parsed &&
+          String(
+            parsed.error ?? parsed.message ?? parsed.detail ?? parsed.code ?? rawText
+          )) ||
+        rawText ||
+        `HTTP ${res.status}`;
+      const isUnsupported = res.status === 404 || res.status === 405 || res.status === 501;
+      const isEarlyLock = /early|wait|cooldown|too soon|cannot replace yet|try again later|EARLY_CANCEL_DENIED/i.test(
+        errSource
+      );
+      const errMsg = isEarlyLock
+        ? 'النظام يشترط مرور مهلة قصيرة قبل استبدال هذا الرقم.'
+        : db.redactProviderSensitiveText(errSource) || `تعذر استبدال الرقم (HTTP ${res.status}).`;
+
+      recordProviderRouterLog({
+        providerId: 'herosms',
+        providerName,
+        category: 'sms',
+        action: 'sms_replace',
+        status: 'error',
+        externalId: cleanId,
+        httpStatus: res.status,
+        latencyMs,
+        rawResponse: rawText || `HTTP ${res.status}`,
+        errorCode: isEarlyLock
+          ? 'EARLY_CANCEL_DENIED'
+          : isUnsupported
+            ? 'REPLACE_UNSUPPORTED'
+            : `HTTP_${res.status}`,
+        errorMessage: errMsg,
+      });
+
+      return {
+        ok: false,
+        providerName,
+        earlyCancel: isEarlyLock || undefined,
+        unsupported: isUnsupported || undefined,
+        httpStatus: res.status,
+        error: errMsg,
+      };
+    }
+
+    // Extract replacement activation object whether flat or wrapped in { data } / { activation }
+    const nestedData =
+      parsed && parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data)
+        ? (parsed.data as Record<string, unknown>)
+        : null;
+    const nestedActivation =
+      parsed &&
+      parsed.activation &&
+      typeof parsed.activation === 'object' &&
+      !Array.isArray(parsed.activation)
+        ? (parsed.activation as Record<string, unknown>)
+        : null;
+    const candidate = nestedActivation ?? nestedData ?? parsed;
+
+    const rawNewId =
+      candidate?.id ??
+      candidate?.activationId ??
+      candidate?.activation_id ??
+      parsed?.id ??
+      parsed?.activationId ??
+      parsed?.activation_id;
+    const rawNewPhone =
+      candidate?.phone ??
+      candidate?.phoneNumber ??
+      candidate?.phone_number ??
+      candidate?.number ??
+      candidate?.tel ??
+      parsed?.phone ??
+      parsed?.phoneNumber ??
+      parsed?.phone_number ??
+      parsed?.number ??
+      parsed?.tel;
+
+    const newPhone =
+      rawNewPhone !== undefined && rawNewPhone !== null
+        ? String(rawNewPhone).trim().replace(/^\+/, '')
+        : '';
+    const newId =
+      rawNewId !== undefined && rawNewId !== null && String(rawNewId).trim()
+        ? String(rawNewId).trim()
+        : cleanId;
+
+    if (!newPhone || !isValidCleanSmsPhone(newPhone)) {
+      const errSource =
+        (parsed && String(parsed.error ?? parsed.message ?? parsed.detail ?? rawText)) ||
+        rawText ||
+        'الرد من الخدمة لا يحتوي على رقم بديل صالح.';
+      const isEarlyLock = /early|wait|cooldown|too soon|cannot replace yet|try again later|EARLY_CANCEL_DENIED/i.test(
+        errSource
+      );
+      const errMsg = db.redactProviderSensitiveText(errSource) || 'الرد من الخدمة لا يحتوي على رقم بديل صالح.';
+      recordProviderRouterLog({
+        providerId: 'herosms',
+        providerName,
+        category: 'sms',
+        action: 'sms_replace',
+        status: 'error',
+        externalId: cleanId,
+        httpStatus: res.status,
+        latencyMs,
+        rawResponse: rawText,
+        errorCode: isEarlyLock ? 'EARLY_CANCEL_DENIED' : 'INVALID_REPLACE_RESPONSE',
+        errorMessage: errMsg,
+      });
+      return {
+        ok: false,
+        providerName,
+        earlyCancel: isEarlyLock || undefined,
+        httpStatus: res.status,
+        error: errMsg,
+      };
+    }
+
+    recordProviderRouterLog({
+      providerId: 'herosms',
+      providerName,
+      category: 'sms',
+      action: 'sms_replace',
+      status: 'success',
+      externalId: newId,
+      httpStatus: res.status,
+      latencyMs,
+      rawResponse: rawText,
+    });
+
+    return {
+      ok: true,
+      providerName,
+      activationId: newId,
+      phoneNumber: newPhone,
+      httpStatus: res.status,
+    };
+  } catch (err) {
+    const errMsg =
+      err instanceof Error
+        ? (db.redactProviderSensitiveText(err.message) ?? 'تعذر الاتصال بخدمة استبدال الرقم.')
+        : 'تعذر الاتصال بخدمة استبدال الرقم.';
+    recordProviderRouterLog({
+      providerId: 'herosms',
+      providerName,
+      category: 'sms',
+      action: 'sms_replace',
+      status: 'error',
+      externalId: cleanId,
+      latencyMs: Date.now() - startedAt,
+      errorCode: 'NETWORK_EXCEPTION',
+      errorMessage: errMsg,
+    });
+    return {
+      ok: false,
+      providerName,
       error: errMsg,
     };
   }
@@ -1384,7 +1898,7 @@ export async function executeProviderSmmOrder(
   } catch (err) {
     const errMsg =
       err instanceof Error
-        ? `${err.message}`
+        ? (db.redactProviderSensitiveText(err.message) ?? 'فشل إرسال الطلب حالياً. لم يتم خصم أي رصيد.')
         : 'فشل إرسال الطلب حالياً. لم يتم خصم أي رصيد.';
     recordProviderRouterLog({
       providerId: def.id,
@@ -1437,10 +1951,12 @@ export async function checkProviderSmmOrderStatus(
       action: 'status',
       order: externalOrderId,
     });
-    const res = await fetchImpl(def.endpointUrl, {
+    const res = await providerFetch(def.endpointUrl, {
       method: 'POST',
       body,
-      signal: AbortSignal.timeout(15000),
+      timeoutMs: 15000,
+      retries: 2,
+      fetchImpl,
     });
     const data = (await res.json()) as {
       status?: string;
@@ -1484,7 +2000,9 @@ export async function checkProviderSmmOrderStatus(
       currency: data.currency,
     };
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : 'تعذر فحص حالة الطلب حالياً.';
+    const errMsg = err instanceof Error
+      ? (db.redactProviderSensitiveText(err.message) ?? 'تعذر فحص حالة الطلب حالياً.')
+      : 'تعذر فحص حالة الطلب حالياً.';
     recordProviderRouterLog({
       providerId: def.id,
       providerName: def.name,

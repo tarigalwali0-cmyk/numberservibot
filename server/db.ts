@@ -21,6 +21,7 @@ import {
 import {
   SqliteDatabasePersistence,
   isSensitiveSettingKey,
+  type CallbackRateLimitEntry,
   type PersistedDatabaseSnapshot,
   type WorkspaceConfigBackup,
 } from './dbPersistence.ts';
@@ -42,6 +43,7 @@ import {
 } from './services/botCommandsRegistry.ts';
 import {
   createDefaultSystemButtonsConfig,
+  normalizeDefaultSystemButtonsConfig,
   type DefaultSystemButtonsConfig,
   type NavDefaultButtonKey,
   type SmsOrderDefaultButtonKey,
@@ -94,6 +96,9 @@ export interface CategoryRecord {
   is_active: boolean;
 }
 
+export const DEFAULT_MAINTENANCE_TEXT =
+  '🛠️ البوت والمتجر حالياً في حالة صيانة مؤقتة لتطوير الخدمات وتحسين الأداء.\n⏳ سوف تعود الخدمة للعمل في أقرب وقت ممكن، شكراً لتفهمكم وصبركم!';
+
 export type ServiceApiType = 'sms' | 'smm' | 'manual';
 
 export interface ServiceRecord {
@@ -126,6 +131,8 @@ export interface DepositRecord {
   receipt_note: string;
   receipt_file_id: string;
   status: 'pending' | 'approved' | 'rejected';
+  rejection_reason?: string | null;
+  reviewed_at?: string | null;
   created_at: string;
 }
 
@@ -163,6 +170,11 @@ export interface OrderRecord {
   smm_progress_pct?: number | null;
   smm_provider_status?: string | null;
   smm_last_checked_at?: string | null;
+  last_notified_status?: string | null;
+  last_notified_at?: string | null;
+  provider_cost?: number | null;
+  activation_expires_at?: string | null;
+  can_get_another_sms?: boolean | null;
   created_at: string;
 }
 
@@ -208,6 +220,7 @@ export type ProviderLogAction =
   | 'sms_buy'
   | 'sms_check'
   | 'sms_cancel'
+  | 'sms_replace'
   | 'smm_order'
   | 'smm_status'
   | 'balance_check'
@@ -303,6 +316,7 @@ class InMemoryDatabase {
   private deferredCancels = new Map<number, DeferredCancelRecord>();
   private rejectedPhones = new Set<string>();
   private walletTransactions: WalletTransactionRecord[] = [];
+  private callbackRateLimits = new Map<string, CallbackRateLimitEntry>();
   private botButtonsClearedIntentionally = false;
 
   private nextAccountId = 1001;
@@ -378,6 +392,9 @@ class InMemoryDatabase {
       }
       this.persist();
     }
+    for (const rl of this.persistence.loadCallbackRateLimits()) {
+      this.callbackRateLimits.set(rl.rate_key, rl);
+    }
   }
 
   private buildSnapshot(): Omit<PersistedDatabaseSnapshot, 'lastSavedAt'> {
@@ -452,14 +469,201 @@ class InMemoryDatabase {
   }
 
   private applyWorkspaceBackup(backup: WorkspaceConfigBackup): void {
-    const categories = Array.isArray(backup.categories) ? backup.categories : [];
-    const services = Array.isArray(backup.services) ? backup.services : [];
-    const botButtons = Array.isArray(backup.botButtons) ? backup.botButtons : [];
-    const botCommands = Array.isArray(backup.botCommands) ? backup.botCommands : [];
-    const providerOverrides = Array.isArray(backup.providerOverrides)
-      ? backup.providerOverrides
-      : [];
-    const requiredChannels = Array.isArray(backup.requiredChannels) ? backup.requiredChannels : [];
+    const isSafeUrl = (raw: unknown): boolean => {
+      const str = typeof raw === 'string' ? raw.trim() : '';
+      if (!str || str.length > 500) return false;
+      try {
+        const parsed = new URL(str);
+        return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && Boolean(parsed.hostname);
+      } catch {
+        return false;
+      }
+    };
+    const cleanText = (raw: unknown, maxLen: number, fallback = ''): string =>
+      String(raw ?? fallback)
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+        .trim()
+        .slice(0, maxLen);
+
+    const rawCategories = Array.isArray(backup.categories) ? backup.categories : [];
+    const categories: CategoryRecord[] = [];
+    for (const c of rawCategories) {
+      if (!c || typeof c !== 'object') continue;
+      const id = Number((c as any).id);
+      const name = cleanText((c as any).name, 80);
+      if (!Number.isInteger(id) || id <= 0 || !name) continue;
+      categories.push({
+        id,
+        name,
+        icon: cleanText((c as any).icon, 16, '📁') || '📁',
+        description: cleanText((c as any).description, 500),
+        is_active: Boolean((c as any).is_active),
+      });
+    }
+
+    const rawServices = Array.isArray(backup.services) ? backup.services : [];
+    const services: ServiceRecord[] = [];
+    for (const s of rawServices) {
+      if (!s || typeof s !== 'object') continue;
+      const id = Number((s as any).id);
+      const category_id = Number((s as any).category_id ?? 0);
+      const name = cleanText((s as any).name, 140);
+      const price = Number((s as any).price);
+      const min_amount = Math.max(1, Math.trunc(Number((s as any).min_amount ?? 1)) || 1);
+      const max_amount = Math.max(min_amount, Math.trunc(Number((s as any).max_amount ?? min_amount)) || min_amount);
+      const api_type: ServiceApiType =
+        (s as any).api_type === 'sms' || (s as any).api_type === 'smm' || (s as any).api_type === 'manual'
+          ? (s as any).api_type
+          : 'manual';
+      if (
+        !Number.isInteger(id) ||
+        id <= 0 ||
+        !Number.isInteger(category_id) ||
+        category_id < 0 ||
+        !name ||
+        !Number.isFinite(price) ||
+        price < 0 ||
+        price > 100_000
+      ) {
+        continue;
+      }
+      services.push({
+        id,
+        category_id,
+        name,
+        description: cleanText((s as any).description, 600),
+        reply_message:
+          (s as any).reply_message != null ? cleanText((s as any).reply_message, 1500) || null : null,
+        price,
+        min_amount,
+        max_amount,
+        api_type,
+        api_service_id:
+          (s as any).api_service_id != null ? cleanText((s as any).api_service_id, 80) || null : null,
+        provider_name:
+          (s as any).provider_name != null ? cleanText((s as any).provider_name, 64) || null : null,
+        is_active: Boolean((s as any).is_active),
+      });
+    }
+
+    const rawButtons = Array.isArray(backup.botButtons) ? backup.botButtons : [];
+    const allowedBtnTypes = new Set(['category', 'service', 'provider', 'submenu', 'text', 'url', 'builtin']);
+    const allowedBtnStyles = new Set(['success', 'primary', 'danger', 'default']);
+    const botButtons: BotMenuButtonRecord[] = [];
+    for (const b of rawButtons) {
+      if (!b || typeof b !== 'object') continue;
+      const id = Number((b as any).id);
+      const label = cleanText((b as any).label, 64);
+      const target_type = String((b as any).target_type ?? '');
+      const target_value = cleanText((b as any).target_value, 1500);
+      if (!Number.isInteger(id) || id <= 0 || !label || !allowedBtnTypes.has(target_type) || !target_value) {
+        continue;
+      }
+      if (target_type === 'url' && !isSafeUrl(target_value)) {
+        continue;
+      }
+      const rawStyle = (b as any).button_style;
+      const rawParent = (b as any).parent_button_id;
+      const parent_button_id =
+        rawParent === null || rawParent === undefined
+          ? null
+          : Number.isInteger(Number(rawParent)) && Number(rawParent) > 0
+            ? Number(rawParent)
+            : null;
+      botButtons.push({
+        id,
+        label,
+        target_type: target_type as BotButtonTargetType,
+        target_value,
+        reply_message:
+          (b as any).reply_message != null ? cleanText((b as any).reply_message, 1500) || null : null,
+        parent_button_id,
+        row_width: (b as any).row_width === 'half' ? 'half' : 'full',
+        ...(typeof rawStyle === 'string' && allowedBtnStyles.has(rawStyle)
+          ? { button_style: rawStyle as BotButtonStyle }
+          : {}),
+        sort_order: Number.isFinite(Number((b as any).sort_order)) ? Number((b as any).sort_order) : 10,
+        is_active: Boolean((b as any).is_active),
+        is_system: Boolean((b as any).is_system),
+        created_at: cleanText((b as any).created_at, 40) || new Date().toISOString(),
+      });
+    }
+
+    const rawCommands = Array.isArray(backup.botCommands) ? backup.botCommands : [];
+    const allowedCmdTypes = new Set(['builtin', 'category', 'service', 'provider', 'text']);
+    const botCommands: BotCommandRecord[] = [];
+    for (const c of rawCommands) {
+      if (!c || typeof c !== 'object') continue;
+      const id = Number((c as any).id);
+      const command = cleanText((c as any).command, 32).replace(/^\//, '').toLowerCase();
+      const description = cleanText((c as any).description, 256);
+      const action_type = String((c as any).action_type ?? '');
+      const action_value = cleanText((c as any).action_value, 200);
+      if (
+        !Number.isInteger(id) ||
+        id <= 0 ||
+        !/^[a-z0-9_]{1,32}$/.test(command) ||
+        !description ||
+        !allowedCmdTypes.has(action_type) ||
+        !action_value
+      ) {
+        continue;
+      }
+      botCommands.push({
+        id,
+        command,
+        description,
+        action_type: action_type as BotCommandActionType,
+        action_value,
+        reply_message:
+          (c as any).reply_message != null ? cleanText((c as any).reply_message, 1500) || null : null,
+        scope: (c as any).scope === 'admin' ? 'admin' : 'public',
+        sort_order: Number.isFinite(Number((c as any).sort_order)) ? Number((c as any).sort_order) : 10,
+        is_active: Boolean((c as any).is_active),
+        is_system: Boolean((c as any).is_system),
+        created_at: cleanText((c as any).created_at, 40) || new Date().toISOString(),
+      });
+    }
+
+    const rawOverrides = Array.isArray(backup.providerOverrides) ? backup.providerOverrides : [];
+    const providerOverrides: ProviderItemOverride[] = [];
+    for (const ov of rawOverrides) {
+      if (!ov || typeof ov !== 'object') continue;
+      const provider = (ov as any).provider === 'jap' ? 'jap' : (ov as any).provider === 'herosms' ? 'herosms' : null;
+      const itemId = cleanText((ov as any).itemId, 80);
+      if (!provider || !itemId) continue;
+      const customPrice = Number((ov as any).customPrice);
+      providerOverrides.push({
+        provider,
+        itemId,
+        ...((ov as any).customName ? { customName: cleanText((ov as any).customName, 140) } : {}),
+        ...(Number.isFinite(customPrice) && customPrice >= 0 && customPrice <= 100_000
+          ? { customPrice }
+          : {}),
+        ...((ov as any).isDisabled ? { isDisabled: true } : {}),
+      });
+    }
+
+    const rawChannels = Array.isArray(backup.requiredChannels) ? backup.requiredChannels : [];
+    const requiredChannels: RequiredChannelRecord[] = [];
+    for (const ch of rawChannels) {
+      if (!ch || typeof ch !== 'object') continue;
+      const id = Number((ch as any).id);
+      const channel_id = cleanText((ch as any).channel_id, 100);
+      const title = cleanText((ch as any).title, 120);
+      const invite_link = cleanText((ch as any).invite_link, 500);
+      if (!Number.isInteger(id) || id <= 0 || !channel_id || !title || !isSafeUrl(invite_link)) {
+        continue;
+      }
+      requiredChannels.push({
+        id,
+        channel_id,
+        title,
+        invite_link,
+        is_active: Boolean((ch as any).is_active),
+      });
+    }
+
     const settings = Array.isArray(backup.settings) ? backup.settings : [];
 
     if (categories.length > 0) {
@@ -475,8 +679,8 @@ class InMemoryDatabase {
     if (botCommands.length > 0) {
       this.botCommands = new Map(botCommands.map((c) => [c.id, c]));
     }
-    if (backup.defaultSystemButtons) {
-      this.defaultSystemButtons = structuredClone(backup.defaultSystemButtons);
+    if (backup.defaultSystemButtons && typeof backup.defaultSystemButtons === 'object') {
+      this.defaultSystemButtons = normalizeDefaultSystemButtonsConfig(backup.defaultSystemButtons);
     }
     this.providerOverrides = new Map(
       providerOverrides.map((ov) => [this.providerOverrideKey(ov.provider, ov.itemId), ov])
@@ -484,13 +688,34 @@ class InMemoryDatabase {
     if (requiredChannels.length > 0) {
       this.requiredChannels = new Map(requiredChannels.map((ch) => [ch.id, ch]));
     }
-    if (backup.paymentMethods && Object.keys(backup.paymentMethods).length > 0) {
-      this.paymentMethods = structuredClone(backup.paymentMethods);
-    }
-    for (const [k, v] of settings) {
-      if (!isSensitiveSettingKey(k)) {
-        this.settings.set(k, v);
+    if (backup.paymentMethods && typeof backup.paymentMethods === 'object') {
+      const sanitizedMethods: Record<string, PaymentMethod> = {};
+      for (const [pmKey, pmVal] of Object.entries(backup.paymentMethods)) {
+        const cleanKey = cleanText(pmKey, 48).toLowerCase();
+        if (!cleanKey || !/^[a-z0-9_-]+$/.test(cleanKey) || !pmVal || typeof pmVal !== 'object') continue;
+        const title = cleanText((pmVal as any).title, 120);
+        const details = String((pmVal as any).details ?? '')
+          .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+          .trim()
+          .slice(0, 1500);
+        if (title && details) {
+          sanitizedMethods[cleanKey] = { title, details };
+        }
       }
+      if (Object.keys(sanitizedMethods).length > 0) {
+        this.paymentMethods = sanitizedMethods;
+      }
+    }
+    for (const entry of settings) {
+      if (!Array.isArray(entry) || entry.length < 2) continue;
+      const [rawK, rawV] = entry;
+      if (typeof rawK !== 'string' || typeof rawV !== 'string') continue;
+      const k = cleanText(rawK, 80);
+      if (!k || isSensitiveSettingKey(k)) continue;
+      const v = rawV
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+        .slice(0, 50_000);
+      this.settings.set(k, v);
     }
 
     const maxCatId = Array.from(this.categories.keys()).reduce((m, id) => Math.max(m, id), 0);
@@ -787,6 +1012,8 @@ class InMemoryDatabase {
     );
     this.settings.set('currencies_json', JSON.stringify(cloneDefaultCurrencies()));
     this.settings.set('human_verification_enabled', '1');
+    this.settings.set('maintenance_mode', '0');
+    this.settings.set('maintenance_text', DEFAULT_MAINTENANCE_TEXT);
 
     // Seed default required channel
     this.addRequiredChannel(
@@ -1528,6 +1755,8 @@ class InMemoryDatabase {
     const dep = this.deposits.get(depositId);
     if (!dep || dep.status !== 'pending') return null;
     dep.status = 'approved';
+    dep.reviewed_at = new Date().toISOString();
+    dep.rejection_reason = null;
     const user = this.users.get(dep.user_id);
     if (user) {
       user.balance = roundUsdPrecision(user.balance + dep.amount);
@@ -1561,15 +1790,23 @@ class InMemoryDatabase {
     return dep;
   }
 
-  rejectDeposit(depositId: number): DepositRecord | null {
+  rejectDeposit(depositId: number, rejectionReason?: string | null): DepositRecord | null {
     const dep = this.deposits.get(depositId);
     if (!dep || dep.status !== 'pending') return null;
+    const cleanReason = rejectionReason ? String(rejectionReason).trim().slice(0, 300) : '';
     dep.status = 'rejected';
+    dep.rejection_reason = cleanReason || null;
+    dep.reviewed_at = new Date().toISOString();
     const existingTx = this.walletTransactions.find(
       (tx) => tx.reference_type === 'deposit' && tx.reference_id === dep.id
     );
     if (existingTx) {
       existingTx.status = 'rejected';
+      if (cleanReason) {
+        existingTx.note = existingTx.note
+          ? `${existingTx.note} — سبب الرفض: ${cleanReason}`
+          : `سبب الرفض: ${cleanReason}`;
+      }
     } else {
       this.recordWalletTransaction({
         userId: dep.user_id,
@@ -1581,7 +1818,11 @@ class InMemoryDatabase {
         methodOrSource: dep.method,
         referenceType: 'deposit',
         referenceId: dep.id,
-        note: dep.receipt_note,
+        note: cleanReason
+          ? dep.receipt_note
+            ? `${dep.receipt_note} — سبب الرفض: ${cleanReason}`
+            : `سبب الرفض: ${cleanReason}`
+          : dep.receipt_note,
         currencyCode: dep.currency_code,
         currencySymbol: dep.currency_symbol,
         originalAmount: dep.original_amount,
@@ -1660,6 +1901,9 @@ class InMemoryDatabase {
     providerName?: string | null;
     serviceNameOverride?: string;
     apiTypeOverride?: ServiceApiType;
+    providerCost?: number | null;
+    activationExpiresAt?: string | null;
+    canGetAnotherSms?: boolean | null;
   }): OrderRecord | null {
     const user = this.users.get(params.userId);
     const svc = params.serviceId > 0 ? this.services.get(params.serviceId) : undefined;
@@ -1700,6 +1944,13 @@ class InMemoryDatabase {
       last_number_assigned_at: resolvedApiType === 'sms' ? new Date().toISOString() : null,
       pending_auto_replace: false,
       auto_replace_reason: null,
+      provider_cost:
+        typeof params.providerCost === 'number' && Number.isFinite(params.providerCost)
+          ? roundUsdPrecision(params.providerCost)
+          : null,
+      activation_expires_at: params.activationExpiresAt ?? null,
+      can_get_another_sms:
+        typeof params.canGetAnotherSms === 'boolean' ? params.canGetAnotherSms : null,
       created_at: new Date().toISOString(),
     };
     this.orders.set(id, order);
@@ -1754,7 +2005,12 @@ class InMemoryDatabase {
     orderId: number,
     newActivationId: string,
     newPhoneNumber: string,
-    reason?: 'banned' | 'no_code' | 'manual'
+    reason?: 'banned' | 'no_code' | 'manual',
+    meta?: {
+      providerCost?: number | null;
+      activationExpiresAt?: string | null;
+      canGetAnotherSms?: boolean | null;
+    }
   ): OrderRecord | null {
     const order = this.orders.get(orderId);
     if (!order || order.status === 'cancelled' || order.status === 'completed') return null;
@@ -1778,6 +2034,21 @@ class InMemoryDatabase {
     order.last_number_assigned_at = new Date().toISOString();
     order.pending_auto_replace = false;
     order.auto_replace_reason = reason ?? null;
+    if (meta) {
+      if (meta.providerCost !== undefined) {
+        order.provider_cost =
+          typeof meta.providerCost === 'number' && Number.isFinite(meta.providerCost)
+            ? roundUsdPrecision(meta.providerCost)
+            : null;
+      }
+      if (meta.activationExpiresAt !== undefined) {
+        order.activation_expires_at = meta.activationExpiresAt ?? null;
+      }
+      if (meta.canGetAnotherSms !== undefined) {
+        order.can_get_another_sms =
+          typeof meta.canGetAnotherSms === 'boolean' ? meta.canGetAnotherSms : null;
+      }
+    }
     this.indexOrder(order, true);
     this.persist();
     return order;
@@ -1832,6 +2103,19 @@ class InMemoryDatabase {
     this.indexOrder(order, true);
     this.persist();
     return order;
+  }
+
+  markOrderStatusNotified(orderId: number, statusKey: string): boolean {
+    const order = this.orders.get(orderId);
+    if (!order) return false;
+    const cleanKey = String(statusKey ?? '').trim();
+    if (!cleanKey || order.last_notified_status === cleanKey) {
+      return false;
+    }
+    order.last_notified_status = cleanKey;
+    order.last_notified_at = new Date().toISOString();
+    this.persist();
+    return true;
   }
 
   updateOrderSmmTracking(
@@ -2014,8 +2298,26 @@ class InMemoryDatabase {
     this.persist();
   }
 
-  getAllSettings(): Record<string, string> {
-    return Object.fromEntries(this.settings.entries());
+  isMaintenanceModeEnabled(): boolean {
+    return this.getSetting('maintenance_mode', '0') === '1';
+  }
+
+  getMaintenanceMessage(): string {
+    const custom = this.getSetting('maintenance_text', DEFAULT_MAINTENANCE_TEXT).trim();
+    return custom || DEFAULT_MAINTENANCE_TEXT;
+  }
+
+  getAllSettings(includeSensitive = false): Record<string, string> {
+    if (includeSensitive) {
+      return Object.fromEntries(this.settings.entries());
+    }
+    const safeEntries: Array<[string, string]> = [];
+    for (const [k, v] of this.settings.entries()) {
+      if (!isSensitiveSettingKey(k)) {
+        safeEntries.push([k, v]);
+      }
+    }
+    return Object.fromEntries(safeEntries);
   }
 
   // ---- Multi-Currency & Exchange Rates ----
@@ -2220,10 +2522,11 @@ class InMemoryDatabase {
   private providerOrderLogs: ProviderOrderLogRecord[] = [];
   private nextProviderLogId = 1;
 
-  private redactProviderSensitiveText(text?: string | null): string | null {
+  redactProviderSensitiveText(text?: string | null): string | null {
     if (!text) return null;
     let cleaned = String(text)
       .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, 'Bearer [REDACTED]')
+      .replace(/ApiKey\s+[A-Za-z0-9._\-+/=]+/gi, 'ApiKey [REDACTED]')
       .replace(/((?:api_?key|apiKey|key|token|secret)=)([^&\s"']+)/gi, '$1[REDACTED]');
 
     const envSecretNames = [
@@ -2236,13 +2539,22 @@ class InMemoryDatabase {
       'PEAKERR_API_KEY',
       'SMMKINGS_API_KEY',
       'BULKFOLLOWS_API_KEY',
+      'BOT_TOKEN',
       'TELEGRAM_BOT_TOKEN',
+      'TELEGRAM_WEBHOOK_SECRET',
       'ADMIN_PASSCODE',
+      'ADMIN_SESSION_SECRET',
     ];
     for (const envName of envSecretNames) {
       const val = (process.env[envName] ?? '').trim();
       if (val && val.length >= 4 && cleaned.includes(val)) {
         cleaned = cleaned.split(val).join('[REDACTED]');
+      }
+    }
+
+    for (const [k, v] of this.settings.entries()) {
+      if (isSensitiveSettingKey(k) && v && v.length >= 4 && cleaned.includes(v)) {
+        cleaned = cleaned.split(v).join('[REDACTED]');
       }
     }
 
@@ -3193,6 +3505,144 @@ class InMemoryDatabase {
       if (Number.isFinite(timeDiff) && timeDiff !== 0) return timeDiff;
       return b.id - a.id;
     });
+  }
+
+  checkAndRecordTelegramCallbackRateLimit(
+    userId: number,
+    callbackData: string,
+    options?: {
+      windowMs?: number;
+      maxBurstRequests?: number;
+      actionWindowMs?: number;
+      maxSameActionRequests?: number;
+      blockDurationMs?: number;
+      nowMs?: number;
+    }
+  ): { allowed: boolean; reason?: 'blocked' | 'burst' | 'repeat_spam'; retryAfterSec: number } {
+    if (userId === ADMIN_ID) {
+      return { allowed: true, retryAfterSec: 0 };
+    }
+
+    const nowMs = options?.nowMs ?? Date.now();
+    const windowMs = Math.max(1000, options?.windowMs ?? 10_000);
+    const maxBurst = Math.max(2, options?.maxBurstRequests ?? 22);
+    const actionWindowMs = Math.max(1000, options?.actionWindowMs ?? 5_000);
+    const maxSameAction = Math.max(2, options?.maxSameActionRequests ?? 8);
+    const blockDurationMs = Math.max(2000, options?.blockDurationMs ?? 15_000);
+
+    const userKey = `user:${userId}`;
+    const existingUser = this.callbackRateLimits.get(userKey);
+    if (existingUser && existingUser.blocked_until > nowMs) {
+      return {
+        allowed: false,
+        reason: 'blocked',
+        retryAfterSec: Math.max(1, Math.ceil((existingUser.blocked_until - nowMs) / 1000)),
+      };
+    }
+
+    const nextUser: CallbackRateLimitEntry =
+      !existingUser || existingUser.window_reset_at <= nowMs
+        ? {
+            rate_key: userKey,
+            count: 1,
+            window_reset_at: nowMs + windowMs,
+            blocked_until: 0,
+            violations: existingUser?.violations ?? 0,
+          }
+        : {
+            ...existingUser,
+            count: existingUser.count + 1,
+          };
+
+    if (nextUser.count > maxBurst) {
+      const violations = nextUser.violations + 1;
+      const escalationMs = Math.min(120_000, blockDurationMs * Math.min(4, violations));
+      nextUser.violations = violations;
+      nextUser.blocked_until = nowMs + escalationMs;
+      this.callbackRateLimits.set(userKey, nextUser);
+      this.persistence.upsertCallbackRateLimit(nextUser);
+      return {
+        allowed: false,
+        reason: 'burst',
+        retryAfterSec: Math.max(1, Math.ceil(escalationMs / 1000)),
+      };
+    }
+
+    this.callbackRateLimits.set(userKey, nextUser);
+    this.persistence.upsertCallbackRateLimit(nextUser);
+
+    const cleanAction = (callbackData || 'empty').trim().slice(0, 64);
+    const actionKey = `act:${userId}:${cleanAction}`;
+    const existingAction = this.callbackRateLimits.get(actionKey);
+    if (existingAction && existingAction.blocked_until > nowMs) {
+      return {
+        allowed: false,
+        reason: 'blocked',
+        retryAfterSec: Math.max(1, Math.ceil((existingAction.blocked_until - nowMs) / 1000)),
+      };
+    }
+
+    const nextAction: CallbackRateLimitEntry =
+      !existingAction || existingAction.window_reset_at <= nowMs
+        ? {
+            rate_key: actionKey,
+            count: 1,
+            window_reset_at: nowMs + actionWindowMs,
+            blocked_until: 0,
+            violations: existingAction?.violations ?? 0,
+          }
+        : {
+            ...existingAction,
+            count: existingAction.count + 1,
+          };
+
+    if (nextAction.count > maxSameAction) {
+      const violations = nextAction.violations + 1;
+      const cooldownMs = Math.min(60_000, Math.round(blockDurationMs * 0.7) * Math.min(4, violations));
+      nextAction.violations = violations;
+      nextAction.blocked_until = nowMs + cooldownMs;
+      this.callbackRateLimits.set(actionKey, nextAction);
+      this.persistence.upsertCallbackRateLimit(nextAction);
+      return {
+        allowed: false,
+        reason: 'repeat_spam',
+        retryAfterSec: Math.max(1, Math.ceil(cooldownMs / 1000)),
+      };
+    }
+
+    this.callbackRateLimits.set(actionKey, nextAction);
+    this.persistence.upsertCallbackRateLimit(nextAction);
+
+    if (this.callbackRateLimits.size > 500) {
+      for (const [k, entry] of this.callbackRateLimits.entries()) {
+        if (entry.window_reset_at <= nowMs && entry.blocked_until <= nowMs) {
+          this.callbackRateLimits.delete(k);
+        }
+      }
+    }
+
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  getCallbackRateLimitSnapshot(): CallbackRateLimitEntry[] {
+    return Array.from(this.callbackRateLimits.values());
+  }
+
+  clearTelegramCallbackRateLimits(userId?: number): void {
+    if (userId === undefined) {
+      this.callbackRateLimits.clear();
+      this.persistence.clearAllCallbackRateLimits();
+      return;
+    }
+    const userPrefix = `user:${userId}`;
+    const actPrefix = `act:${userId}:`;
+    for (const key of this.callbackRateLimits.keys()) {
+      if (key === userPrefix || key.startsWith(actPrefix)) {
+        this.callbackRateLimits.delete(key);
+      }
+    }
+    this.persistence.deleteCallbackRateLimitsByPrefix(userPrefix);
+    this.persistence.deleteCallbackRateLimitsByPrefix(actPrefix);
   }
 }
 

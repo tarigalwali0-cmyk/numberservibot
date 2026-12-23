@@ -12,6 +12,7 @@ import {
   checkProviderSmsCode,
   executeProviderSmsOrder,
   type ProviderSmsBuyResult,
+  type SmsCancelReason,
 } from './providerOrderRouter.ts';
 import { roundUsdPrecision } from '../../shared/currencies.ts';
 
@@ -54,6 +55,7 @@ export interface PurchaseNumberParams {
   service_id: string;
   endpointUrl?: string;
   maxPrice?: number;
+  phoneException?: string;
   operator?: string;
 }
 
@@ -439,6 +441,7 @@ export class SmsProviderService implements ISmsProviderClient {
           service: service_id,
           country: country_id,
           ...(params.maxPrice ? { maxPrice: String(params.maxPrice) } : {}),
+          ...(params.phoneException?.trim() ? { phoneException: params.phoneException.trim() } : {}),
         },
         bodyParams: {},
         country_id,
@@ -533,6 +536,8 @@ export class SmsProviderService implements ISmsProviderClient {
         allowSimulationWhenUnconfigured: false,
         avoidPhones: db.getAllAvoidPhones(),
         maxDuplicateRetries: 5,
+        maxPrice: params.maxPrice,
+        phoneException: params.phoneException,
       },
       this.fetchImpl
     );
@@ -558,16 +563,15 @@ export class SmsProviderService implements ISmsProviderClient {
     };
   }
 
-  async cancelActivation(params: { providerId: string; activation_id: string }) {
+  async cancelActivation(params: { providerId: string; activation_id: string; reason?: SmsCancelReason }) {
     const provider = getProviderDefinition(params.providerId);
     if (!provider || provider.category !== 'sms') {
       return { ok: false, error: `Unsupported SMS provider "${params.providerId}".` };
     }
-    const res = await cancelProviderSmsActivation(
-      provider.id,
-      params.activation_id.trim(),
-      this.fetchImpl
-    );
+    const res = await cancelProviderSmsActivation(provider.id, params.activation_id.trim(), {
+      reason: params.reason ?? 'manual',
+      fetchImpl: this.fetchImpl,
+    });
     return { ok: res.ok, earlyCancel: res.earlyCancel, error: res.error };
   }
 
@@ -582,6 +586,7 @@ export class SmsProviderService implements ISmsProviderClient {
     activation_id: string;
     country_id: string;
     service_id: string;
+    reason?: SmsCancelReason;
   }) {
     const provider = getProviderDefinition(params.providerId);
     if (!provider || provider.category !== 'sms') {
@@ -606,7 +611,10 @@ export class SmsProviderService implements ISmsProviderClient {
       };
     }
 
-    const cancelRes = await cancelProviderSmsActivation(provider.id, cleanActId, this.fetchImpl);
+    const cancelRes = await cancelProviderSmsActivation(provider.id, cleanActId, {
+      reason: params.reason ?? 'banned',
+      fetchImpl: this.fetchImpl,
+    });
     if (!cancelRes.ok) {
       return {
         ok: false,

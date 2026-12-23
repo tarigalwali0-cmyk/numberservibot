@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  AlertCircle,
   CheckCircle2,
   Copy,
   Download,
@@ -145,6 +146,10 @@ export default function MultiProviderCatalogView({
   const [customCountryPrice, setCustomCountryPrice] = useState<string>('');
   const [loadingCountries, setLoadingCountries] = useState(false);
   const [countriesError, setCountriesError] = useState<string | null>(null);
+  const [smsPurchaseApology, setSmsPurchaseApology] = useState<{
+    country: ProviderCountryPriceItem;
+    message: string;
+  } | null>(null);
   const [orderingCountryId, setOrderingCountryId] = useState<string | null>(null);
   const [busyCountryActionId, setBusyCountryActionId] = useState<string | null>(null);
 
@@ -153,6 +158,7 @@ export default function MultiProviderCatalogView({
   const [smmLink, setSmmLink] = useState('');
   const [smmQty, setSmmQty] = useState('100');
   const [submittingSmm, setSubmittingSmm] = useState(false);
+  const [smmOrderError, setSmmOrderError] = useState<string | null>(null);
 
   // Interactive "Try Service & Like -> Publish to Bot" Modal State
   const [testItem, setTestItem] = useState<ProviderCatalogServiceItem | null>(null);
@@ -328,6 +334,7 @@ export default function MultiProviderCatalogView({
     setCountryFilter('all');
     setCustomCountryPrice('');
     setCountries([]);
+    setSmsPurchaseApology(null);
     setCountryRule({ mode: 'exclude', allowedIds: [], blockedIds: [] });
     await reloadCountriesForItem(item, false);
   };
@@ -666,6 +673,7 @@ export default function MultiProviderCatalogView({
   const handleBuySmsCountry = async (country: ProviderCountryPriceItem) => {
     if (!activeSmsItem) return;
     setOrderingCountryId(country.countryId);
+    setSmsPurchaseApology(null);
     try {
       if (activeSmsItem.providerId === 'herosms') {
         await api.createHeroSmsDirectOrder({
@@ -687,6 +695,7 @@ export default function MultiProviderCatalogView({
         });
       }
       setActiveSmsItem(null);
+      setSmsPurchaseApology(null);
       await onOrderSuccess();
       onNotify(
         `تم حجز رقم ${activeSmsItem.name} (${country.countryName}) من ${activeSmsItem.providerName} بنجاح!`,
@@ -694,7 +703,13 @@ export default function MultiProviderCatalogView({
         { title: 'تم حجز الرقم' }
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'تعذر تنفيذ الطلب.', 'error');
+      const rawMsg = err instanceof Error ? err.message : 'تعذر تنفيذ الطلب.';
+      const isStockOut = /NO_NUMBERS|لا توجد أرقام|نفذ|stock|available|رصيد.*مزود/i.test(rawMsg);
+      const apologyMsg = isStockOut
+        ? `نعتذر لك، نفذ مخزون الأرقام لدولة ${country.countryName} حالياً لدى ${activeSmsItem.providerName}. لم يتم خصم أي مبلغ من رصيدك.`
+        : `نعتذر لك، تعذر إتمام الحجز لدى ${activeSmsItem.providerName} مؤقتاً (${rawMsg}). لم يتم خصم أي مبلغ من رصيدك.`;
+      setSmsPurchaseApology({ country, message: apologyMsg });
+      onNotify(apologyMsg, 'error');
     } finally {
       setOrderingCountryId(null);
     }
@@ -704,6 +719,7 @@ export default function MultiProviderCatalogView({
     e.preventDefault();
     if (!activeSmmItem) return;
     setSubmittingSmm(true);
+    setSmmOrderError(null);
     try {
       const qty = Number.parseInt(smmQty, 10) || activeSmmItem.min || 100;
       if (activeSmmItem.providerId === 'jap') {
@@ -724,13 +740,17 @@ export default function MultiProviderCatalogView({
         });
       }
       setActiveSmmItem(null);
+      setSmmOrderError(null);
       setSmmLink('');
       await onOrderSuccess();
       onNotify(`تم إرسال طلب ${activeSmmItem.name} عبر ${activeSmmItem.providerName} بنجاح!`, 'success', {
         title: 'تم تأكيد الطلب',
       });
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'تعذر إرسال الطلب.', 'error');
+      const rawMsg = err instanceof Error ? err.message : 'تعذر إرسال الطلب.';
+      const apologyMsg = `نعتذر لك، تعذر إرسال الطلب عبر ${activeSmmItem.providerName} مؤقتاً (${rawMsg}). لم يتم خصم أي رصيد من محفظتك.`;
+      setSmmOrderError(apologyMsg);
+      onNotify(apologyMsg, 'error');
     } finally {
       setSubmittingSmm(false);
     }
@@ -888,13 +908,13 @@ export default function MultiProviderCatalogView({
           </button>
         </div>
 
-        {/* All-in-One Tab + All 9 Providers Switcher Grid */}
-        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+        {/* All-in-One Tab + All 9 Providers Switcher Rail (mobile) / Grid (desktop) */}
+        <div className="flex items-stretch gap-2 overflow-x-auto pb-1.5 sm:grid sm:grid-cols-2 lg:grid-cols-5 sm:overflow-visible sm:pb-0">
           <button
             type="button"
             data-provider-tab="all"
             onClick={() => handleSelectProvider('all')}
-            className={`flex flex-col justify-between rounded-xl border p-3 text-right transition ${
+            className={`flex min-h-[68px] min-w-[172px] shrink-0 flex-col justify-between rounded-xl border p-3 text-right transition sm:min-w-0 ${
               selectedProviderId === 'all'
                 ? 'border-amber-400 bg-amber-500/15 text-white'
                 : 'border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700 hover:text-white'
@@ -905,7 +925,7 @@ export default function MultiProviderCatalogView({
               <Layers className="h-3.5 w-3.5 shrink-0 text-amber-400" />
             </div>
             <div className="mt-2 flex items-center justify-between text-[11px]">
-              <span className="font-mono font-bold text-emerald-400" dir="ltr">
+              <span className="font-mono font-bold tabular-nums text-emerald-400" dir="ltr">
                 {totalLiveAll.toLocaleString()} خدمة
               </span>
               <span className="text-slate-400">تصفح شامل</span>
@@ -920,7 +940,7 @@ export default function MultiProviderCatalogView({
                 type="button"
                 data-provider-tab={prov.providerId}
                 onClick={() => handleSelectProvider(prov.providerId)}
-                className={`flex flex-col justify-between rounded-xl border p-3 text-right transition ${
+                className={`flex min-h-[68px] min-w-[162px] shrink-0 flex-col justify-between rounded-xl border p-3 text-right transition sm:min-w-0 ${
                   active
                     ? 'border-sky-500 bg-sky-500/15 text-white'
                     : 'border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700 hover:text-white'
@@ -935,7 +955,7 @@ export default function MultiProviderCatalogView({
                   )}
                 </div>
                 <div className="mt-2 flex items-center justify-between text-[11px]">
-                  <span className="font-mono font-bold text-emerald-400" dir="ltr">
+                  <span className="font-mono font-bold tabular-nums text-emerald-400" dir="ltr">
                     {prov.totalServices > 0 ? `${prov.totalServices.toLocaleString()} خدمة` : 'جاهز'}
                   </span>
                   <span
@@ -1001,8 +1021,8 @@ export default function MultiProviderCatalogView({
         </div>
 
         {/* Quick Filter Buttons Row: SMS vs SMM & Imported Status */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
-          <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-col gap-2 border-b border-slate-800/80 pb-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:overflow-visible sm:pb-0">
             {(
               [
                 { id: 'all', label: 'جميع الأنواع' },
@@ -1018,7 +1038,7 @@ export default function MultiProviderCatalogView({
                   setServiceTypeFilter(t.id);
                   setSelectedCategory('all');
                 }}
-                className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                className={`min-h-[44px] shrink-0 whitespace-nowrap rounded-lg border px-3 py-2 text-xs font-semibold transition ${
                   serviceTypeFilter === t.id
                     ? 'border-sky-400 bg-sky-500/20 text-white'
                     : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-white'
@@ -1030,7 +1050,7 @@ export default function MultiProviderCatalogView({
           </div>
 
           {isAdmin && (
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:overflow-visible sm:pb-0">
               {(
                 [
                   { id: 'all', label: 'الكل' },
@@ -1043,7 +1063,7 @@ export default function MultiProviderCatalogView({
                   type="button"
                   data-imported-filter={f.id}
                   onClick={() => setImportedFilter(f.id)}
-                  className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                  className={`min-h-[44px] shrink-0 whitespace-nowrap rounded-lg border px-3 py-2 text-xs font-semibold transition ${
                     importedFilter === f.id
                       ? 'border-emerald-400 bg-emerald-500/15 text-emerald-200'
                       : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-white'
@@ -1125,9 +1145,24 @@ export default function MultiProviderCatalogView({
           </div>
         ) : items.length === 0 ? (
           <div className="p-8 text-center space-y-3">
-            <div className="text-sm font-bold text-white">لا توجد خدمات مطابقة للبحث الحالي</div>
+            <div className="text-sm font-bold text-white">
+              {providerMeta.error
+                ? `نعتذر لك، تعذر جلب خدمات ${providerMeta.providerName} مؤقتاً`
+                : 'لا توجد خدمات مطابقة للبحث الحالي'}
+            </div>
             {providerMeta.error && (
-              <p className="mx-auto max-w-lg text-xs text-slate-400">{providerMeta.error}</p>
+              <div className="mx-auto max-w-lg space-y-2.5">
+                <p className="text-xs text-amber-200/90">{providerMeta.error}</p>
+                <button
+                  type="button"
+                  disabled={loadingCatalog}
+                  onClick={() => void loadCatalog(selectedProviderId, { page: 1, refresh: true })}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-amber-400/40 bg-amber-500/15 px-4 py-2 text-xs font-bold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingCatalog ? 'animate-spin' : ''}`} />
+                  <span>إعادة المحاولة الآن</span>
+                </button>
+              </div>
             )}
             {providerMeta.envVar && !providerMeta.configured && (
               <div className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-950 px-4 py-2 text-xs">
@@ -1239,7 +1274,7 @@ export default function MultiProviderCatalogView({
                               <button
                                 type="button"
                                 onClick={() => void handleOpenCountries(item)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/20"
+                                className="inline-flex min-h-[44px] items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/20"
                               >
                                 <MapPin className="h-3.5 w-3.5" />
                                 <span>الدول والأسعار</span>
@@ -1249,10 +1284,11 @@ export default function MultiProviderCatalogView({
                                 type="button"
                                 onClick={() => {
                                   setActiveSmmItem(item);
+                                  setSmmOrderError(null);
                                   setSmmLink('');
                                   setSmmQty(String(item.min ?? 100));
                                 }}
-                                className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
+                                className="min-h-[44px] rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
                               >
                                 تنفيذ مباشر
                               </button>
@@ -1723,15 +1759,16 @@ export default function MultiProviderCatalogView({
         </div>
       )}
 
-      {/* Live SMS Countries & Prices Modal */}
+      {/* Live SMS Countries & Prices Bottom Sheet (Mobile) / Modal (Desktop) */}
       {activeSmsItem && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/80 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-3xl rounded-2xl border border-slate-800 bg-slate-900 p-5 shadow-2xl space-y-4">
-            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+          <div className="flex max-h-[90dvh] w-full max-w-3xl flex-col overflow-hidden rounded-t-3xl border-t border-slate-800 bg-slate-900 shadow-2xl sm:rounded-2xl sm:border">
+            <div className="mx-auto mt-2.5 h-1.5 w-10 shrink-0 rounded-full bg-slate-700 sm:hidden" />
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 px-5 pt-4 pb-3">
               <div>
                 <div className="text-xs font-semibold text-sky-400">
                   {activeSmsItem.providerName} — كود: {activeSmsItem.id}
@@ -1744,11 +1781,12 @@ export default function MultiProviderCatalogView({
                 type="button"
                 aria-label="إغلاق نافذة الدول"
                 onClick={() => setActiveSmsItem(null)}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-400 hover:bg-slate-800 hover:text-white"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+            <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
 
             {isAdmin && (
               <div className="rounded-xl border border-sky-500/30 bg-sky-950/20 p-3.5 space-y-3">
@@ -1880,18 +1918,60 @@ export default function MultiProviderCatalogView({
               )}
             </div>
 
+            {smsPurchaseApology && (
+              <div
+                role="alert"
+                className="flex flex-col gap-2.5 rounded-xl border border-amber-500/40 bg-amber-950/30 p-3.5 text-xs text-amber-100 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" />
+                  <span>{smsPurchaseApology.message}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={orderingCountryId !== null}
+                  onClick={() => void handleBuySmsCountry(smsPurchaseApology.country)}
+                  className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/20 px-3.5 py-2 font-bold text-amber-200 hover:bg-amber-500/30 disabled:opacity-50"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>إعادة المحاولة الآن</span>
+                </button>
+              </div>
+            )}
+
             {loadingCountries ? (
               <div className="flex items-center justify-center gap-2 py-12 text-xs text-slate-400">
                 <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
                 <span>جاري جلب الأسعار المباشرة من {activeSmsItem.providerName}...</span>
               </div>
             ) : countriesError ? (
-              <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 p-4 text-xs text-amber-200">
-                {countriesError}
+              <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 p-4 space-y-2.5 text-xs text-amber-200">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" />
+                  <span>نعتذر لك، {countriesError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void reloadCountriesForItem(activeSmsItem, true)}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3.5 py-2 font-bold text-amber-200 hover:bg-amber-500/25"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>إعادة المحاولة الآن</span>
+                </button>
               </div>
             ) : visibleCountries.length === 0 ? (
-              <div className="py-10 text-center text-xs text-slate-500">
-                لا توجد دول مطابقة لخيارات البحث أو التصفية الحالية.
+              <div className="rounded-xl border border-dashed border-slate-800 p-8 text-center space-y-2.5">
+                <p className="text-xs text-slate-300">
+                  نعتذر لك، لا توجد دول متوفرة حالياً ضمن هذا الخيار في {activeSmsItem.providerName}.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void reloadCountriesForItem(activeSmsItem, true)}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-semibold text-sky-300 hover:border-slate-600"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>تحديث المخزون والمحاولة مجدداً</span>
+                </button>
               </div>
             ) : (
               <div className="max-h-[380px] space-y-2 overflow-y-auto pl-1">
@@ -2061,11 +2141,15 @@ export default function MultiProviderCatalogView({
 
                         <button
                           type="button"
-                          disabled={orderingCountryId === c.countryId}
+                          disabled={orderingCountryId === c.countryId || c.count === 0}
                           onClick={() => void handleBuySmsCountry(c)}
-                          className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                          className="min-h-[44px] rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-40 whitespace-nowrap"
                         >
-                          {orderingCountryId === c.countryId ? 'جاري الحجز...' : 'شراء رقم'}
+                          {orderingCountryId === c.countryId
+                            ? 'جاري الحجز...'
+                            : c.count === 0
+                              ? 'نفذ المخزون'
+                              : 'شراء رقم'}
                         </button>
                       </div>
                     </div>
@@ -2073,19 +2157,21 @@ export default function MultiProviderCatalogView({
                 })}
               </div>
             )}
+            </div>
           </div>
         </div>
       )}
 
-      {/* Direct SMM Order Modal */}
+      {/* Direct SMM Order Bottom Sheet (Mobile) / Modal (Desktop) */}
       {activeSmmItem && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/80 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-5 shadow-2xl space-y-4">
-            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+          <div className="flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-3xl border-t border-slate-800 bg-slate-900 shadow-2xl sm:rounded-2xl sm:border">
+            <div className="mx-auto mt-2.5 h-1.5 w-10 shrink-0 rounded-full bg-slate-700 sm:hidden" />
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 px-5 pt-4 pb-3">
               <div>
                 <div className="font-mono text-xs text-sky-400">
                   {activeSmmItem.providerName} #{activeSmmItem.id}
@@ -2095,14 +2181,15 @@ export default function MultiProviderCatalogView({
               </div>
               <button
                 type="button"
+                aria-label="إغلاق نافذة الطلب"
                 onClick={() => setActiveSmmItem(null)}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-400 hover:bg-slate-800 hover:text-white"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSubmitSmmOrder} className="space-y-3">
+            <form onSubmit={handleSubmitSmmOrder} className="flex-1 space-y-3 overflow-y-auto px-5 py-4">
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-300">
                   الرابط أو الحساب المستهدف
@@ -2114,7 +2201,7 @@ export default function MultiProviderCatalogView({
                   placeholder="https://..."
                   value={smmLink}
                   onChange={(e) => setSmmLink(e.target.value)}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-emerald-500 focus:outline-none"
+                  className="min-h-[44px] w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-emerald-500 focus:outline-none"
                 />
               </div>
               <div>
@@ -2129,9 +2216,22 @@ export default function MultiProviderCatalogView({
                   max={activeSmmItem.max ?? 1000000}
                   value={smmQty}
                   onChange={(e) => setSmmQty(e.target.value)}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-white focus:border-emerald-500 focus:outline-none"
+                  className="min-h-[44px] w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-white focus:border-emerald-500 focus:outline-none"
                 />
               </div>
+
+              {smmOrderError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-3 text-xs text-amber-100"
+                >
+                  <div className="flex items-start gap-2 font-semibold text-amber-300">
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>{smmOrderError}</span>
+                  </div>
+                </div>
+              )}
+
               <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950 px-4 py-3 text-xs">
                 <span className="text-slate-400">
                   التكلفة (رصيدك: <strong className="font-mono text-slate-200">${formatUsdPrice(userBalance)}</strong>)
@@ -2143,7 +2243,7 @@ export default function MultiProviderCatalogView({
               <button
                 type="submit"
                 disabled={submittingSmm}
-                className="w-full rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                className="min-h-[44px] w-full rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
               >
                 {submittingSmm ? 'جاري إرسال الطلب...' : 'تأكيد وتنفيذ الطلب'}
               </button>

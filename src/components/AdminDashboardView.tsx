@@ -13,7 +13,10 @@ import {
   Layers,
   LayoutDashboard,
   Megaphone,
+  Menu,
   MessageSquareText,
+  PanelRightClose,
+  PanelRightOpen,
   Pencil,
   Plug,
   Plus,
@@ -29,6 +32,7 @@ import {
   Users,
   Wallet,
   Wand2,
+  Wrench,
   X,
 } from 'lucide-react';
 import { api } from '../api';
@@ -50,6 +54,7 @@ import TransactionHistoryTable from './TransactionHistoryTable';
 import FinancialWalletTrackingSection from './FinancialWalletTrackingSection';
 import BackupManagerSection from './BackupManagerSection';
 import ConfirmModal from './ConfirmModal';
+import DashboardSkeleton, { type DashboardSkeletonVariant } from './DashboardSkeleton';
 
 export type AdminTab =
   | 'overview'
@@ -167,6 +172,17 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
   const [tab, setTab] = useState<AdminTab>(initialTab ?? 'overview');
   const [logsInitialProvider, setLogsInitialProvider] = useState<string>('all');
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [togglingMaintenance, setTogglingMaintenance] = useState(false);
+  const [tabSwitching, setTabSwitching] = useState(false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('admin_sidebar_collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [confirmModal, setConfirmModal] = useState<{
     isOpen: boolean;
     title: string;
@@ -179,9 +195,40 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
     onConfirm: async () => {},
   });
 
+  const selectTab = (nextTab: AdminTab) => {
+    setMobileDrawerOpen(false);
+    if (nextTab === tab) return;
+    setTab(nextTab);
+    setTabSwitching(true);
+  };
+
   useEffect(() => {
-    if (initialTab) {
+    if (!tabSwitching) return;
+    const timer = window.setTimeout(() => setTabSwitching(false), 180);
+    return () => window.clearTimeout(timer);
+  }, [tabSwitching]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('admin_sidebar_collapsed', sidebarCollapsed ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    if (!mobileDrawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileDrawerOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileDrawerOpen]);
+
+  useEffect(() => {
+    if (initialTab && initialTab !== tab) {
       setTab(initialTab);
+      setTabSwitching(true);
     }
   }, [initialTab]);
 
@@ -275,8 +322,56 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
     void loadOverview();
   }, []);
 
-  const syncAll = async () => {
-    await Promise.all([loadOverview(), onRefreshParent()]);
+  const syncAll = async (showTabSkeleton = false) => {
+    if (showTabSkeleton) setRefreshing(true);
+    try {
+      await Promise.all([loadOverview(), onRefreshParent()]);
+    } finally {
+      if (showTabSkeleton) setRefreshing(false);
+    }
+  };
+
+  const maintenanceEnabled = (overview?.settings.maintenance_mode ?? '0') === '1';
+
+  const handleToggleMaintenance = async () => {
+    if (togglingMaintenance || !overview) return;
+    const nextVal = maintenanceEnabled ? '0' : '1';
+    setTogglingMaintenance(true);
+    try {
+      await api.updateSettings({ maintenance_mode: nextVal });
+      await syncAll(false);
+      onNotify(
+        nextVal === '1'
+          ? 'تم تفعيل وضع الصيانة — يظهر للعملاء إشعار الصيانة حالياً.'
+          : 'تم إيقاف وضع الصيانة وعاد البوت والمتجر للعمل بشكل طبيعي.'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر تحديث حالة الصيانة.', 'error');
+    } finally {
+      setTogglingMaintenance(false);
+    }
+  };
+
+  const getTabSkeletonVariant = (activeTab: AdminTab): DashboardSkeletonVariant => {
+    if (activeTab === 'overview') return 'overview';
+    if (
+      activeTab === 'transactions' ||
+      activeTab === 'financial_ledger' ||
+      activeTab === 'deposits' ||
+      activeTab === 'users' ||
+      activeTab === 'provider_logs' ||
+      activeTab === 'webhook_logs'
+    ) {
+      return 'table';
+    }
+    if (
+      activeTab === 'catalog_explorer' ||
+      activeTab === 'providers' ||
+      activeTab === 'currencies'
+    ) {
+      return 'cards';
+    }
+    return 'panel';
   };
 
   const filteredCatalogServices = useMemo(() => {
@@ -297,11 +392,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
   }, [overview, catalogCategoryFilter, catalogSearch]);
 
   if (loading && !overview) {
-    return (
-      <div className="rounded-2xl border border-slate-800 bg-slate-900 p-10 text-center text-sm text-slate-400">
-        جاري تحميل بيانات لوحة تحكم الإدارة...
-      </div>
-    );
+    return <DashboardSkeleton variant="full" />;
   }
 
   if (!overview) return null;
@@ -422,76 +513,222 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
   ];
 
   const activeMeta = TAB_META[tab];
+  const activeNavIcon =
+    navGroups.flatMap((g) => g.items).find((item) => item.id === tab)?.icon ?? LayoutDashboard;
+  const ActiveNavIcon = activeNavIcon;
+  const showSkeleton = tabSwitching || refreshing;
 
-  return (
-    <div className="flex flex-col gap-6 lg:flex-row lg:items-start">
-      {/* Grouped RTL Sidebar Navigation */}
-      <aside className="w-full shrink-0 lg:w-64 lg:sticky lg:top-20">
-        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-3 space-y-4">
-          {navGroups.map((group) => (
-            <div key={group.title} className="space-y-1">
-              <div className="px-2.5 pb-1 text-[11px] font-bold tracking-wide text-slate-500">
-                {group.title}
-              </div>
-              <div className="space-y-1">
-                {group.items.map((item) => {
-                  const Icon = item.icon;
-                  const isActive = tab === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setTab(item.id)}
-                      className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition ${
+  const renderNavContent = (collapsed: boolean) => (
+    <div className="space-y-4">
+      {navGroups.map((group) => (
+        <div key={group.title} className="space-y-1">
+          {!collapsed && (
+            <div className="px-2.5 pb-1 text-[11px] font-bold tracking-wide text-slate-500">
+              {group.title}
+            </div>
+          )}
+          <div className="space-y-1">
+            {group.items.map((item) => {
+              const Icon = item.icon;
+              const isActive = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  title={collapsed ? item.label : undefined}
+                  aria-label={item.label}
+                  onClick={() => selectTab(item.id)}
+                  className={`relative ripple-btn flex w-full items-center rounded-xl text-xs font-semibold transition ${
+                    collapsed ? 'justify-center p-2.5' : 'justify-between gap-2 px-3 py-2'
+                  } ${
+                    isActive
+                      ? 'bg-amber-400 text-slate-950 font-bold'
+                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <Icon className="h-4 w-4 shrink-0" />
+                    {!collapsed && <span className="truncate">{item.label}</span>}
+                  </span>
+                  {collapsed && item.highlightBadge && (item.badge ?? 0) > 0 && (
+                    <span className="absolute top-1.5 left-1.5 h-2 w-2 rounded-full bg-amber-400 ring-2 ring-slate-900" />
+                  )}
+                  {!collapsed && item.badge !== undefined && (
+                    <span
+                      className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums ${
                         isActive
-                          ? 'bg-amber-400 text-slate-950 font-bold'
-                          : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                          ? 'bg-slate-950/20 text-slate-950'
+                          : item.highlightBadge
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : 'bg-slate-800 text-slate-400'
                       }`}
                     >
-                      <span className="flex items-center gap-2 min-w-0">
-                        <Icon className="h-4 w-4 shrink-0" />
-                        <span className="truncate">{item.label}</span>
-                      </span>
-                      {item.badge !== undefined && (
-                        <span
-                          className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums ${
-                            isActive
-                              ? 'bg-slate-950/20 text-slate-950'
-                              : item.highlightBadge
-                                ? 'bg-amber-500/20 text-amber-300'
-                                : 'bg-slate-800 text-slate-400'
-                          }`}
-                        >
-                          {item.badge}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+
+  return (
+    <div className="flex flex-col gap-5 lg:flex-row lg:items-start">
+      {/* Mobile Slide-Over Navigation Drawer */}
+      {mobileDrawerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="قائمة لوحة التحكم"
+        >
+          <div
+            className="fixed inset-0 bg-slate-950/75 backdrop-blur-sm backdrop-fade-in"
+            onClick={() => setMobileDrawerOpen(false)}
+          />
+          <aside className="relative z-10 flex h-full w-72 max-w-[85vw] flex-col border-l border-slate-800 bg-slate-900 p-3 shadow-2xl drawer-slide-rtl">
+            <div className="mb-3 flex items-center justify-between border-b border-slate-800 px-2 pb-3">
+              <div className="flex items-center gap-2 text-sm font-bold text-white">
+                <LayoutDashboard className="h-4 w-4 text-amber-400" />
+                <span>أقسام لوحة التحكم</span>
               </div>
+              <button
+                type="button"
+                onClick={() => setMobileDrawerOpen(false)}
+                aria-label="إغلاق القائمة"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white transition"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
-          ))}
+            <div className="flex-1 overflow-y-auto pl-1">{renderNavContent(false)}</div>
+          </aside>
+        </div>
+      )}
+
+      {/* Desktop Collapsible RTL Sidebar Navigation */}
+      <aside
+        className={`hidden shrink-0 transition-[width] duration-200 ease-out lg:block lg:sticky lg:top-20 ${
+          sidebarCollapsed ? 'lg:w-[74px]' : 'lg:w-64'
+        }`}
+      >
+        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-3 space-y-3">
+          <div
+            className={`flex items-center border-b border-slate-800 pb-2.5 ${
+              sidebarCollapsed ? 'justify-center' : 'justify-between px-1'
+            }`}
+          >
+            {!sidebarCollapsed && (
+              <span className="text-[11px] font-bold tracking-wide text-slate-400">
+                أقسام الإدارة
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setSidebarCollapsed((prev) => !prev)}
+              title={sidebarCollapsed ? 'توسيع القائمة الجانبية' : 'طي القائمة الجانبية'}
+              aria-label={sidebarCollapsed ? 'توسيع القائمة الجانبية' : 'طي القائمة الجانبية'}
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white transition"
+            >
+              {sidebarCollapsed ? (
+                <PanelRightOpen className="h-4 w-4" />
+              ) : (
+                <PanelRightClose className="h-4 w-4" />
+              )}
+            </button>
+          </div>
+          {renderNavContent(sidebarCollapsed)}
         </div>
       </aside>
 
       {/* Main Content Workspace */}
       <div className="min-w-0 flex-1 space-y-5">
         {/* Workspace Context Header */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900 px-5 py-4">
-          <div className="min-w-0">
-            <h2 className="text-lg font-extrabold text-white">{activeMeta.title}</h2>
-            <p className="mt-0.5 text-xs text-slate-400">{activeMeta.subtitle}</p>
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900 px-4 py-3.5 sm:px-5 sm:py-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileDrawerOpen(true)}
+              aria-label="فتح قائمة التنقل"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-700 bg-slate-950 text-slate-200 hover:bg-slate-800 transition lg:hidden"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+            <div className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/20 bg-amber-400/10 text-amber-300 sm:inline-flex">
+              <ActiveNavIcon className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="truncate text-base font-extrabold text-white sm:text-lg">
+                {activeMeta.title}
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-400">{activeMeta.subtitle}</p>
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={() => void syncAll()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 whitespace-nowrap"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            تحديث البيانات
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="admin-maintenance-toggle-btn"
+              disabled={loading || togglingMaintenance}
+              onClick={() => void handleToggleMaintenance()}
+              aria-pressed={maintenanceEnabled}
+              className={`ripple-btn inline-flex min-h-[40px] shrink-0 items-center gap-2 whitespace-nowrap rounded-xl border px-4 py-2 text-xs font-bold transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                maintenanceEnabled
+                  ? 'border-rose-500/60 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                  : 'border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20'
+              }`}
+            >
+              {togglingMaintenance ? (
+                <span className="btn-spinner h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <Wrench className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>
+                {maintenanceEnabled ? 'إيقاف الصيانة (البوت متوقف)' : 'تفعيل وضع الصيانة'}
+              </span>
+            </button>
+            <button
+              type="button"
+              disabled={loading || refreshing}
+              onClick={() => void syncAll(true)}
+              className="ripple-btn inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {loading || refreshing ? (
+                <span className="btn-spinner h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>{loading || refreshing ? 'جاري التحديث...' : 'تحديث البيانات'}</span>
+            </button>
+          </div>
         </div>
 
+        {maintenanceEnabled && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/40 bg-rose-950/30 px-4 py-3 text-xs text-rose-100">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Wrench className="h-4 w-4 shrink-0 text-rose-300" />
+              <span className="leading-relaxed">
+                وضع الصيانة مفعّل حالياً: يظهر للعملاء في البوت والمتجر أن الخدمة في صيانة وستعود بأقرب وقت، مع إيقاف الطلبات الجديدة مؤقتاً.
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={togglingMaintenance}
+              onClick={() => void handleToggleMaintenance()}
+              className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-500/50 bg-emerald-500/15 px-3 py-1.5 text-xs font-bold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-60"
+            >
+              <span>تشغيل البوت الآن</span>
+            </button>
+          </div>
+        )}
+
+        {/* Active Tab Workspace with Skeleton Placeholder & Smooth Transition */}
+        {showSkeleton ? (
+          <DashboardSkeleton variant={getTabSkeletonVariant(tab)} />
+        ) : (
+          <div key={tab} className="page-transition space-y-5">
         {/* TAB: OVERVIEW & ANALYTICS */}
         {tab === 'overview' && (
           <div className="space-y-5">
@@ -515,7 +752,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
               </div>
               <button
                 type="button"
-                onClick={() => setTab('financial_ledger')}
+                onClick={() => selectTab('financial_ledger')}
                 className="rounded-2xl border border-slate-800 bg-slate-900 p-4 text-right transition hover:border-sky-500/50"
               >
                 <div className="text-xs text-slate-400">الإيداعات المقبولة</div>
@@ -542,7 +779,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
               <button
                 type="button"
-                onClick={() => setTab('catalog_explorer')}
+                onClick={() => selectTab('catalog_explorer')}
                 className="flex items-start justify-between gap-3 rounded-2xl border border-sky-500/40 bg-slate-900 p-4 text-right hover:border-sky-400 transition"
               >
                 <div className="space-y-1">
@@ -556,7 +793,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
 
               <button
                 type="button"
-                onClick={() => setTab('wizard')}
+                onClick={() => selectTab('wizard')}
                 className="flex items-start justify-between gap-3 rounded-2xl border border-amber-500/35 bg-slate-900 p-4 text-right hover:border-amber-400 transition"
               >
                 <div className="space-y-1">
@@ -570,7 +807,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
 
               <button
                 type="button"
-                onClick={() => setTab('commands')}
+                onClick={() => selectTab('commands')}
                 className="flex items-start justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900 p-4 text-right hover:border-sky-500/40 transition"
               >
                 <div className="space-y-1">
@@ -584,7 +821,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
 
               <button
                 type="button"
-                onClick={() => setTab('default_buttons')}
+                onClick={() => selectTab('default_buttons')}
                 className="flex items-start justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900 p-4 text-right hover:border-emerald-500/40 transition"
               >
                 <div className="space-y-1">
@@ -686,7 +923,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
             publicChannelId={overview.publicChannelId}
             onRefresh={syncAll}
             onNotify={onNotify}
-            onOpenChannelTemplate={() => setTab('channel_template')}
+            onOpenChannelTemplate={() => selectTab('channel_template')}
             onCheckSmmOrder={async (orderId) => {
               try {
                 const res = await api.checkSmmOrderStatus(orderId);
@@ -735,6 +972,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
             initialView="ledger"
             transactions={overview.walletTransactions ?? []}
             deposits={overview.deposits}
+            users={overview.users}
             onRefresh={syncAll}
             onNotify={onNotify}
             onApproveDeposit={async (depositId) => {
@@ -746,13 +984,17 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                 onNotify(err instanceof Error ? err.message : 'فشل القبول.', 'error');
               }
             }}
-            onRejectDeposit={async (depositId) => {
+            onRejectDeposit={async (depositId, reason) => {
               try {
-                await api.rejectDeposit(depositId);
+                await api.rejectDeposit(depositId, reason);
                 await syncAll();
-                onNotify(`تم رفض طلب الشحن #${depositId}.`, 'warning', {
-                  title: 'تم رفض الطلب',
-                });
+                onNotify(
+                  reason
+                    ? `تم رفض طلب الشحن #${depositId} (${reason}).`
+                    : `تم رفض طلب الشحن #${depositId}.`,
+                  'warning',
+                  { title: 'تم رفض الطلب' }
+                );
               } catch (err) {
                 onNotify(err instanceof Error ? err.message : 'فشل الرفض.', 'error');
               }
@@ -767,6 +1009,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
             initialView="deposits"
             transactions={overview.walletTransactions ?? []}
             deposits={overview.deposits}
+            users={overview.users}
             onRefresh={syncAll}
             onNotify={onNotify}
             onApproveDeposit={async (depositId) => {
@@ -778,13 +1021,17 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                 onNotify(err instanceof Error ? err.message : 'فشل القبول.', 'error');
               }
             }}
-            onRejectDeposit={async (depositId) => {
+            onRejectDeposit={async (depositId, reason) => {
               try {
-                await api.rejectDeposit(depositId);
+                await api.rejectDeposit(depositId, reason);
                 await syncAll();
-                onNotify(`تم رفض طلب الشحن #${depositId}.`, 'warning', {
-                  title: 'تم رفض الطلب',
-                });
+                onNotify(
+                  reason
+                    ? `تم رفض طلب الشحن #${depositId} (${reason}).`
+                    : `تم رفض طلب الشحن #${depositId}.`,
+                  'warning',
+                  { title: 'تم رفض الطلب' }
+                );
               } catch (err) {
                 onNotify(err instanceof Error ? err.message : 'فشل الرفض.', 'error');
               }
@@ -1800,6 +2047,11 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
                     { token: '{currency}', label: 'العملة' },
                   ],
                 },
+                {
+                  key: 'maintenance_text',
+                  label: 'رسالة وضع الصيانة للعملاء',
+                  tokens: [],
+                },
               ].map((field) => (
                 <div key={field.key} className="space-y-1.5">
                   <label className="block text-xs font-semibold text-slate-300">
@@ -2006,7 +2258,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
               </div>
               <button
                 type="button"
-                onClick={() => setTab('channel_template')}
+                onClick={() => selectTab('channel_template')}
                 className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl bg-amber-400 px-4 py-2 text-xs font-extrabold text-slate-950 hover:bg-amber-300"
               >
                 <Radio className="h-3.5 w-3.5" />
@@ -2154,7 +2406,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
             onSyncComplete={syncAll}
             onOpenLogs={(providerId) => {
               setLogsInitialProvider(providerId || 'all');
-              setTab('provider_logs');
+              selectTab('provider_logs');
             }}
             onNotify={onNotify}
           />
@@ -2174,6 +2426,8 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
 
         {/* TAB: BACKUP */}
         {tab === 'backup' && <BackupManagerSection onRefreshParent={syncAll} onNotify={onNotify} />}
+          </div>
+        )}
       </div>
 
       <ConfirmModal

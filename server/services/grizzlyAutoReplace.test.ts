@@ -14,11 +14,19 @@ import {
 } from './grizzlyAutoReplace.ts';
 import {
   cancelHeroSmsOrder,
+  MAX_STACKED_DEFERRED_CANCELS_PER_ORDER,
+  registerDeferredCancelAlertHandler,
   replaceHeroSmsOrderNumber,
   runAutoReplaceWatchdogSweep,
   runDeferredCancelBackgroundWorker,
+  STACKED_LIMIT_WAIT_SECONDS,
 } from './smsOrderActions.ts';
 import { smsClient } from './smsService.ts';
+import {
+  cancelProviderSmsActivation,
+  checkProviderSmsCode,
+  executeProviderSmsOrder,
+} from './providerOrderRouter.ts';
 
 test('normalizeReplacementPolicy clamps timeoutSec and maxFreeReplacements safely', () => {
   const clampedLow = normalizeReplacementPolicy({
@@ -185,6 +193,9 @@ test('GrizzlySMS zero-fee replacement cancels via status=8 first, skips duplicat
       if (action === 'setStatus' && status === '8') {
         return new Response('ACCESS_CANCEL', { status: 200 });
       }
+      if (action === 'getNumberV2') {
+        return new Response('BAD_ACTION', { status: 200 });
+      }
       if (action === 'getNumber') {
         getNumberCalls += 1;
         if (getNumberCalls === 1) {
@@ -210,8 +221,10 @@ test('GrizzlySMS zero-fee replacement cancels via status=8 first, skips duplicat
     assert.deepEqual(calls, [
       'getStatus:GRZ100:',
       'setStatus:GRZ100:8',
+      'getNumberV2::',
       'getNumber::',
       'setStatus:GRZ101:8',
+      'getNumberV2::',
       'getNumber::',
     ]);
     assert.deepEqual(db.getOrderById(order.id)?.replaced_phones, ['+966500001111']);
@@ -256,7 +269,7 @@ test('GrizzlySMS strict mode (instantSwapWithBackgroundCancel=false) queues EARL
       const action = url.searchParams.get('action') ?? '';
       if (action === 'getStatus') return new Response('STATUS_WAIT_CODE', { status: 200 });
       if (action === 'setStatus') return new Response('EARLY_CANCEL_DENIED', { status: 200 });
-      if (action === 'getNumber') {
+      if (action === 'getNumber' || action === 'getNumberV2') {
         getNumberCalledDuringEarlyCancel = true;
         return new Response('ACCESS_NUMBER:GRZ999:966500000000', { status: 200 });
       }
@@ -281,6 +294,7 @@ test('GrizzlySMS strict mode (instantSwapWithBackgroundCancel=false) queues EARL
       const action = url.searchParams.get('action') ?? '';
       if (action === 'getStatus') return new Response('STATUS_WAIT_CODE', { status: 200 });
       if (action === 'setStatus') return new Response('ACCESS_CANCEL', { status: 200 });
+      if (action === 'getNumberV2') return new Response('BAD_ACTION', { status: 200 });
       if (action === 'getNumber') return new Response('ACCESS_NUMBER:GRZ201:966507777777', { status: 200 });
       return new Response('ERR', { status: 400 });
     };
@@ -366,6 +380,18 @@ test('Instant Swap + Background Auto-Cancel immediately books a new number at $0
       const action = url.searchParams.get('action') ?? '';
       if (action === 'getStatus') return new Response('STATUS_WAIT_CODE', { status: 200 });
       if (action === 'setStatus') return new Response('EARLY_CANCEL_DENIED', { status: 200 });
+      if (action === 'getNumberV2') {
+        return new Response(
+          JSON.stringify({
+            activationId: 'GRZ301',
+            phoneNumber: '966508889999',
+            activationCost: '0.42',
+            activationEndTime: '2026-12-23T00:00:00.000Z',
+            canGetAnotherSms: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
       if (action === 'getNumber') {
         return new Response('ACCESS_NUMBER:GRZ301:966508889999', { status: 200 });
       }
@@ -670,4 +696,757 @@ test('Unlimited number swaps (> 6 consecutive replacements) work at $0 extra fee
     else process.env.HERO_SMS_API_KEY = prevHeroKey;
     updateSmsReplacementPolicy(DEFAULT_SMS_REPLACEMENT_POLICY);
   }
+});
+
+test('Step 2: allows up to 5 stacked background-pending numbers then enforces 2-minute wait until cleared, and triggers admin alert on failed deferred cancel', async () => {
+  const prevPoolKey = process.env.SMSPOOL_API_KEY;
+  process.env.SMSPOOL_API_KEY = 'test-smspool-cap-key';
+  updateSmsReplacementPolicy({
+    ...DEFAULT_SMS_REPLACEMENT_POLICY,
+    instantSwapWithBackgroundCancel: true,
+    unlimitedReplacements: true,
+    avoidDuplicateNumbers: true,
+  });
+
+  try {
+    assert.equal(MAX_STACKED_DEFERRED_CANCELS_PER_ORDER, 5);
+    assert.equal(STACKED_LIMIT_WAIT_SECONDS, 120);
+
+    const userId = 500100200;
+    db.updateBalance(userId, 20);
+    const order = db.createOrder({
+      userId,
+      serviceId: 0,
+      serviceNameOverride: 'WhatsApp USA (SMSPool)',
+      apiTypeOverride: 'sms',
+      targetLink: '+12025550000',
+      quantity: 1,
+      cost: 1.5,
+      activationId: 'SP_CAP_0',
+      phoneNumber: '+12025550000',
+      smsServiceCode: '991',
+      smsCountryId: '1',
+      providerId: 'smspool',
+      providerName: 'SMSPool',
+    });
+    assert.ok(order);
+
+    let buyIndex = 0;
+    const earlySwapFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('/sms/check')) {
+        return new Response(JSON.stringify({ status: 1 }), { status: 200 });
+      }
+      if (url.includes('/sms/cancel')) {
+        return new Response(
+          JSON.stringify({
+            success: 0,
+            message: 'Your order cannot be cancelled yet, please try again later.',
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/purchase/sms')) {
+        buyIndex += 1;
+        return new Response(
+          JSON.stringify({
+            success: 1,
+            order_id: `SP_CAP_${buyIndex}`,
+            phonenumber: `1305555010${buyIndex}`,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('ERR', { status: 400 });
+    };
+
+    // Swaps 1..5 succeed immediately & stack 5 background deferred-cancel jobs
+    for (let i = 1; i <= 5; i++) {
+      const res = await replaceHeroSmsOrderNumber(order.id, {
+        reason: 'banned',
+        queueIfEarlyCancel: false,
+        requestingUserId: userId,
+        fetchImpl: earlySwapFetch,
+      });
+      assert.equal(res.status, 'replaced', `Swap #${i} should succeed within 5 stacked limit`);
+      assert.equal(res.backgroundCancelQueued, true);
+      assert.equal(res.pendingBackgroundCount, i);
+      assert.equal(db.countPendingDeferredCancelsForOrder(order.id), i);
+    }
+
+    // Attempt #6 while 5 stacked numbers are still pending -> MUST NOT book a 6th number, MUST enforce 2-min wait!
+    const buysBeforeCap = buyIndex;
+    const cappedRes = await replaceHeroSmsOrderNumber(order.id, {
+      reason: 'banned',
+      queueIfEarlyCancel: false,
+      requestingUserId: userId,
+      fetchImpl: earlySwapFetch,
+    });
+    assert.equal(cappedRes.status, 'cancel_failed');
+    assert.equal(cappedRes.stackedLimitReached, true);
+    assert.equal(cappedRes.pendingBackgroundCount, 5);
+    assert.equal(cappedRes.maxStackedSwaps, 5);
+    assert.equal(cappedRes.retryAfterSeconds, 120);
+    assert.match(String(cappedRes.error), /دقيقتين/);
+    assert.equal(buyIndex, buysBeforeCap, 'Must NOT purchase a 6th number while 5 are stacked');
+
+    // After 130s, background worker cancels all 5 stacked SMSPool numbers cleanly -> stack drops to 0
+    const cancelledOldIds: string[] = [];
+    const bgReleaseFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('/sms/cancel')) {
+        const params = new URLSearchParams(String(init?.body ?? ''));
+        cancelledOldIds.push(params.get('orderid') ?? '');
+        return new Response(JSON.stringify({ success: 1 }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ status: 1 }), { status: 200 });
+    };
+
+    const bgSweep = await runDeferredCancelBackgroundWorker({
+      nowMs: Date.now() + 130_000,
+      fetchImpl: bgReleaseFetch,
+    });
+    assert.ok(bgSweep.cancelled >= 5);
+    assert.equal(db.countPendingDeferredCancelsForOrder(order.id), 0);
+    for (let i = 0; i < 5; i++) {
+      assert.equal(cancelledOldIds.includes(`SP_CAP_${i}`), true);
+    }
+
+    // Now customer can swap again cleanly
+    const postWaitRes = await replaceHeroSmsOrderNumber(order.id, {
+      reason: 'banned',
+      queueIfEarlyCancel: false,
+      requestingUserId: userId,
+      fetchImpl: earlySwapFetch,
+    });
+    assert.equal(postWaitRes.status, 'replaced');
+
+    // Drain any pending jobs before testing failed-job admin alert
+    await runDeferredCancelBackgroundWorker({
+      nowMs: Date.now() + 130_000,
+      fetchImpl: bgReleaseFetch,
+    });
+
+    // Test admin alert callback on failed deferred cancel after max attempts
+    const failJob = db.enqueueDeferredCancel({
+      orderId: order.id,
+      userId,
+      providerId: 'smspool',
+      providerName: 'SMSPool',
+      activationId: 'SP_FAIL_JOB_99',
+      phoneNumber: '+13055559999',
+      reason: 'banned',
+      unlockAfterSec: 1,
+      maxAttempts: 5,
+    });
+    db.updateDeferredCancel(failJob.id, { attempts: 4 });
+
+    const alerts: Array<{ id: number; kind: string }> = [];
+    const failSweep = await runDeferredCancelBackgroundWorker({
+      nowMs: Date.now() + 5_000,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ success: 0, message: 'Hard cancel failure' }), {
+          status: 200,
+        }),
+      onJobAlert: (job, kind) => {
+        alerts.push({ id: job.id, kind });
+      },
+    });
+    assert.equal(failSweep.failed, 1);
+    assert.deepEqual(alerts, [{ id: failJob.id, kind: 'failed' }]);
+  } finally {
+    updateSmsReplacementPolicy(DEFAULT_SMS_REPLACEMENT_POLICY);
+    if (prevPoolKey === undefined) delete process.env.SMSPOOL_API_KEY;
+    else process.env.SMSPOOL_API_KEY = prevPoolKey;
+  }
+});
+
+test('Step 3: cancelHeroSmsOrder guards non-SMS orders, returns exact persisted balance, uses 2s retryAfterSeconds on transient errors, and triggers global alert handler', async () => {
+  const prevGrizzlyKey = process.env.GRIZZLY_SMS_API_KEY;
+  process.env.GRIZZLY_SMS_API_KEY = 'test-grizzly-step3-key';
+
+  const capturedAlerts: Array<{ id: number; kind: string }> = [];
+  registerDeferredCancelAlertHandler((job, kind) => {
+    capturedAlerts.push({ id: job.id, kind });
+  });
+
+  try {
+    const userId = 500100200;
+    db.updateBalance(userId, 25);
+
+    // 1. Non-SMS (SMM) order MUST be rejected by cancelHeroSmsOrder
+    const smmOrder = db.createOrder({
+      userId,
+      serviceId: 0,
+      serviceNameOverride: 'Instagram Followers (SMM)',
+      apiTypeOverride: 'smm',
+      targetLink: 'https://instagram.com/example',
+      quantity: 100,
+      cost: 1.0,
+      providerId: 'jap',
+      providerName: 'JAP',
+    });
+    assert.ok(smmOrder);
+    const smmCancelRes = await cancelHeroSmsOrder(smmOrder.id, {
+      requestingUserId: userId,
+    });
+    assert.equal(smmCancelRes.status, 'error');
+    assert.equal(db.getOrderById(smmOrder.id)?.status, 'processing');
+
+    // 2. Transient provider cancel error -> instant refund matches persisted balance & retryAfterSeconds is 2 (not 120)
+    const balanceBeforeSms = db.getUser(userId)!.balance;
+    const smsOrder = db.createOrder({
+      userId,
+      serviceId: 0,
+      serviceNameOverride: 'WhatsApp USA (GrizzlySMS)',
+      apiTypeOverride: 'sms',
+      targetLink: '+12025557777',
+      quantity: 1,
+      cost: 2.5,
+      activationId: 'GRZ_STEP3_NET',
+      phoneNumber: '+12025557777',
+      smsServiceCode: 'wa',
+      smsCountryId: '187',
+      providerId: 'grizzlysms',
+      providerName: 'GrizzlySMS',
+    });
+    assert.ok(smsOrder);
+
+    const netErrRes = await cancelHeroSmsOrder(smsOrder.id, {
+      requestingUserId: userId,
+      fetchImpl: async (input) => {
+        const url = new URL(String(input));
+        if (url.searchParams.get('action') === 'getStatus') {
+          return new Response('STATUS_WAIT_CODE', { status: 200 });
+        }
+        throw new Error('ECONNRESET');
+      },
+    });
+    assert.equal(netErrRes.status, 'cancelled');
+    assert.equal(netErrRes.refundedAmount, 2.5);
+    assert.equal(netErrRes.newBalance, balanceBeforeSms);
+    assert.equal(db.getUser(userId)!.balance, balanceBeforeSms);
+    assert.equal(netErrRes.providerCancelQueued, true);
+    assert.equal(netErrRes.retryAfterSeconds, 2);
+
+    // Confirm refund ledger entry was persisted cleanly
+    const refundTx = db
+      .getWalletTransactions(userId)
+      .find((t) => t.type === 'order_refund' && t.reference_id === smsOrder.id);
+    assert.ok(refundTx, 'order_refund wallet transaction must be recorded');
+    assert.equal(refundTx.amount, 2.5);
+
+    // 3. Double-cancel MUST NOT double-refund
+    const secondCancel = await cancelHeroSmsOrder(smsOrder.id, { requestingUserId: userId });
+    assert.equal(secondCancel.status, 'error');
+    assert.equal(db.getUser(userId)!.balance, balanceBeforeSms);
+
+    // 4. Clean up queued job with global alert handler test
+    const jobId = netErrRes.deferredCancelJobId!;
+    db.updateDeferredCancel(jobId, { attempts: 24, max_attempts: 25 } as never);
+    const sweepRes = await runDeferredCancelBackgroundWorker({
+      nowMs: Date.now() + 5_000,
+      fetchImpl: async () => new Response('BAD_STATUS', { status: 200 }),
+    });
+    assert.equal(sweepRes.failed, 1);
+    assert.ok(capturedAlerts.some((a) => a.id === jobId && a.kind === 'failed'));
+  } finally {
+    registerDeferredCancelAlertHandler(null);
+    if (prevGrizzlyKey === undefined) delete process.env.GRIZZLY_SMS_API_KEY;
+    else process.env.GRIZZLY_SMS_API_KEY = prevGrizzlyKey;
+  }
+});
+
+test('Hero-SMS replaceHeroSmsOrderNumber uses native API v1 /replace first and falls back to status=8 + getNumber if v1 fails', async () => {
+  const prevHeroKey = process.env.HERO_SMS_API_KEY;
+  process.env.HERO_SMS_API_KEY = 'test-hero-e2e-v1-key';
+
+  try {
+    const userId = 500100200;
+    db.updateBalance(userId, 20);
+    const order = db.createOrder({
+      userId,
+      serviceId: 0,
+      serviceNameOverride: 'WhatsApp USA (Hero-SMS)',
+      apiTypeOverride: 'sms',
+      targetLink: '+12025551100',
+      quantity: 1,
+      cost: 1.5,
+      activationId: 'HERO_V1_100',
+      phoneNumber: '+12025551100',
+      smsServiceCode: 'wa',
+      smsCountryId: '187',
+      providerId: 'herosms',
+      providerName: 'Hero-SMS',
+    });
+    assert.ok(order);
+    const balanceBeforeSwap = db.getUser(userId)!.balance;
+
+    // 1. Native v1 replace succeeds immediately without calling legacy setStatus(8) or getNumber
+    const v1Calls: string[] = [];
+    const nativeSuccessFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      v1Calls.push(`${init?.method ?? 'GET'} ${url}`);
+      if (url.includes('action=getStatus')) {
+        return new Response('STATUS_WAIT_CODE', { status: 200 });
+      }
+      if (url.includes('/api/v1/activations/HERO_V1_100/replace')) {
+        const auth = new Headers(init?.headers).get('Authorization');
+        assert.equal(auth, 'ApiKey test-hero-e2e-v1-key');
+        return new Response(JSON.stringify({ id: 'HERO_V1_200', phone: '+13055552200' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('UNEXPECTED', { status: 500 });
+    };
+
+    const res1 = await replaceHeroSmsOrderNumber(order.id, {
+      reason: 'banned',
+      requestingUserId: userId,
+      fetchImpl: nativeSuccessFetch,
+    });
+    assert.equal(res1.status, 'replaced');
+    assert.equal(res1.usedNativeReplace, true);
+    assert.equal(res1.backgroundCancelQueued, false);
+    assert.equal(res1.newActivationId, 'HERO_V1_200');
+    assert.equal(res1.newPhone, '+13055552200');
+    assert.equal(db.getUser(userId)!.balance, balanceBeforeSwap);
+    assert.equal(v1Calls.some((c) => c.includes('action=setStatus')), false);
+
+    // 2. When native v1 returns 404/error -> automatically falls back to status=8 + getNumber
+    const fallbackCalls: string[] = [];
+    const fallbackFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      fallbackCalls.push(url);
+      if (url.includes('action=getStatus')) {
+        return new Response('STATUS_WAIT_CODE', { status: 200 });
+      }
+      if (url.includes('/api/v1/activations/HERO_V1_200/replace')) {
+        return new Response(JSON.stringify({ error: 'Not supported' }), { status: 404 });
+      }
+      if (url.includes('action=setStatus') && url.includes('status=8')) {
+        return new Response('ACCESS_CANCEL', { status: 200 });
+      }
+      if (url.includes('action=getNumber')) {
+        return new Response('ACCESS_NUMBER:HERO_LEG_300:13055553300', { status: 200 });
+      }
+      return new Response('ERR', { status: 400 });
+    };
+
+    const res2 = await replaceHeroSmsOrderNumber(order.id, {
+      reason: 'no_code',
+      requestingUserId: userId,
+      fetchImpl: fallbackFetch,
+    });
+    assert.equal(res2.status, 'replaced');
+    assert.equal(res2.usedNativeReplace, undefined);
+    assert.equal(res2.newActivationId, 'HERO_LEG_300');
+    assert.equal(res2.newPhone, '+13055553300');
+    assert.equal(db.getUser(userId)!.balance, balanceBeforeSwap);
+    assert.ok(fallbackCalls.some((u) => u.includes('/api/v1/activations/HERO_V1_200/replace')));
+    assert.ok(fallbackCalls.some((u) => u.includes('action=setStatus')));
+    assert.ok(fallbackCalls.some((u) => u.includes('action=getNumber')));
+  } finally {
+    if (prevHeroKey === undefined) delete process.env.HERO_SMS_API_KEY;
+    else process.env.HERO_SMS_API_KEY = prevHeroKey;
+  }
+});
+
+test('GrizzlySMS getNumber omits verification=false, forwards maxPrice/phoneException, and checks HTTP status', async () => {
+  const prevKey = process.env.GRIZZLY_SMS_API_KEY;
+  process.env.GRIZZLY_SMS_API_KEY = 'test-grizzly-params-key';
+  try {
+    let seenUrl = '';
+    const okRes = await executeProviderSmsOrder(
+      'grizzlysms',
+      {
+        serviceCode: 'wa',
+        countryId: '187',
+        maxPrice: 1.75,
+        phoneException: '1202,1305',
+      },
+      async (input) => {
+        seenUrl = String(input);
+        return new Response('ACCESS_NUMBER:GRZ_P_1:14155550199', { status: 200 });
+      }
+    );
+    assert.equal(okRes.ok, true);
+    const parsed = new URL(seenUrl);
+    assert.equal(parsed.searchParams.get('verification'), null);
+    assert.equal(parsed.searchParams.get('maxPrice'), '1.75');
+    assert.equal(parsed.searchParams.get('phoneException'), '1202,1305');
+
+    const httpErrRes = await executeProviderSmsOrder(
+      'grizzlysms',
+      { serviceCode: 'wa', countryId: '187' },
+      async () => new Response('Bad Gateway', { status: 502 })
+    );
+    assert.equal(httpErrRes.ok, false);
+    assert.ok(httpErrRes.error?.includes('502'));
+  } finally {
+    if (prevKey === undefined) delete process.env.GRIZZLY_SMS_API_KEY;
+    else process.env.GRIZZLY_SMS_API_KEY = prevKey;
+  }
+});
+
+test('GrizzlySMS checkProviderSmsCode and cancelProviderSmsActivation parse statuses strictly', async () => {
+  const prevKey = process.env.GRIZZLY_SMS_API_KEY;
+  process.env.GRIZZLY_SMS_API_KEY = 'test-grizzly-strict-key';
+  try {
+    const waitRes = await checkProviderSmsCode(
+      'grizzlysms',
+      'GRZ_W_1',
+      async () => new Response('STATUS_WAIT_RETRY:123', { status: 200 })
+    );
+    assert.equal(waitRes.status, 'waiting');
+
+    const badKeyRes = await checkProviderSmsCode(
+      'grizzlysms',
+      'GRZ_W_2',
+      async () => new Response('BAD_KEY', { status: 200 })
+    );
+    assert.equal(badKeyRes.status, 'error');
+
+    const http503Res = await checkProviderSmsCode(
+      'grizzlysms',
+      'GRZ_W_3',
+      async () => new Response('Service Unavailable', { status: 503 })
+    );
+    assert.equal(http503Res.status, 'error');
+
+    const falseAccessCancel = await cancelProviderSmsActivation('grizzlysms', 'GRZ_C_1', {
+      reason: 'manual',
+      fetchImpl: async () => new Response('ACCESS_DENIED', { status: 200 }),
+    });
+    assert.equal(falseAccessCancel.ok, false);
+
+    const badStatusCancel = await cancelProviderSmsActivation('grizzlysms', 'GRZ_C_2', {
+      reason: 'manual',
+      fetchImpl: async () => new Response('BAD_STATUS', { status: 200 }),
+    });
+    assert.equal(badStatusCancel.ok, false);
+    assert.equal(badStatusCancel.badStatus, true);
+  } finally {
+    if (prevKey === undefined) delete process.env.GRIZZLY_SMS_API_KEY;
+    else process.env.GRIZZLY_SMS_API_KEY = prevKey;
+  }
+});
+
+test('GrizzlySMS BAD_STATUS triggers OTP recheck and STATUS_CANCEL auto-refunds in watchdog', async () => {
+  const prevKey = process.env.GRIZZLY_SMS_API_KEY;
+  process.env.GRIZZLY_SMS_API_KEY = 'test-grizzly-recheck-key';
+  try {
+    const userId = 500100200;
+    db.updateBalance(userId, 20);
+    const startBal = db.getUser(userId)!.balance;
+
+    // 1. Replace hits BAD_STATUS -> re-checks getStatus -> delivers arrived OTP instead of blacklisting/swapping
+    const uniquePhone = '19175558811';
+    const order1 = db.createOrder({
+      userId,
+      serviceId: 0,
+      serviceNameOverride: 'Telegram USA (GrizzlySMS)',
+      apiTypeOverride: 'sms',
+      targetLink: `+${uniquePhone}`,
+      quantity: 1,
+      cost: 1.5,
+      activationId: 'GRZ_BADST_1',
+      phoneNumber: `+${uniquePhone}`,
+      smsServiceCode: 'tg',
+      smsCountryId: '187',
+      providerId: 'grizzlysms',
+      providerName: 'GrizzlySMS',
+    });
+    assert.ok(order1);
+
+    let getStatusCalls = 0;
+    const badStatusSwap = await replaceHeroSmsOrderNumber(order1.id, {
+      reason: 'banned',
+      requestingUserId: userId,
+      fetchImpl: async (input) => {
+        const url = new URL(String(input));
+        if (url.searchParams.get('action') === 'getStatus') {
+          getStatusCalls += 1;
+          return new Response(getStatusCalls === 1 ? 'STATUS_WAIT_CODE' : 'STATUS_OK:778899', {
+            status: 200,
+          });
+        }
+        if (url.searchParams.get('action') === 'setStatus' && url.searchParams.get('status') === '8') {
+          return new Response('BAD_STATUS', { status: 200 });
+        }
+        return new Response('ACCESS_ACTIVATION', { status: 200 });
+      },
+    });
+    assert.equal(badStatusSwap.status, 'code_already_arrived');
+    assert.equal(badStatusSwap.code, '778899');
+    assert.equal(db.getOrderById(order1.id)!.status, 'completed');
+    assert.equal(db.getOrderById(order1.id)!.replace_count ?? 0, 0);
+
+    // 2. Watchdog receives STATUS_CANCEL -> cancels and refunds order automatically
+    const balBeforeOrder2 = db.getUser(userId)!.balance;
+    const order2 = db.createOrder({
+      userId,
+      serviceId: 0,
+      serviceNameOverride: 'WhatsApp USA (GrizzlySMS)',
+      apiTypeOverride: 'sms',
+      targetLink: '+19175558822',
+      quantity: 1,
+      cost: 2.0,
+      activationId: 'GRZ_EXPIRED_2',
+      phoneNumber: '+19175558822',
+      smsServiceCode: 'wa',
+      smsCountryId: '187',
+      providerId: 'grizzlysms',
+      providerName: 'GrizzlySMS',
+    });
+    assert.ok(order2);
+
+    const events = await runAutoReplaceWatchdogSweep(undefined, {
+      checkLiveOtpNow: true,
+      fetchImpl: async (input) => {
+        const url = new URL(String(input));
+        if (url.searchParams.get('id') === 'GRZ_EXPIRED_2') {
+          return new Response('STATUS_CANCEL', { status: 200 });
+        }
+        return new Response('STATUS_WAIT_CODE', { status: 200 });
+      },
+    });
+    const cancelEv = events.find((e) => e.type === 'cancelled_and_refunded' && e.order.id === order2.id);
+    assert.ok(cancelEv, 'watchdog must emit cancelled_and_refunded on STATUS_CANCEL');
+    assert.equal(cancelEv.refundedAmount, 2.0);
+    assert.equal(db.getOrderById(order2.id)!.status, 'cancelled');
+    assert.equal(db.getUser(userId)!.balance, balBeforeOrder2);
+    assert.ok(startBal >= balBeforeOrder2);
+
+    // 3. Duplicate-buy early-cancel job is attributed to ownerOrderId
+    const ownerOrderId = 987654;
+    let dupBuyCount = 0;
+    const dupRes = await executeProviderSmsOrder(
+      'grizzlysms',
+      {
+        serviceCode: 'wa',
+        countryId: '187',
+        avoidPhones: new Set(['19175559999']),
+        maxDuplicateRetries: 2,
+        ownerOrderId,
+      },
+      async (input) => {
+        const url = new URL(String(input));
+        if (url.searchParams.get('action') === 'getNumberV2') {
+          return new Response('BAD_ACTION', { status: 200 });
+        }
+        if (url.searchParams.get('action') === 'getNumber') {
+          dupBuyCount += 1;
+          return new Response(
+            dupBuyCount === 1
+              ? 'ACCESS_NUMBER:GRZ_DUP_1:19175559999'
+              : 'ACCESS_NUMBER:GRZ_DUP_2:19175559988',
+            { status: 200 }
+          );
+        }
+        return new Response('EARLY_CANCEL_DENIED', { status: 200 });
+      }
+    );
+    assert.equal(dupRes.ok, true);
+    assert.equal(dupRes.activationId, 'GRZ_DUP_2');
+    assert.equal(db.countPendingDeferredCancelsForOrder(ownerOrderId), 1);
+  } finally {
+    if (prevKey === undefined) delete process.env.GRIZZLY_SMS_API_KEY;
+    else process.env.GRIZZLY_SMS_API_KEY = prevKey;
+  }
+});
+
+test('GrizzlySMS getNumberV2 parses metadata JSON and safely falls back only on BAD_ACTION/404', async () => {
+  const prevKey = process.env.GRIZZLY_SMS_API_KEY;
+  process.env.GRIZZLY_SMS_API_KEY = 'test-grizzly-v2-key';
+  try {
+    // 1. Happy path JSON response from getNumberV2
+    const v2Calls: string[] = [];
+    const v2Res = await executeProviderSmsOrder(
+      'grizzlysms',
+      { serviceCode: 'wa', countryId: '187' },
+      async (input) => {
+        const url = new URL(String(input));
+        v2Calls.push(url.searchParams.get('action') ?? '');
+        return new Response(
+          JSON.stringify({
+            activationId: 998877,
+            phoneNumber: '19175550123',
+            activationCost: 0.65,
+            activationEndTime: '2026-12-23T01:20:00Z',
+            canGetAnotherSms: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    );
+    assert.equal(v2Res.ok, true);
+    assert.equal(v2Res.activationId, '998877');
+    assert.equal(v2Res.phoneNumber, '19175550123');
+    assert.equal(v2Res.providerCost, 0.65);
+    assert.equal(v2Res.activationExpiresAt, '2026-12-23T01:20:00.000Z');
+    assert.equal(v2Res.canGetAnotherSms, true);
+    assert.deepEqual(v2Calls, ['getNumberV2']);
+
+    // 2. Fallback to getNumber when getNumberV2 returns HTTP 404
+    const fallback404Calls: string[] = [];
+    const fbRes = await executeProviderSmsOrder(
+      'grizzlysms',
+      { serviceCode: 'wa', countryId: '187' },
+      async (input) => {
+        const url = new URL(String(input));
+        const action = url.searchParams.get('action') ?? '';
+        fallback404Calls.push(action);
+        if (action === 'getNumberV2') {
+          return new Response('Not Found', { status: 404 });
+        }
+        return new Response('ACCESS_NUMBER:GRZ_FB_1:19175550456', { status: 200 });
+      }
+    );
+    assert.equal(fbRes.ok, true);
+    assert.equal(fbRes.activationId, 'GRZ_FB_1');
+    assert.deepEqual(fallback404Calls, ['getNumberV2', 'getNumber']);
+
+    // 3. NO_NUMBERS must NOT trigger fallback to getNumber (no double-buy)
+    const noNumCalls: string[] = [];
+    const noNumRes = await executeProviderSmsOrder(
+      'grizzlysms',
+      { serviceCode: 'wa', countryId: '187' },
+      async (input) => {
+        const url = new URL(String(input));
+        noNumCalls.push(url.searchParams.get('action') ?? '');
+        return new Response('NO_NUMBERS', { status: 200 });
+      }
+    );
+    assert.equal(noNumRes.ok, false);
+    assert.deepEqual(noNumCalls, ['getNumberV2']);
+
+    // 4. Timeout/network error must NOT trigger fallback to getNumber (no double-buy)
+    const timeoutCalls: string[] = [];
+    const timeoutRes = await executeProviderSmsOrder(
+      'grizzlysms',
+      { serviceCode: 'wa', countryId: '187' },
+      async (input) => {
+        const url = new URL(String(input));
+        timeoutCalls.push(url.searchParams.get('action') ?? '');
+        throw new Error('Request timed out');
+      }
+    );
+    assert.equal(timeoutRes.ok, false);
+    assert.deepEqual(timeoutCalls, ['getNumberV2']);
+  } finally {
+    if (prevKey === undefined) delete process.env.GRIZZLY_SMS_API_KEY;
+    else process.env.GRIZZLY_SMS_API_KEY = prevKey;
+  }
+});
+
+test('GrizzlySMS repeat rapid swap inside 120s lock skips setStatus(8) and stacks deferred cancel', async () => {
+  const prevKey = process.env.GRIZZLY_SMS_API_KEY;
+  process.env.GRIZZLY_SMS_API_KEY = 'test-grizzly-fast-swap';
+  updateSmsReplacementPolicy({
+    instantSwapWithBackgroundCancel: true,
+    autoReplaceEnabled: true,
+    maxFreeReplacements: 5,
+    avoidDuplicateNumbers: true,
+  });
+
+  try {
+    const userId = 500100200;
+    const order = db.createOrder({
+      userId,
+      serviceId: 0,
+      serviceNameOverride: 'WhatsApp USA (GrizzlySMS)',
+      apiTypeOverride: 'sms',
+      targetLink: '+19175557001',
+      quantity: 1,
+      cost: 1.5,
+      activationId: 'GRZ_FAST_1',
+      phoneNumber: '+19175557001',
+      smsServiceCode: 'wa',
+      smsCountryId: '187',
+      providerId: 'grizzlysms',
+      providerName: 'GrizzlySMS',
+    });
+    assert.ok(order);
+
+    // Seed 1 pending deferred cancel job (as if first swap already happened inside 120s window)
+    db.enqueueDeferredCancel({
+      orderId: order.id,
+      userId,
+      providerId: 'grizzlysms',
+      providerName: 'GrizzlySMS',
+      activationId: 'GRZ_FAST_0',
+      phoneNumber: '+19175557000',
+      reason: 'no_code',
+      unlockAfterSec: 120,
+    });
+
+    const calls: string[] = [];
+    const swapRes = await replaceHeroSmsOrderNumber(order.id, {
+      reason: 'no_code',
+      requestingUserId: userId,
+      fetchImpl: async (input) => {
+        const url = new URL(String(input));
+        const action = url.searchParams.get('action') ?? '';
+        calls.push(action);
+        if (action === 'getStatus') return new Response('STATUS_WAIT_CODE', { status: 200 });
+        if (action === 'getNumberV2') {
+          return new Response(
+            JSON.stringify({
+              activationId: 'GRZ_FAST_2',
+              phoneNumber: '19175557002',
+              activationCost: 0.55,
+              canGetAnotherSms: true,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response('SHOULD_NOT_BE_CALLED', { status: 500 });
+      },
+    });
+
+    assert.equal(swapRes.status, 'replaced');
+    assert.equal(swapRes.newActivationId, 'GRZ_FAST_2');
+    assert.equal(swapRes.backgroundCancelQueued, true);
+    assert.equal(calls.includes('setStatus'), false, 'fast repeat swap must skip doomed setStatus(8)');
+    assert.equal(db.countPendingDeferredCancelsForOrder(order.id), 2);
+    const updatedOrder = db.getOrderById(order.id)!;
+    assert.equal(updatedOrder.provider_cost, 0.55);
+    assert.equal(updatedOrder.can_get_another_sms, true);
+  } finally {
+    updateSmsReplacementPolicy(DEFAULT_SMS_REPLACEMENT_POLICY);
+    if (prevKey === undefined) delete process.env.GRIZZLY_SMS_API_KEY;
+    else process.env.GRIZZLY_SMS_API_KEY = prevKey;
+  }
+});
+
+test('db.rejectDeposit persists rejection_reason, reviewed_at, and wallet tx note; db.approveDeposit sets reviewed_at', () => {
+  const userId = 500100200;
+  const dep1 = db.createDeposit(
+    userId,
+    'Binance Pay',
+    10,
+    'TX-REJ-REASON-001',
+    'AgACAgIAAxkBAAIB'
+  );
+  const rejected = db.rejectDeposit(dep1.id, 'إيصال غير واضح');
+  assert.ok(rejected);
+  assert.equal(rejected.status, 'rejected');
+  assert.equal(rejected.rejection_reason, 'إيصال غير واضح');
+  assert.ok(rejected.reviewed_at);
+
+  const tx = db
+    .getWalletTransactions()
+    .find((t) => t.reference_type === 'deposit' && t.reference_id === dep1.id);
+  assert.ok(tx);
+  assert.equal(tx.status, 'rejected');
+  assert.ok((tx.note ?? '').includes('إيصال غير واضح'));
+
+  const dep2 = db.createDeposit(userId, 'USDT TRC20', 5, 'TX-APP-002', '');
+  const approved = db.approveDeposit(dep2.id);
+  assert.ok(approved);
+  assert.equal(approved.status, 'approved');
+  assert.equal(approved.rejection_reason ?? null, null);
+  assert.ok(approved.reviewed_at);
 });

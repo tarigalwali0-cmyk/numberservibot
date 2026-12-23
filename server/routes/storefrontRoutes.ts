@@ -23,15 +23,32 @@ import { calculateSmmTotalCost } from '../../src/utils/providerCatalog.ts';
 import { computeSmmTrackingSummary } from '../../shared/smmTracking.ts';
 import { normalizeCurrencyCode, parseLocalizedNumber, roundUsdPrecision } from '../../shared/currencies.ts';
 import {
+  checkMaintenanceForCaller,
   checkSmsActivationCodeUnified,
   finalizeOrderPurchaseResponse,
   generateSecureDemoTelegramId,
   parsePositiveInt,
   resolveBootstrapUser,
   resolveCustomerContext,
+  validateCleanText,
   validateSafeTargetLink,
   verifyOrderCallerAccess,
 } from './sharedHelpers.ts';
+
+const MAX_SEEN_WEBHOOK_UPDATES = 2000;
+const seenWebhookUpdateIds = new Set<number>();
+
+function recordWebhookUpdateId(updateId: number): boolean {
+  if (seenWebhookUpdateIds.has(updateId)) return false;
+  if (seenWebhookUpdateIds.size >= MAX_SEEN_WEBHOOK_UPDATES) {
+    const oldest = seenWebhookUpdateIds.values().next().value;
+    if (oldest !== undefined) {
+      seenWebhookUpdateIds.delete(oldest);
+    }
+  }
+  seenWebhookUpdateIds.add(updateId);
+  return true;
+}
 
 export function registerStorefrontRoutes(app: Express): void {
   // ---- Health ----
@@ -55,9 +72,14 @@ export function registerStorefrontRoutes(app: Express): void {
       'unknown';
     const secretConfigured = Boolean((process.env.TELEGRAM_WEBHOOK_SECRET ?? '').trim());
     const secretValid = verifyTelegramWebhookRequest(req);
+    const bodyObj =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : null;
+    const rawUpdateId = bodyObj?.update_id;
     const updateId =
-      req.body && typeof req.body === 'object' && typeof (req.body as any).update_id === 'number'
-        ? (req.body as any).update_id
+      typeof rawUpdateId === 'number' && Number.isSafeInteger(rawUpdateId) && rawUpdateId > 0
+        ? rawUpdateId
         : null;
 
     if (!secretValid) {
@@ -74,10 +96,31 @@ export function registerStorefrontRoutes(app: Express): void {
       res.status(403).json({ ok: false, error: 'Invalid Telegram webhook secret token.' });
       return;
     }
+
+    if (!bodyObj || (rawUpdateId !== undefined && updateId === null)) {
+      db.recordWebhookAudit({
+        ip: clientIp,
+        method: req.method,
+        path: req.path,
+        secretValid: true,
+        secretConfigured,
+        updateId: null,
+        statusCode: 400,
+        error: 'Invalid Telegram webhook payload.',
+      });
+      res.status(400).json({ ok: false, error: 'Invalid Telegram webhook payload.' });
+      return;
+    }
+
+    if (updateId !== null && !recordWebhookUpdateId(updateId)) {
+      res.json({ ok: true, deduplicated: true });
+      return;
+    }
+
     try {
-      if (req.body && typeof req.body === 'object') {
-        await telegramBot.handleUpdate(req.body);
-      }
+      await telegramBot.handleUpdate(
+        bodyObj as unknown as Parameters<typeof telegramBot.handleUpdate>[0]
+      );
       db.recordWebhookAudit({
         ip: clientIp,
         method: req.method,
@@ -89,8 +132,10 @@ export function registerStorefrontRoutes(app: Express): void {
       });
       res.json({ ok: true });
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      console.error('[TelegramWebhook] Failed processing update:', err);
+      const errMsg =
+        db.redactProviderSensitiveText(err instanceof Error ? err.message : String(err)) ??
+        'Failed updating Telegram webhook state';
+      console.error('[TelegramWebhook] Failed processing update:', errMsg);
       db.recordWebhookAudit({
         ip: clientIp,
         method: req.method,
@@ -154,25 +199,34 @@ export function registerStorefrontRoutes(app: Express): void {
       username?: string;
       referrerId?: number | string;
     };
-    const cleanName = String(firstName ?? '').trim();
-    if (!cleanName || cleanName.length > 64) {
-      res.status(400).json({ error: 'يرجى إدخال اسم المستخدم (من 1 إلى 64 حرفاً).' });
+    const nameCheck = validateCleanText(firstName, {
+      fieldLabel: 'اسم المستخدم',
+      minLength: 1,
+      maxLength: 64,
+    });
+    if (!nameCheck.ok) {
+      res.status(400).json({ error: nameCheck.error });
       return;
     }
 
-    const telegramId = generateSecureDemoTelegramId();
-    const cleanRefRaw =
-      referrerId !== undefined && referrerId !== ''
-        ? parsePositiveInt(String(referrerId).replace(/^ref_/, '').replace(/^PLUS-/, ''))
-        : null;
+    let cleanRefRaw: number | null = null;
+    if (referrerId !== undefined && referrerId !== null && String(referrerId).trim() !== '') {
+      const refStripped = String(referrerId).trim().replace(/^ref_/, '').replace(/^PLUS-/, '');
+      cleanRefRaw = parsePositiveInt(refStripped);
+      if (cleanRefRaw === null) {
+        res.status(400).json({ error: 'معرّف الإحالة غير صالح.' });
+        return;
+      }
+    }
 
+    const telegramId = generateSecureDemoTelegramId();
     const cleanUsername =
       String(username ?? '')
         .trim()
         .replace(/[^a-zA-Z0-9_]/g, '')
         .slice(0, 32) || `user_${telegramId}`;
 
-    const user = db.getOrCreateUser(telegramId, cleanUsername, cleanName, cleanRefRaw);
+    const user = db.getOrCreateUser(telegramId, cleanUsername, nameCheck.value, cleanRefRaw);
     res.status(201).json({ user });
   });
 
@@ -219,6 +273,11 @@ export function registerStorefrontRoutes(app: Express): void {
       });
       return;
     }
+    const maintenanceError = checkMaintenanceForCaller(caller);
+    if (maintenanceError) {
+      res.status(503).json({ error: maintenanceError, maintenanceMode: true });
+      return;
+    }
     const { user } = caller;
     if (user.is_banned) {
       res.status(403).json({ error: 'تم حظر هذا الحساب من تنفيذ الطلبات.' });
@@ -254,6 +313,9 @@ export function registerStorefrontRoutes(app: Express): void {
       let providerLive = false;
       let finalSmsCode = smsCode;
       let finalCountryId = countryCode;
+      let providerCost: number | null = null;
+      let activationExpiresAt: string | null = null;
+      let canGetAnotherSms: boolean | null = null;
 
       if (providerId === 'herosms' && smsClient.isConfigured()) {
         const liveRes = await smsClient.getNumberCleanDetailed(
@@ -273,6 +335,9 @@ export function registerStorefrontRoutes(app: Express): void {
         activationId = liveRes.data.id;
         phoneNumber = liveRes.data.phone;
         providerLive = true;
+        providerCost = liveRes.data.cost ?? null;
+        activationExpiresAt = liveRes.data.expiresAt ?? null;
+        canGetAnotherSms = liveRes.data.canGetAnotherSms ?? null;
       } else {
         const execRes = await executeProviderSmsOrder(providerId, {
           serviceCode: smsCode,
@@ -294,6 +359,9 @@ export function registerStorefrontRoutes(app: Express): void {
         providerLive = execRes.providerLive;
         finalSmsCode = execRes.smsServiceCode ?? smsCode;
         finalCountryId = execRes.smsCountryId ?? countryCode;
+        providerCost = execRes.providerCost ?? null;
+        activationExpiresAt = execRes.activationExpiresAt ?? null;
+        canGetAnotherSms = execRes.canGetAnotherSms ?? null;
       }
 
       const order = db.createOrder({
@@ -308,6 +376,9 @@ export function registerStorefrontRoutes(app: Express): void {
         smsCountryId: finalCountryId,
         providerId,
         providerName,
+        providerCost,
+        activationExpiresAt,
+        canGetAnotherSms,
       });
 
       if (!order) {
@@ -453,6 +524,12 @@ export function registerStorefrontRoutes(app: Express): void {
       return;
     }
     if (result.status === 'code_already_arrived') {
+      if (result.order && result.code) {
+        void telegramBot.notifyCustomerOrderStatusUpdate(result.order, {
+          code: result.code,
+          deduplicateKey: 'completed',
+        });
+      }
       res.json({
         status: 'code_already_arrived',
         code: result.code,
@@ -461,6 +538,13 @@ export function registerStorefrontRoutes(app: Express): void {
         newBalance: db.getUser(result.order?.user_id ?? existingOrder.user_id)?.balance ?? 0,
       });
       return;
+    }
+    if (result.order) {
+      void telegramBot.notifyCustomerOrderStatusUpdate(result.order, {
+        refundedAmount: result.refundedAmount ?? 0,
+        newBalance: result.newBalance ?? 0,
+        deduplicateKey: 'cancelled',
+      });
     }
     res.json({
       status: 'cancelled',
@@ -516,6 +600,9 @@ export function registerStorefrontRoutes(app: Express): void {
       res.status(409).json({
         status: result.status,
         earlyCancel: result.earlyCancel,
+        stackedLimitReached: result.stackedLimitReached,
+        pendingBackgroundCount: result.pendingBackgroundCount,
+        maxStackedSwaps: result.maxStackedSwaps,
         retryAfterSeconds: result.retryAfterSeconds,
         error: result.error || 'تعذر إلغاء الحجز القديم من الموقع حالياً.',
         order: result.order,
@@ -576,6 +663,19 @@ export function registerStorefrontRoutes(app: Express): void {
         mappedStatus: summary.mappedOrderStatus,
       }) ?? order;
 
+    if (
+      updatedOrder &&
+      (summary.mappedOrderStatus === 'completed' || summary.mappedOrderStatus === 'cancelled')
+    ) {
+      void telegramBot.notifyCustomerOrderStatusUpdate(updatedOrder, {
+        delivered: summary.deliveredCount,
+        remainsCount: summary.remainsCount,
+        progressPct: summary.progressPct,
+        statusLabelAr: summary.statusLabelAr,
+        deduplicateKey: summary.mappedOrderStatus,
+      });
+    }
+
     res.json({
       ...statusRes,
       delivered: summary.deliveredCount,
@@ -602,6 +702,11 @@ export function registerStorefrontRoutes(app: Express): void {
         error: caller.error,
         requiresAdminAuth: caller.requiresAdminAuth,
       });
+      return;
+    }
+    const maintenanceError = checkMaintenanceForCaller(caller);
+    if (maintenanceError) {
+      res.status(503).json({ error: maintenanceError, maintenanceMode: true });
       return;
     }
     const { user } = caller;
@@ -640,8 +745,18 @@ export function registerStorefrontRoutes(app: Express): void {
       return;
     }
 
-    const cleanNote = String(receiptNote ?? 'إيصال تحويل عبر المنصة').trim().slice(0, 500);
-    const deposit = db.createDeposit(user.telegram_id, method.title, amountUsd, cleanNote, 'web-receipt', {
+    const noteCheck = validateCleanText(receiptNote, {
+      fieldLabel: 'رقم الحوالة / ملاحظة الإيصال',
+      minLength: 3,
+      maxLength: 500,
+      allowNewlines: true,
+    });
+    if (!noteCheck.ok) {
+      res.status(400).json({ error: noteCheck.error });
+      return;
+    }
+
+    const deposit = db.createDeposit(user.telegram_id, method.title, amountUsd, noteCheck.value, 'web-receipt', {
       currencyCode: selectedCurrency.code,
       currencyName: selectedCurrency.name,
       currencySymbol: selectedCurrency.symbol,

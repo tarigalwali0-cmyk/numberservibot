@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Globe, Loader2, RefreshCw, Search, ShieldCheck, Smartphone, X } from 'lucide-react';
+import { AlertCircle, Globe, Loader2, RefreshCw, Search, ShieldCheck, Smartphone, X } from 'lucide-react';
 import { formatUsdPrice } from '../../shared/currencies';
 import { api } from '../api';
 import type { NotifyFn } from '../utils/toastQueue';
@@ -38,6 +38,10 @@ export default function LiveProvidersCatalog({
   const [loadingHeroCountries, setLoadingHeroCountries] = useState(false);
   const [heroError, setHeroError] = useState<string | null>(null);
   const [heroCountryError, setHeroCountryError] = useState<string | null>(null);
+  const [heroPurchaseApology, setHeroPurchaseApology] = useState<{
+    country: HeroCountryPriceItem;
+    message: string;
+  } | null>(null);
   const [buyingCountryId, setBuyingCountryId] = useState<string | null>(null);
 
   // ---- JustAnotherPanel States ----
@@ -58,6 +62,7 @@ export default function LiveProvidersCatalog({
   const [japLink, setJapLink] = useState('');
   const [japQty, setJapQty] = useState('100');
   const [submittingJap, setSubmittingJap] = useState(false);
+  const [japOrderError, setJapOrderError] = useState<string | null>(null);
 
   const loadHeroApps = useCallback(async (refresh = false) => {
     setLoadingHeroApps(true);
@@ -84,6 +89,7 @@ export default function LiveProvidersCatalog({
   const loadHeroCountries = useCallback(async (serviceCode: string, refresh = false) => {
     setLoadingHeroCountries(true);
     setHeroCountryError(null);
+    setHeroPurchaseApology(null);
     try {
       const res = await api.getHeroSmsCountries(serviceCode, refresh);
       setHeroCountries(res.countries);
@@ -179,6 +185,7 @@ export default function LiveProvidersCatalog({
   const handleBuyHeroNumber = async (country: HeroCountryPriceItem) => {
     if (!selectedApp) return;
     setBuyingCountryId(country.countryId);
+    setHeroPurchaseApology(null);
     try {
       const res = await api.createHeroSmsDirectOrder({
         userId,
@@ -193,7 +200,13 @@ export default function LiveProvidersCatalog({
         `تم استخراج الرقم ${res.order.phone_number ?? ''} لبرنامج ${selectedApp.arabicName} بنجاح!`
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'تعذر شراء الرقم من Hero-SMS.', 'error');
+      const rawMsg = err instanceof Error ? err.message : 'تعذر شراء الرقم من Hero-SMS.';
+      const isStockOut = /NO_NUMBERS|لا توجد أرقام|نفذ|stock|available|رصيد.*مزود/i.test(rawMsg);
+      const apologyMsg = isStockOut
+        ? `نعتذر لك، نفذ مخزون الأرقام لدولة ${country.arabicCountryName} حالياً لدى Hero-SMS. لم يتم خصم أي مبلغ من رصيدك.`
+        : `نعتذر لك، تعذر إتمام الحجز لدى Hero-SMS مؤقتاً (${rawMsg}). لم يتم خصم أي مبلغ من رصيدك.`;
+      setHeroPurchaseApology({ country, message: apologyMsg });
+      onNotify(apologyMsg, 'error');
     } finally {
       setBuyingCountryId(null);
     }
@@ -203,6 +216,7 @@ export default function LiveProvidersCatalog({
     e.preventDefault();
     if (!activeJapService) return;
     setSubmittingJap(true);
+    setJapOrderError(null);
     try {
       const res = await api.createJapDirectOrder({
         userId,
@@ -211,11 +225,15 @@ export default function LiveProvidersCatalog({
         quantity: Number.parseInt(japQty, 10) || activeJapService.min,
       });
       setActiveJapService(null);
+      setJapOrderError(null);
       setJapLink('');
       await onOrderSuccess();
       onNotify(`تم إرسال طلب JustAnotherPanel بنجاح (JAP #${res.externalOrderId}).`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'تعذر تنفيذ الطلب في JustAnotherPanel.', 'error');
+      const rawMsg = err instanceof Error ? err.message : 'تعذر تنفيذ الطلب في JustAnotherPanel.';
+      const apologyMsg = `نعتذر لك، تعذر تنفيذ الطلب لدى JustAnotherPanel مؤقتاً (${rawMsg}). لم يتم خصم أي رصيد من محفظتك.`;
+      setJapOrderError(apologyMsg);
+      onNotify(apologyMsg, 'error');
     } finally {
       setSubmittingJap(false);
     }
@@ -258,8 +276,23 @@ export default function LiveProvidersCatalog({
         </div>
 
         {heroError && (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-xs text-rose-200">
-            {heroError}
+          <div
+            role="alert"
+            className="flex flex-col gap-2.5 rounded-xl border border-rose-500/35 bg-rose-950/30 px-4 py-3.5 text-xs text-rose-200 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="flex items-start gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+              <span>نعتذر لك، تعذر الاتصال بخدمة Hero-SMS حالياً ({heroError}).</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadHeroApps(true)}
+              disabled={loadingHeroApps}
+              className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-rose-400/40 bg-rose-500/20 px-3.5 py-2 font-bold text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingHeroApps ? 'animate-spin' : ''}`} />
+              <span>إعادة المحاولة الآن</span>
+            </button>
           </div>
         )}
 
@@ -363,18 +396,66 @@ export default function LiveProvidersCatalog({
               )}
             </div>
 
+            {heroPurchaseApology && (
+              <div
+                role="alert"
+                className="flex flex-col gap-2.5 rounded-xl border border-amber-500/40 bg-amber-950/30 p-3.5 text-xs text-amber-100 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" />
+                  <span>{heroPurchaseApology.message}</span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={buyingCountryId !== null}
+                    onClick={() => void handleBuyHeroNumber(heroPurchaseApology.country)}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/20 px-3.5 py-2 font-bold text-amber-200 hover:bg-amber-500/30 disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>إعادة المحاولة الآن</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {loadingHeroCountries ? (
               <div className="flex items-center justify-center gap-2 py-16 text-xs text-slate-400">
                 <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
                 <span>جاري جلب الأسعار والمخزون المباشر من Hero-SMS...</span>
               </div>
             ) : heroCountryError ? (
-              <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 p-4 text-xs text-amber-200">
-                {heroCountryError}
+              <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 p-4 space-y-2.5 text-xs text-amber-200">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" />
+                  <span>نعتذر لك، {heroCountryError}</span>
+                </div>
+                {selectedApp && (
+                  <button
+                    type="button"
+                    onClick={() => void loadHeroCountries(selectedApp.code, true)}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3.5 py-2 font-bold text-amber-200 hover:bg-amber-500/25"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>إعادة المحاولة الآن</span>
+                  </button>
+                )}
               </div>
             ) : filteredHeroCountries.length === 0 ? (
-              <div className="py-12 text-center text-xs text-slate-500">
-                لا توجد دول متوفرة لهذا البرنامج حالياً.
+              <div className="rounded-xl border border-dashed border-slate-800 p-8 text-center space-y-2">
+                <p className="text-xs text-slate-300">
+                  نعتذر لك، لا توجد دول متوفرة لهذا البرنامج حالياً لدى Hero-SMS.
+                </p>
+                {selectedApp && (
+                  <button
+                    type="button"
+                    onClick={() => void loadHeroCountries(selectedApp.code, true)}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-semibold text-sky-300 hover:border-slate-600"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>تحديث المخزون والمحاولة مجدداً</span>
+                  </button>
+                )}
               </div>
             ) : (
               <div className="max-h-[460px] space-y-2 overflow-y-auto pl-1">
@@ -413,9 +494,13 @@ export default function LiveProvidersCatalog({
                         type="button"
                         disabled={buyingCountryId === c.countryId || c.count === 0}
                         onClick={() => void handleBuyHeroNumber(c)}
-                        className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-40 whitespace-nowrap"
+                        className="min-h-[44px] rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-40 whitespace-nowrap"
                       >
-                        {buyingCountryId === c.countryId ? 'جاري الحجز...' : 'شراء رقم'}
+                        {buyingCountryId === c.countryId
+                          ? 'جاري الحجز...'
+                          : c.count === 0
+                            ? 'نفذ المخزون'
+                            : 'شراء رقم'}
                       </button>
                     </div>
                   </div>
@@ -504,8 +589,23 @@ export default function LiveProvidersCatalog({
       </div>
 
       {japError && (
-        <div className="rounded-xl border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-xs text-rose-200">
-          {japError}
+        <div
+          role="alert"
+          className="flex flex-col gap-2.5 rounded-xl border border-rose-500/35 bg-rose-950/30 px-4 py-3.5 text-xs text-rose-200 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="flex items-start gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+            <span>نعتذر لك، تعذر جلب خدمات JustAnotherPanel حالياً ({japError}).</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadJapCatalog({ page: 1, refresh: true })}
+            disabled={loadingJap}
+            className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-rose-400/40 bg-rose-500/20 px-3.5 py-2 font-bold text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loadingJap ? 'animate-spin' : ''}`} />
+            <span>إعادة المحاولة الآن</span>
+          </button>
         </div>
       )}
 
@@ -569,10 +669,11 @@ export default function LiveProvidersCatalog({
                           type="button"
                           onClick={() => {
                             setActiveJapService(svc);
+                            setJapOrderError(null);
                             setJapLink('');
                             setJapQty(String(svc.min));
                           }}
-                          className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                          className="min-h-[44px] rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400"
                         >
                           طلب الخدمة
                         </button>
@@ -615,16 +716,17 @@ export default function LiveProvidersCatalog({
         )}
       </div>
 
-      {/* JAP Direct Order Modal */}
+      {/* JAP Direct Order Bottom Sheet (Mobile) / Modal (Desktop) */}
       {activeJapService && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/80 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-label="تأكيد طلب خدمة JustAnotherPanel"
         >
-          <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-5 shadow-2xl space-y-4">
-            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+          <div className="flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-3xl border-t border-slate-800 bg-slate-900 shadow-2xl sm:rounded-2xl sm:border">
+            <div className="mx-auto mt-2.5 h-1.5 w-10 shrink-0 rounded-full bg-slate-700 sm:hidden" />
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 px-5 pt-4 pb-3 sm:px-5">
               <div>
                 <div className="font-mono text-xs text-sky-400">
                   JustAnotherPanel #{activeJapService.service}
@@ -636,13 +738,13 @@ export default function LiveProvidersCatalog({
                 type="button"
                 aria-label="إغلاق نافذة الطلب"
                 onClick={() => setActiveJapService(null)}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-400 hover:bg-slate-800 hover:text-white"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSubmitJapOrder} className="space-y-3">
+            <form onSubmit={handleSubmitJapOrder} className="flex-1 space-y-3 overflow-y-auto px-5 py-4">
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-300">
                   الرابط أو الحساب المستهدف
@@ -654,7 +756,7 @@ export default function LiveProvidersCatalog({
                   placeholder="https://instagram.com/username"
                   value={japLink}
                   onChange={(e) => setJapLink(e.target.value)}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-emerald-500 focus:outline-none"
+                  className="min-h-[44px] w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-emerald-500 focus:outline-none"
                 />
               </div>
 
@@ -670,9 +772,21 @@ export default function LiveProvidersCatalog({
                   max={activeJapService.max}
                   value={japQty}
                   onChange={(e) => setJapQty(e.target.value)}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm tabular-nums text-white focus:border-emerald-500 focus:outline-none"
+                  className="min-h-[44px] w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm tabular-nums text-white focus:border-emerald-500 focus:outline-none"
                 />
               </div>
+
+              {japOrderError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-3 text-xs text-amber-100 space-y-2"
+                >
+                  <div className="flex items-start gap-2 font-semibold text-amber-300">
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>{japOrderError}</span>
+                  </div>
+                </div>
+              )}
 
               <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950 px-4 py-3 text-xs">
                 <span className="text-slate-400">
@@ -693,7 +807,7 @@ export default function LiveProvidersCatalog({
               <button
                 type="submit"
                 disabled={submittingJap}
-                className="w-full rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                className="min-h-[44px] w-full rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
               >
                 {submittingJap ? 'جاري إرسال الطلب لـ JustAnotherPanel...' : 'تأكيد وتنفيذ الطلب الآن'}
               </button>

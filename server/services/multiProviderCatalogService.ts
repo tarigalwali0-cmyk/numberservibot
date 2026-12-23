@@ -6,6 +6,7 @@ import {
 } from './providerRegistry.ts';
 import { smsClient } from './smsService.ts';
 import { smmClient } from './smmService.ts';
+import { providerFetch } from './providerFetch.ts';
 import {
   getFallbackHeroApps,
   parseHeroCountries,
@@ -305,9 +306,11 @@ export async function fetchProviderFullCatalog(
     // 3. 5sim — Live public guest products API (1,350+ services, no key required to browse!)
     if (def.protocol === '5sim-rest') {
       try {
-        const res = await fetchImpl(`${def.endpointUrl}/guest/products/any/any`, {
+        const res = await providerFetch(`${def.endpointUrl}/guest/products/any/any`, {
           headers: { Accept: 'application/json' },
-          signal: AbortSignal.timeout(15000),
+          timeoutMs: 15000,
+          retries: 2,
+          fetchImpl,
         });
         if (!res.ok) {
           throw new Error(`تعذر جلب القائمة حالياً (HTTP ${res.status})`);
@@ -357,9 +360,11 @@ export async function fetchProviderFullCatalog(
     // 4. SMSPool — Live public retrieve_all API (1,000+ Non-VoIP services, no key required to browse!)
     if (def.protocol === 'smspool-rest') {
       try {
-        const res = await fetchImpl(`${def.endpointUrl}/service/retrieve_all`, {
+        const res = await providerFetch(`${def.endpointUrl}/service/retrieve_all`, {
           headers: { Accept: 'application/json' },
-          signal: AbortSignal.timeout(15000),
+          timeoutMs: 15000,
+          retries: 2,
+          fetchImpl,
         });
         if (!res.ok) {
           throw new Error(`تعذر جلب القائمة حالياً (HTTP ${res.status})`);
@@ -413,7 +418,8 @@ export async function fetchProviderFullCatalog(
         url.searchParams.set('api_key', apiKey);
         url.searchParams.set('action', 'getServicesList');
         url.searchParams.set('lang', 'en');
-        const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
+        const res = await providerFetch(url, { timeoutMs: 15000, retries: 2, fetchImpl });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const text = (await res.text()).trim();
         const parsed = JSON.parse(text) as unknown;
         const items = parseSmsActivateCatalog(parsed, def.id, def.name);
@@ -462,7 +468,8 @@ export async function fetchProviderFullCatalog(
         url.searchParams.set('apiKey', apiKey);
         url.searchParams.set('country', 'ru');
         url.searchParams.set('price', 'true');
-        const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
+        const res = await providerFetch(url, { timeoutMs: 15000, retries: 2, fetchImpl });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const raw = (await res.json()) as Record<string, unknown>;
         const items: ProviderCatalogServiceItem[] = [];
         for (const [code, val] of Object.entries(raw)) {
@@ -526,11 +533,14 @@ export async function fetchProviderFullCatalog(
     if (def.protocol === 'smm-v2') {
       if (apiKey) {
         const body = new URLSearchParams({ key: apiKey, action: 'services' });
-        const res = await fetchImpl(def.endpointUrl, {
+        const res = await providerFetch(def.endpointUrl, {
           method: 'POST',
           body,
-          signal: AbortSignal.timeout(25000),
+          timeoutMs: 25000,
+          retries: 2,
+          fetchImpl,
         });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const raw = (await res.json()) as unknown;
         if (Array.isArray(raw)) {
           const items = parseSmmV2Catalog(raw, def.id, def.name, margin);
@@ -600,7 +610,10 @@ export async function fetchProviderFullCatalog(
       envVar: def.envVar,
       marginPercent: margin,
       items: attachImportedFlags(def.name, fallbackItems),
-      error: err instanceof Error ? err.message : 'تعذر جلب القائمة حالياً. يرجى المحاولة لاحقاً.',
+      error:
+        err instanceof Error
+          ? (db.redactProviderSensitiveText(err.message) ?? 'تعذر جلب القائمة حالياً. يرجى المحاولة لاحقاً.')
+          : 'تعذر جلب القائمة حالياً. يرجى المحاولة لاحقاً.',
     };
   }
 }
@@ -676,9 +689,11 @@ export async function fetchProviderServiceCountries(
     if (def.protocol === '5sim-rest') {
       const url = new URL(`${def.endpointUrl}/guest/prices`);
       url.searchParams.set('product', cleanService.toLowerCase());
-      const res = await fetchImpl(url, {
+      const res = await providerFetch(url, {
         headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
+        retries: 2,
+        fetchImpl,
       });
       if (!res.ok) throw new Error(`تعذر جلب الأسعار حالياً (HTTP ${res.status})`);
       const raw = (await res.json()) as unknown;
@@ -700,9 +715,11 @@ export async function fetchProviderServiceCountries(
     if (def.protocol === 'smspool-rest') {
       const url = new URL(`${def.endpointUrl}/request/suggested_countries`);
       url.searchParams.set('service', cleanService);
-      const res = await fetchImpl(url, {
+      const res = await providerFetch(url, {
         headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
+        retries: 2,
+        fetchImpl,
       });
       if (!res.ok) throw new Error(`تعذر جلب الأسعار حالياً (HTTP ${res.status})`);
       const raw = (await res.json()) as unknown;
@@ -758,8 +775,8 @@ export async function fetchProviderServiceCountries(
       pricesUrl.searchParams.set('service', cleanService.toLowerCase());
 
       const [cRes, pRes] = await Promise.all([
-        fetchImpl(countriesUrl, { signal: AbortSignal.timeout(15000) }).catch(() => null),
-        fetchImpl(pricesUrl, { signal: AbortSignal.timeout(15000) }),
+        providerFetch(countriesUrl, { timeoutMs: 15000, retries: 2, fetchImpl }).catch(() => null),
+        providerFetch(pricesUrl, { timeoutMs: 15000, retries: 2, fetchImpl }),
       ]);
 
       const rawCountries = cRes ? safeParseJson(await cRes.text()) : null;
@@ -776,7 +793,7 @@ export async function fetchProviderServiceCountries(
         topUrl.searchParams.set('api_key', apiKey);
         topUrl.searchParams.set('action', 'getTopCountriesByService');
         topUrl.searchParams.set('service', cleanService.toLowerCase());
-        const topRes = await fetchImpl(topUrl, { signal: AbortSignal.timeout(15000) });
+        const topRes = await providerFetch(topUrl, { timeoutMs: 15000, retries: 1, fetchImpl });
         rawPrices = safeParseJson(await topRes.text());
       }
 
@@ -844,7 +861,9 @@ export async function fetchProviderServiceCountries(
       buildFallbackSmsCountries(def.id, margin),
       includeHidden,
       true,
-      err instanceof Error ? err.message : 'تعذر جلب الدول المباشرة، يتم عرض دول مرجعية للتجربة.'
+      err instanceof Error
+        ? (db.redactProviderSensitiveText(err.message) ?? 'تعذر جلب الدول المباشرة، يتم عرض دول مرجعية للتجربة.')
+        : 'تعذر جلب الدول المباشرة، يتم عرض دول مرجعية للتجربة.'
     );
   }
 }

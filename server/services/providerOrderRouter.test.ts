@@ -8,6 +8,7 @@ import {
   executeProviderSmmOrder,
   executeProviderSmsOrder,
   parseSmsApiServiceId,
+  replaceHeroSmsActivationV1,
   resolveProviderForOrder,
   resolveProviderForService,
 } from './providerOrderRouter.ts';
@@ -364,8 +365,8 @@ test('5sim picks highest-rate physical SIM operator and executeProviderSmsOrder 
       }
       return mockJsonResponse({ id: 77002, phone: '+16467778899' });
     }
-    if (url.includes('5sim.net/v1/user/cancel/77001')) {
-      return mockJsonResponse({ status: 'CANCELED' });
+    if (url.includes('5sim.net/v1/user/ban/77001')) {
+      return mockJsonResponse({ status: 'BANNED' });
     }
     return mockJsonResponse({ error: 'unexpected', url }, 404);
   };
@@ -390,8 +391,8 @@ test('5sim picks highest-rate physical SIM operator and executeProviderSmsOrder 
       'Expected 5sim to pick physical_att highest-rate physical operator'
     );
     assert.ok(
-      seenUrls.some((u) => u.includes('/v1/user/cancel/77001')),
-      'Expected duplicate activation 77001 to be cancelled automatically'
+      seenUrls.some((u) => u.includes('/v1/user/ban/77001')),
+      'Expected duplicate activation 77001 to be banned automatically'
     );
   } finally {
     if (prevFive === undefined) delete process.env.FIVESIM_API_KEY;
@@ -482,6 +483,150 @@ test('Provider error and order logging records structured diagnostics for 5sim a
     else process.env.HERO_SMS_API_KEY = prevHero;
     if (prevPeak === undefined) delete process.env.PEAKERR_API_KEY;
     else process.env.PEAKERR_API_KEY = prevPeak;
+  }
+});
+
+test('Step 2: cancelProviderSmsActivation routes banned swaps to 5sim /user/ban & Vak-SMS status=bad and flags SMSPool early-cancel locks', async () => {
+  const prevFive = process.env.FIVESIM_API_KEY;
+  const prevPool = process.env.SMSPOOL_API_KEY;
+  const prevVak = process.env.VAKSMS_API_KEY;
+  process.env.FIVESIM_API_KEY = 'test-5sim-ban-key';
+  process.env.SMSPOOL_API_KEY = 'test-smspool-lock-key';
+  process.env.VAKSMS_API_KEY = 'test-vaksms-ban-key';
+
+  const seenUrls: string[] = [];
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    seenUrls.push(url);
+
+    if (url.includes('5sim.net/v1/user/ban/55001')) {
+      return mockJsonResponse({ status: 'BANNED' });
+    }
+    if (url.includes('5sim.net/v1/user/cancel/55002')) {
+      return mockJsonResponse({ status: 'CANCELED' });
+    }
+    if (url.includes('vak-sms.com/api/setStatus/') && url.includes('status=bad')) {
+      return mockJsonResponse({ status: 'update' });
+    }
+    if (url.includes('vak-sms.com/api/setStatus/') && url.includes('status=end')) {
+      return mockJsonResponse({ status: 'wait' });
+    }
+    if (url.includes('api.smspool.net/sms/cancel')) {
+      return mockJsonResponse({
+        success: 0,
+        message: 'Your order cannot be cancelled yet, please try again later.',
+      });
+    }
+    return mockJsonResponse({ error: 'unexpected' }, 404);
+  };
+
+  try {
+    const fiveBan = await cancelProviderSmsActivation('fivesim', '55001', {
+      reason: 'banned',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(fiveBan.ok, true);
+    assert.ok(seenUrls.some((u) => u.includes('/user/ban/55001')));
+
+    const fiveCancel = await cancelProviderSmsActivation('fivesim', '55002', {
+      reason: 'manual',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(fiveCancel.ok, true);
+    assert.ok(seenUrls.some((u) => u.includes('/user/cancel/55002')));
+
+    const vakBad = await cancelProviderSmsActivation('vaksms', 'VAK_BAD_1', {
+      reason: 'banned',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(vakBad.ok, true);
+    assert.ok(seenUrls.some((u) => u.includes('status=bad')));
+
+    const vakWait = await cancelProviderSmsActivation('vaksms', 'VAK_WAIT_1', {
+      reason: 'no_code',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(vakWait.ok, false);
+    assert.equal(vakWait.earlyCancel, true);
+
+    const poolEarly = await cancelProviderSmsActivation('smspool', 'SP_LOCK_1', {
+      reason: 'banned',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(poolEarly.ok, false);
+    assert.equal(poolEarly.earlyCancel, true);
+  } finally {
+    if (prevFive === undefined) delete process.env.FIVESIM_API_KEY;
+    else process.env.FIVESIM_API_KEY = prevFive;
+    if (prevPool === undefined) delete process.env.SMSPOOL_API_KEY;
+    else process.env.SMSPOOL_API_KEY = prevPool;
+    if (prevVak === undefined) delete process.env.VAKSMS_API_KEY;
+    else process.env.VAKSMS_API_KEY = prevVak;
+  }
+});
+
+test('Hero-SMS API v1 replaceHeroSmsActivationV1 sends POST with ApiKey header, parses flat & nested responses, flags early/unsupported errors, and redacts secrets', async () => {
+  const prevHeroKey = process.env.HERO_SMS_API_KEY;
+  process.env.HERO_SMS_API_KEY = 'secret-hero-v1-apikey-xyz';
+  db.clearProviderOrderLogs('all');
+
+  const seenCalls: Array<{ url: string; method: string; auth: string }> = [];
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    seenCalls.push({
+      url,
+      method: String(init?.method ?? 'GET'),
+      auth: headers.get('Authorization') ?? '',
+    });
+
+    if (url.includes('/activations/123456/replace')) {
+      return mockJsonResponse({ id: 789012, phone: '+13055551234' });
+    }
+    if (url.includes('/activations/222222/replace')) {
+      return mockJsonResponse({ activation: { activationId: '333333', phoneNumber: '447700900123' } });
+    }
+    if (url.includes('/activations/404404/replace')) {
+      return mockJsonResponse({ message: 'Not Found' }, 404);
+    }
+    if (url.includes('/activations/409409/replace')) {
+      return mockJsonResponse(
+        { error: 'EARLY_CANCEL_DENIED: please wait before replacing ApiKey secret-hero-v1-apikey-xyz' },
+        409
+      );
+    }
+    return mockJsonResponse({ error: 'unexpected' }, 500);
+  };
+
+  try {
+    const flatRes = await replaceHeroSmsActivationV1('123456', { fetchImpl: mockFetch });
+    assert.equal(flatRes.ok, true);
+    assert.equal(flatRes.activationId, '789012');
+    assert.equal(flatRes.phoneNumber, '13055551234');
+    assert.equal(seenCalls[0].url, 'https://hero-sms.com/api/v1/activations/123456/replace');
+    assert.equal(seenCalls[0].method, 'POST');
+    assert.equal(seenCalls[0].auth, 'ApiKey secret-hero-v1-apikey-xyz');
+
+    const nestedRes = await replaceHeroSmsActivationV1('222222', { fetchImpl: mockFetch });
+    assert.equal(nestedRes.ok, true);
+    assert.equal(nestedRes.activationId, '333333');
+    assert.equal(nestedRes.phoneNumber, '447700900123');
+
+    const notFoundRes = await replaceHeroSmsActivationV1('404404', { fetchImpl: mockFetch });
+    assert.equal(notFoundRes.ok, false);
+    assert.equal(notFoundRes.unsupported, true);
+
+    const earlyRes = await replaceHeroSmsActivationV1('409409', { fetchImpl: mockFetch });
+    assert.equal(earlyRes.ok, false);
+    assert.equal(earlyRes.earlyCancel, true);
+
+    const logs = JSON.stringify(db.getProviderOrderLogs({ providerId: 'herosms' }));
+    assert.equal(logs.includes('secret-hero-v1-apikey-xyz'), false, 'ApiKey must be redacted in logs');
+    assert.ok(logs.includes('sms_replace'), 'sms_replace action must be logged');
+  } finally {
+    db.clearProviderOrderLogs('all');
+    if (prevHeroKey === undefined) delete process.env.HERO_SMS_API_KEY;
+    else process.env.HERO_SMS_API_KEY = prevHeroKey;
   }
 });
 

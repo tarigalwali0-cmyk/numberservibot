@@ -37,6 +37,7 @@ const ACTION_LABELS: Record<ProviderLogAction, string> = {
   sms_buy: 'شراء رقم SMS',
   sms_check: 'فحص كود التفعيل',
   sms_cancel: 'إلغاء رقم SMS',
+  sms_replace: 'تغيير رقم SMS',
   smm_order: 'تنفيذ طلب SMM',
   smm_status: 'فحص حالة SMM',
   balance_check: 'فحص رصيد المزود',
@@ -141,6 +142,41 @@ export default function ProviderLogsSection({
       { logs: 0, errors: 0, orders: 0, cancelled: 0 }
     );
   }, [summaries]);
+
+  const smsReliabilityMetrics = useMemo(() => {
+    const byProvider = new Map<
+      string,
+      { id: string; name: string; total: number; success: number; latencySum: number; latencyCount: number }
+    >();
+    for (const log of logs) {
+      if (log.category !== 'sms') continue;
+      const cur = byProvider.get(log.provider_id) ?? {
+        id: log.provider_id,
+        name: log.provider_name || log.provider_id,
+        total: 0,
+        success: 0,
+        latencySum: 0,
+        latencyCount: 0,
+      };
+      cur.total += 1;
+      if (log.status === 'success') cur.success += 1;
+      if (typeof log.latency_ms === 'number' && Number.isFinite(log.latency_ms) && log.latency_ms >= 0) {
+        cur.latencySum += log.latency_ms;
+        cur.latencyCount += 1;
+      }
+      byProvider.set(log.provider_id, cur);
+    }
+    return [...byProvider.values()]
+      .map((item) => ({
+        id: item.id,
+        name: item.name,
+        total: item.total,
+        successRate: item.total > 0 ? Math.round((item.success / item.total) * 100) : 0,
+        avgLatencyMs:
+          item.latencyCount > 0 ? Math.round(item.latencySum / item.latencyCount) : null,
+      }))
+      .sort((a, b) => b.total - a.total);
+  }, [logs]);
 
   const activeProviderSummary = useMemo(
     () => summaries.find((s) => s.id === selectedProvider) ?? null,
@@ -293,6 +329,54 @@ export default function ProviderLogsSection({
             </div>
           </div>
         </div>
+
+        {/* SMS Provider Reliability & Speed Summary Strip */}
+        {smsReliabilityMetrics.length > 0 && (
+          <div className="space-y-2 border-t border-slate-800 pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="font-bold text-slate-300">
+                ملخص موثوقية وسرعة مزودي أرقام SMS (حسب السجلات المعروضة)
+              </span>
+              <span className="text-slate-500">اضغط على أي مزود للتصفية السريعة</span>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+              {smsReliabilityMetrics.map((m) => {
+                const isActive = selectedProvider === m.id;
+                const rateCls =
+                  m.successRate >= 90
+                    ? 'text-emerald-400'
+                    : m.successRate >= 70
+                      ? 'text-amber-300'
+                      : 'text-rose-400';
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setSelectedProvider((prev) => (prev === m.id ? 'all' : m.id))}
+                    className={`text-right rounded-xl border px-3 py-2.5 transition ${
+                      isActive
+                        ? 'border-amber-400 bg-amber-400/10'
+                        : 'border-slate-800 bg-slate-950/70 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="truncate text-xs font-bold text-white">{m.name}</div>
+                    <div className="mt-1.5 flex items-baseline justify-between gap-2 text-[11px]">
+                      <span className={`font-mono font-bold tabular-nums ${rateCls}`} dir="ltr">
+                        {m.successRate}%
+                      </span>
+                      <span className="font-mono tabular-nums text-slate-300" dir="ltr">
+                        {m.avgLatencyMs !== null ? `${m.avgLatencyMs}ms` : '—'}
+                      </span>
+                      <span className="font-mono tabular-nums text-slate-500">
+                        {m.total} طلب
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* 9 Providers Clickable Health & Maintenance Grid */}

@@ -5,6 +5,8 @@ import { db } from './db';
 import { smsClient } from './services/smsService';
 import { smmClient } from './services/smmService';
 import { telegramBot, type TelegramApiResponse } from './telegramBot';
+import { checkSmsActivationCodeUnified } from './routes/sharedHelpers';
+import { runAutoReplaceWatchdogSweep } from './services/smsOrderActions';
 
 interface RecordedCall {
   method: string;
@@ -460,7 +462,7 @@ test('Telegram bot clears stale conversation state on navigation callbacks and r
 
     const afterTextMsgs = calls.slice(callCountBeforeText).filter((c) => c.method === 'sendMessage');
     assert.ok(
-      afterTextMsgs.some((c) => String(c.payload.text ?? '').includes('لا توجد طلبات مسجلة')),
+      afterTextMsgs.some((c) => String(c.payload.text ?? '').includes('ليس لديك أي طلبات سابقة')),
       'Stale search prompt should have been cleared upon clicking main_menu'
     );
 
@@ -3004,6 +3006,738 @@ test('Telegram dialogs, buttons, orders, swap/cancel, and watchdog alerts omit p
     telegramBot.setApiTransport(null);
   }
 });
+
+test('Telegram bot throttles repeated callback spam with persisted cooldown alert while keeping ADMIN_ID exempt', async () => {
+  const calls = setupMockTransport();
+  const userId = 99887766;
+  db.getOrCreateUser(userId, 'spam_guard_user', 'سالم');
+  db.setUserHumanVerified(userId, true);
+  db.resetDefaultBotButtons();
+
+  try {
+    // 8 rapid repeated taps on the exact same callback succeed
+    for (let i = 0; i < 8; i++) {
+      await telegramBot.handleUpdate({
+        update_id: 9500 + i,
+        callback_query: {
+          id: `cq_spam_ok_${i}`,
+          from: { id: userId, first_name: 'سالم' },
+          data: 'my_profile',
+          message: { message_id: 700, chat: { id: userId } },
+        },
+      });
+    }
+
+    const beforeBlockCount = calls.length;
+    // 9th tap triggers repeat_spam rate limit and shows Arabic cooldown alert
+    await telegramBot.handleUpdate({
+      update_id: 9510,
+      callback_query: {
+        id: 'cq_spam_blocked',
+        from: { id: userId, first_name: 'سالم' },
+        data: 'my_profile',
+        message: { message_id: 700, chat: { id: userId } },
+      },
+    });
+
+    const blockCalls = calls.slice(beforeBlockCount);
+    const alertAnswer = blockCalls.find((c) => c.method === 'answerCallbackQuery');
+    assert.ok(alertAnswer, 'Throttled callback must reply via answerCallbackQuery');
+    assert.equal(alertAnswer.payload.show_alert, true);
+    assert.match(String(alertAnswer.payload.text ?? ''), /تم تقييد الضغط المتكرر مؤقتاً/);
+    assert.equal(
+      blockCalls.some((c) => c.method === 'sendMessage' || c.method === 'editMessageText'),
+      false,
+      'Throttled callback must not render screen again'
+    );
+
+    // ADMIN_ID remains exempt even under high callback frequency
+    for (let j = 0; j < 12; j++) {
+      await telegramBot.handleUpdate({
+        update_id: 9600 + j,
+        callback_query: {
+          id: `cq_admin_${j}`,
+          from: { id: ADMIN_ID, first_name: 'المدير' },
+          data: 'main_menu',
+          message: { message_id: 701, chat: { id: ADMIN_ID } },
+        },
+      });
+    }
+    const adminThrottleAlerts = calls.filter(
+      (c) =>
+        c.method === 'answerCallbackQuery' &&
+        String(c.payload.callback_query_id ?? '').startsWith('cq_admin_') &&
+        /تم تقييد الضغط المتكرر/.test(String(c.payload.text ?? ''))
+    );
+    assert.equal(adminThrottleAlerts.length, 0);
+  } finally {
+    telegramBot.clearConversations();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('Instant Telegram customer status notifications alert deposits, OTP arrival, SMM completion, and cancellations once without mentioning providers', async () => {
+  const calls = setupMockTransport();
+  const providerRegex =
+    /Hero-SMS|GrizzlySMS|Grizzly SMS|5sim|SMSPool|Vak-SMS|JustAnotherPanel|\bJAP\b|Peakerr|SMMKings|BulkFollows|hero-sms\.com|justanotherpanel\.com|المزود/i;
+
+  const customerId = 99885544;
+  const user = db.getOrCreateUser(customerId, 'notify_cust', 'طارق');
+  db.updateBalance(customerId, 30 - user.balance);
+
+  try {
+    // 1. Deposit approval & rejection alerts
+    const depApproved = db.createDeposit(customerId, 'بنك الكريمي', 15, 'إيصال #9001');
+    db.approveDeposit(depApproved.id);
+    const depRejected = db.createDeposit(customerId, 'USDT', 5, 'إيصال #9002');
+    db.rejectDeposit(depRejected.id);
+
+    const apprOk = await telegramBot.notifyCustomerDepositDecision(depApproved, true);
+    const rejcOk = await telegramBot.notifyCustomerDepositDecision(depRejected, false);
+    assert.equal(apprOk, true);
+    assert.equal(rejcOk, true);
+
+    // 2. Order completion & deduplication
+    const smmOrder = db.createOrder({
+      userId: customerId,
+      serviceId: 0,
+      serviceNameOverride: '[Peakerr #77] متابعين انستقرام ثابت',
+      apiTypeOverride: 'smm',
+      targetLink: 'https://instagram.com/tariq_test',
+      quantity: 500,
+      cost: 2.5,
+      externalOrderId: 'PK77',
+      providerId: 'peakerr',
+      providerName: 'Peakerr',
+    });
+    assert.ok(smmOrder);
+    const completedSmm = db.updateOrderSmmTracking(smmOrder.id, {
+      delivered: 500,
+      progressPct: 100,
+      mappedStatus: 'completed',
+    })!;
+
+    const firstNotify = await telegramBot.notifyCustomerOrderStatusUpdate(completedSmm, {
+      delivered: 500,
+      progressPct: 100,
+      deduplicateKey: 'completed',
+    });
+    const duplicateNotify = await telegramBot.notifyCustomerOrderStatusUpdate(completedSmm, {
+      delivered: 500,
+      progressPct: 100,
+      deduplicateKey: 'completed',
+    });
+    assert.equal(firstNotify, true);
+    assert.equal(duplicateNotify, false, 'Repeated completion status must be deduplicated');
+
+    // 3. Cancellation / refund alert & deduplication
+    const smsOrder = db.createOrder({
+      userId: customerId,
+      serviceId: 0,
+      serviceNameOverride: '[Hero-SMS] رقم واتساب أمريكا',
+      apiTypeOverride: 'sms',
+      targetLink: '+12025550199',
+      quantity: 1,
+      cost: 1.25,
+      activationId: 'ACT_NOTIFY_1',
+      phoneNumber: '+12025550199',
+      providerId: 'herosms',
+      providerName: 'Hero-SMS',
+    });
+    assert.ok(smsOrder);
+    const cancelledOrder = db.cancelAndRefundOrder(smsOrder.id)!;
+    const cancelFirst = await telegramBot.notifyCustomerOrderStatusUpdate(cancelledOrder, {
+      refundedAmount: 1.25,
+      newBalance: db.getUser(customerId)!.balance,
+      deduplicateKey: 'cancelled',
+    });
+    const cancelDup = await telegramBot.notifyCustomerOrderStatusUpdate(cancelledOrder, {
+      refundedAmount: 1.25,
+      newBalance: db.getUser(customerId)!.balance,
+      deduplicateKey: 'cancelled',
+    });
+    assert.equal(cancelFirst, true);
+    assert.equal(cancelDup, false);
+
+    // 4. Verify all pushed notifications omit provider names
+    const sentMessages = calls.filter((c) => c.method === 'sendMessage');
+    assert.equal(sentMessages.length, 4);
+    for (const msg of sentMessages) {
+      const text = String(msg.payload.text ?? '');
+      assert.doesNotMatch(text, providerRegex, `Customer Telegram alert must omit provider names: ${text}`);
+    }
+    assert.match(String(sentMessages[0].payload.text), /تم تأكيد إيداع رصيدك/);
+    assert.match(String(sentMessages[1].payload.text), /تم رفض طلب شحن الرصيد/);
+    assert.match(String(sentMessages[2].payload.text), /تم اكتمال طلبك بنجاح/);
+    assert.match(String(sentMessages[3].payload.text), /تم إلغاء الطلب واسترداد الرصيد/);
+  } finally {
+    telegramBot.clearConversations();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('Maintenance Mode: admin toggles adm_toggle_maintenance cleanly, customers see maintenance notice, and admin retains full access', async () => {
+  const calls = setupMockTransport();
+  const customerId = 889900112;
+  const prevMaintMode = db.getSetting('maintenance_mode', '0');
+  const prevMaintText = db.getSetting('maintenance_text', '');
+
+  try {
+    db.getOrCreateUser(customerId, 'maint_cust', 'عميل الصيانة', null);
+    db.setUserHumanVerified(customerId, true);
+    db.setSetting('maintenance_mode', '0');
+    db.setSetting('maintenance_text', '🛠️ جاري تحديث البوت الآن وسوف ترجع الخدمة بأقرب وقت ممكن.');
+
+    // 1. Admin toggles maintenance ON via admin dashboard callback
+    await telegramBot.handleUpdate({
+      update_id: 9101,
+      callback_query: {
+        id: 'cq_adm_maint_on',
+        from: { id: ADMIN_ID, first_name: 'Admin', username: 'admin' },
+        data: 'adm_toggle_maintenance',
+        message: { message_id: 500, chat: { id: ADMIN_ID } },
+      },
+    });
+    assert.equal(db.isMaintenanceModeEnabled(), true);
+
+    const adminEdited = calls.filter(
+      (c) => c.method === 'editMessageText' && c.payload.chat_id === ADMIN_ID
+    );
+    assert.ok(adminEdited.length >= 1, 'Admin dashboard should refresh after toggling maintenance');
+    const latestAdminText = String(adminEdited[adminEdited.length - 1].payload.text ?? '');
+    assert.match(latestAdminText, /حالة الصيانة.*مفعّل/);
+
+    // 2. Customer sending /start receives the maintenance notice instead of main menu
+    const beforeCustStart = calls.length;
+    await telegramBot.handleUpdate({
+      update_id: 9102,
+      message: {
+        message_id: 501,
+        chat: { id: customerId },
+        from: { id: customerId, first_name: 'عميل الصيانة', username: 'maint_cust' },
+        text: '/start',
+      },
+    });
+    const custMsgs = calls
+      .slice(beforeCustStart)
+      .filter((c) => c.method === 'sendMessage' && c.payload.chat_id === customerId);
+    assert.equal(custMsgs.length, 1);
+    assert.match(String(custMsgs[0].payload.text), /البوت في حالة صيانة حالياً/);
+    assert.match(String(custMsgs[0].payload.text), /سوف ترجع الخدمة بأقرب وقت ممكن/);
+    assert.equal(custMsgs[0].payload.reply_markup, undefined, 'Main menu keyboard must not be shown during maintenance');
+
+    // 3. Customer clicking any callback also receives maintenance alert + notice
+    const beforeCustCb = calls.length;
+    await telegramBot.handleUpdate({
+      update_id: 9103,
+      callback_query: {
+        id: 'cq_cust_during_maint',
+        from: { id: customerId, first_name: 'عميل الصيانة', username: 'maint_cust' },
+        data: 'main_menu',
+        message: { message_id: 502, chat: { id: customerId } },
+      },
+    });
+    const custCbAnswers = calls
+      .slice(beforeCustCb)
+      .filter((c) => c.method === 'answerCallbackQuery');
+    const custCbMsgs = calls
+      .slice(beforeCustCb)
+      .filter((c) => c.method === 'sendMessage' && c.payload.chat_id === customerId);
+    assert.ok(custCbAnswers.some((c) => String(c.payload.text).includes('صيانة')));
+    assert.equal(custCbMsgs.length, 1);
+    assert.match(String(custCbMsgs[0].payload.text), /البوت في حالة صيانة حالياً/);
+
+    // 4. Admin can toggle maintenance back OFF
+    await telegramBot.handleUpdate({
+      update_id: 9104,
+      callback_query: {
+        id: 'cq_adm_maint_off',
+        from: { id: ADMIN_ID, first_name: 'Admin', username: 'admin' },
+        data: 'adm_toggle_maintenance',
+        message: { message_id: 500, chat: { id: ADMIN_ID } },
+      },
+    });
+    assert.equal(db.isMaintenanceModeEnabled(), false);
+
+    // 5. Customer /start works normally again after maintenance ends
+    const beforeCustRestored = calls.length;
+    await telegramBot.handleUpdate({
+      update_id: 9105,
+      message: {
+        message_id: 503,
+        chat: { id: customerId },
+        from: { id: customerId, first_name: 'عميل الصيانة', username: 'maint_cust' },
+        text: '/start',
+      },
+    });
+    const restoredMsgs = calls
+      .slice(beforeCustRestored)
+      .filter((c) => c.method === 'sendMessage' && c.payload.chat_id === customerId);
+    assert.equal(restoredMsgs.length, 1);
+    assert.doesNotMatch(String(restoredMsgs[0].payload.text), /البوت في حالة صيانة حالياً/);
+  } finally {
+    db.setSetting('maintenance_mode', prevMaintMode);
+    if (prevMaintText) db.setSetting('maintenance_text', prevMaintText);
+    telegramBot.clearConversations();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('Step 1 OTP Enhancements: live unconfigured orders never return fake OTP, chk_sms_ cleans card buttons, and background watchdog auto-delivers OTP without duplicates', async () => {
+  const calls = setupMockTransport();
+  const prevHeroKey = process.env.HERO_SMS_API_KEY;
+  const prevGrizzlyKey = process.env.GRIZZLY_SMS_API_KEY;
+  const origFetch = globalThis.fetch;
+
+  try {
+    const customerId = 900777888;
+    const customer = db.getOrCreateUser(customerId, 'otp_enh_user', 'عميل التحقق');
+    db.setUserHumanVerified(customer.telegram_id, true);
+    db.updateBalance(customer.telegram_id, 50);
+
+    // 1. Live non-SIM order when provider key is missing -> MUST return error and NEVER generate fake simulated OTP
+    delete process.env.GRIZZLY_SMS_API_KEY;
+    const liveUnconfiguredOrder = db.createOrder({
+      userId: customerId,
+      serviceId: 0,
+      serviceNameOverride: 'WhatsApp USA',
+      apiTypeOverride: 'sms',
+      targetLink: '+13055550199',
+      quantity: 1,
+      cost: 2.0,
+      activationId: 'GRZ_LIVE_NO_KEY_1',
+      phoneNumber: '+13055550199',
+      smsServiceCode: 'wa',
+      smsCountryId: '187',
+      providerId: 'grizzlysms',
+      providerName: 'GrizzlySMS',
+    });
+    assert.ok(liveUnconfiguredOrder);
+
+    const noKeyRes = await checkSmsActivationCodeUnified(liveUnconfiguredOrder, {
+      skipTelegramNotify: true,
+    });
+    assert.equal(noKeyRes.status, 'error');
+    assert.equal(db.getOrderById(liveUnconfiguredOrder.id)?.status, 'processing');
+    assert.equal(db.getOrderById(liveUnconfiguredOrder.id)?.sms_code, null);
+
+    // Also test chk_sms_ via Telegram when provider is unconfigured -> alert error, order stays processing
+    const beforeUnconfClick = calls.length;
+    await telegramBot.handleUpdate({
+      update_id: 9201,
+      callback_query: {
+        id: 'cq_chk_unconf',
+        from: { id: customerId, first_name: 'عميل التحقق', username: 'otp_enh_user' },
+        data: `chk_sms_${liveUnconfiguredOrder.id}`,
+        message: { message_id: 7001, chat: { id: customerId } },
+      },
+    });
+    const unconfAns = calls
+      .slice(beforeUnconfClick)
+      .find((c) => c.method === 'answerCallbackQuery');
+    assert.ok(unconfAns);
+    assert.match(String(unconfAns.payload.text), /غير مفعّل|تعذر/);
+    assert.equal(db.getOrderById(liveUnconfiguredOrder.id)?.sms_code, null);
+
+    // 2. Simulated SIM* order via chk_sms_ -> returns simulated OTP, edits original card to remove Swap/Cancel buttons, and avoids duplicate push
+    const simOrder = db.createOrder({
+      userId: customerId,
+      serviceId: 0,
+      serviceNameOverride: 'Telegram UK',
+      apiTypeOverride: 'sms',
+      targetLink: '+447700900888',
+      quantity: 1,
+      cost: 1.5,
+      activationId: 'SIM_CHK_101',
+      phoneNumber: '+447700900888',
+      smsServiceCode: 'tg',
+      smsCountryId: '16',
+      providerId: 'herosms',
+      providerName: 'Hero-SMS',
+    });
+    assert.ok(simOrder);
+
+    const beforeSimClick = calls.length;
+    await telegramBot.handleUpdate({
+      update_id: 9202,
+      callback_query: {
+        id: 'cq_chk_sim_1',
+        from: { id: customerId, first_name: 'عميل التحقق', username: 'otp_enh_user' },
+        data: `chk_sms_${simOrder.id}`,
+        message: { message_id: 7002, chat: { id: customerId } },
+      },
+    });
+    const simCompleted = db.getOrderById(simOrder.id)!;
+    assert.equal(simCompleted.status, 'completed');
+    assert.ok(simCompleted.sms_code);
+
+    const simSlice = calls.slice(beforeSimClick);
+    const editedCard = simSlice.find(
+      (c) => c.method === 'editMessageText' && c.payload.message_id === 7002
+    );
+    assert.ok(editedCard, 'Original Telegram card must be edited when OTP arrives');
+    assert.match(String(editedCard.payload.text), new RegExp(simCompleted.sms_code!));
+    const editedButtons = (
+      (editedCard.payload.reply_markup as { inline_keyboard?: Array<Array<{ callback_data?: string }>> })
+        ?.inline_keyboard ?? []
+    ).flat();
+    assert.equal(
+      editedButtons.some((b) => String(b.callback_data || '').startsWith('swap_sms_')),
+      false,
+      'Stale swap button must be removed once OTP arrives'
+    );
+    assert.equal(
+      editedButtons.some((b) => String(b.callback_data || '').startsWith('cncl_sms_')),
+      false,
+      'Stale cancel button must be removed once OTP arrives'
+    );
+
+    // 3. Background watchdog automatically delivers live OTP even when autoReplaceEnabled is false (default) & deduplicates notifications
+    process.env.GRIZZLY_SMS_API_KEY = 'test-grizzly-live-otp';
+    const liveWatchdogOrder = db.createOrder({
+      userId: customerId,
+      serviceId: 0,
+      serviceNameOverride: 'WhatsApp GrizzlySMS',
+      apiTypeOverride: 'sms',
+      targetLink: '+966501119999',
+      quantity: 1,
+      cost: 2.5,
+      activationId: 'GRZ_AUTO_OTP_777',
+      phoneNumber: '+966501119999',
+      smsServiceCode: 'wa',
+      smsCountryId: '53',
+      providerId: 'grizzlysms',
+      providerName: 'GrizzlySMS',
+    });
+    assert.ok(liveWatchdogOrder);
+
+    const beforeAutoSweep = calls.length;
+    const events = await runAutoReplaceWatchdogSweep(
+      (ev) => telegramBot.notifyWatchdogOrderEvent(ev),
+      {
+        nowMs: Date.parse(liveWatchdogOrder.created_at) + 15_000,
+        checkLiveOtpNow: true,
+        fetchImpl: async (input) => {
+          const url = new URL(String(input));
+          const action = url.searchParams.get('action') ?? '';
+          const id = url.searchParams.get('id') ?? '';
+          if (action === 'getStatus' && id === 'GRZ_AUTO_OTP_777') {
+            return new Response('STATUS_OK:741852', { status: 200 });
+          }
+          if (action === 'setStatus' && url.searchParams.get('status') === '6') {
+            return new Response('ACCESS_ACTIVATION', { status: 200 });
+          }
+          return new Response('STATUS_WAIT_CODE', { status: 200 });
+        },
+      }
+    );
+
+    const otpEvent = events.find(
+      (e) => e.order.id === liveWatchdogOrder.id && e.type === 'code_received'
+    );
+    assert.ok(otpEvent, 'Watchdog must automatically detect and emit arrived OTP');
+    assert.equal(otpEvent.code, '741852');
+    assert.equal(db.getOrderById(liveWatchdogOrder.id)?.status, 'completed');
+    assert.equal(db.getOrderById(liveWatchdogOrder.id)?.sms_code, '741852');
+
+    const autoMsgs = calls
+      .slice(beforeAutoSweep)
+      .filter((c) => c.method === 'sendMessage' && c.payload.chat_id === customerId);
+    assert.equal(autoMsgs.length, 1);
+    assert.match(String(autoMsgs[0].payload.text), /741852/);
+    assert.doesNotMatch(String(autoMsgs[0].payload.text), /GrizzlySMS/i);
+
+    // Clicking chk_sms_ afterwards must NOT send a second duplicate OTP message
+    const beforeReClick = calls.length;
+    await telegramBot.handleUpdate({
+      update_id: 9203,
+      callback_query: {
+        id: 'cq_chk_after_auto',
+        from: { id: customerId, first_name: 'عميل التحقق', username: 'otp_enh_user' },
+        data: `chk_sms_${liveWatchdogOrder.id}`,
+        message: { message_id: 7003, chat: { id: customerId } },
+      },
+    });
+    const reClickSendMsgs = calls
+      .slice(beforeReClick)
+      .filter((c) => c.method === 'sendMessage' && c.payload.chat_id === customerId);
+    assert.equal(reClickSendMsgs.length, 0, 'Duplicate OTP sendMessage must not occur');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevHeroKey === undefined) delete process.env.HERO_SMS_API_KEY;
+    else process.env.HERO_SMS_API_KEY = prevHeroKey;
+    if (prevGrizzlyKey === undefined) delete process.env.GRIZZLY_SMS_API_KEY;
+    else process.env.GRIZZLY_SMS_API_KEY = prevGrizzlyKey;
+    telegramBot.clearConversations();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('Step 2 Swap Enhancements: swap_sms_ shows 2-minute wait card at 5 stacked numbers & notifyAdminDeferredCancelAlert messages admin', async () => {
+  const prevHeroKey = process.env.HERO_SMS_API_KEY;
+  process.env.HERO_SMS_API_KEY = 'test-hero-swap-cap';
+
+  const calls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+  telegramBot.setApiTransport(async (method, payload) => {
+    calls.push({ method, payload });
+    return { ok: true, result: { message_id: 9100 + calls.length } };
+  });
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    const action = url.searchParams.get('action') ?? '';
+    if (action === 'getStatus') return new Response('STATUS_WAIT_CODE', { status: 200 });
+    if (action === 'setStatus') return new Response('EARLY_CANCEL_DENIED', { status: 200 });
+    return new Response('ERR', { status: 400 });
+  }) as typeof fetch;
+
+  try {
+    const customerId = 995501122;
+    db.getOrCreateUser(customerId, 'swap_cap_user', 'عميل الاستبدال');
+    db.setUserHumanVerified(customerId, true);
+    db.updateBalance(customerId, 50);
+
+    const order = db.createOrder({
+      userId: customerId,
+      serviceId: 0,
+      serviceNameOverride: 'WhatsApp USA (Hero-SMS)',
+      apiTypeOverride: 'sms',
+      targetLink: '+12025550900',
+      quantity: 1,
+      cost: 2.0,
+      activationId: 'HERO_CAP_5',
+      phoneNumber: '+12025550900',
+      smsServiceCode: 'wa',
+      smsCountryId: '187',
+      providerId: 'herosms',
+      providerName: 'Hero-SMS',
+    });
+    assert.ok(order);
+
+    // Pre-stack 5 pending deferred cancellations for this order
+    for (let i = 1; i <= 5; i++) {
+      db.enqueueDeferredCancel({
+        orderId: order.id,
+        userId: customerId,
+        providerId: 'herosms',
+        providerName: 'Hero-SMS',
+        activationId: `HERO_OLD_${i}`,
+        phoneNumber: `+1202555000${i}`,
+        reason: 'banned',
+        unlockAfterSec: 120,
+      });
+    }
+
+    const beforeClick = calls.length;
+    await telegramBot.handleUpdate({
+      update_id: 9501,
+      callback_query: {
+        id: 'cq_swap_cap_5',
+        from: { id: customerId, first_name: 'عميل الاستبدال', username: 'swap_cap_user' },
+        data: `swap_sms_${order.id}_banned`,
+        message: { message_id: 8801, chat: { id: customerId } },
+      },
+    });
+
+    const swapSlice = calls.slice(beforeClick);
+    const answerCall = swapSlice.find((c) => c.method === 'answerCallbackQuery');
+    assert.ok(answerCall);
+    assert.match(String(answerCall.payload.text), /دقيقتين/);
+
+    const editedCard = swapSlice.find(
+      (c) => c.method === 'editMessageText' && c.payload.message_id === 8801
+    );
+    assert.ok(editedCard, 'Telegram card must be updated with 2-minute wait notice');
+    assert.match(String(editedCard.payload.text), /دقيقتين/);
+    assert.match(String(editedCard.payload.text), /5\/5/);
+    assert.doesNotMatch(String(editedCard.payload.text), /Hero-SMS|GrizzlySMS/i);
+
+    // Clean up stacked jobs so later tests stay tidy
+    for (const j of db.getPendingDeferredCancels()) {
+      if (j.order_id === order.id) {
+        db.updateDeferredCancel(j.id, { status: 'cancelled' });
+      }
+    }
+
+    // Verify admin Telegram alert when a background job permanently fails
+    const beforeAdminAlert = calls.length;
+    const sampleJob = db.listDeferredCancels(5)[0];
+    await telegramBot.notifyAdminDeferredCancelAlert(sampleJob, 'failed');
+    const adminMsg = calls.slice(beforeAdminAlert).find((c) => c.method === 'sendMessage');
+    assert.ok(adminMsg, 'Admin must receive Telegram alert for failed background cancel');
+    assert.match(String(adminMsg.payload.text), /تنبيه إداري/);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevHeroKey === undefined) delete process.env.HERO_SMS_API_KEY;
+    else process.env.HERO_SMS_API_KEY = prevHeroKey;
+    telegramBot.clearConversations();
+    telegramBot.setApiTransport(null);
+  }
+});
+
+test('Step 3 Cancel Enhancements: cncl_sms_ deduplicates cancel alerts, cleans card buttons on late OTP, and storefront cancel updates Telegram card', async () => {
+  const prevGrizzlyKey = process.env.GRIZZLY_SMS_API_KEY;
+  process.env.GRIZZLY_SMS_API_KEY = 'test-grizzly-step3-tg';
+
+  const calls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+  telegramBot.setApiTransport(async (method, payload) => {
+    calls.push({ method, payload });
+    return { ok: true, result: { message_id: 9400 + calls.length } };
+  });
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    const id = url.searchParams.get('id') ?? '';
+    const action = url.searchParams.get('action') ?? '';
+    if (action === 'getStatus' && id === 'GRZ_LATE_OTP_1') {
+      return new Response('STATUS_OK:654321', { status: 200 });
+    }
+    if (action === 'getStatus') {
+      return new Response('STATUS_WAIT_CODE', { status: 200 });
+    }
+    if (action === 'setStatus' && url.searchParams.get('status') === '8') {
+      return new Response('ACCESS_CANCEL', { status: 200 });
+    }
+    return new Response('OK', { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const customerId = 995502233;
+    db.getOrCreateUser(customerId, 'cancel_step3_user', 'عميل الإلغاء');
+    db.setUserHumanVerified(customerId, true);
+    db.updateBalance(customerId, 40);
+
+    // 1. Cancelling via cncl_sms_ marks 'cancelled' notified so duplicate push alert is skipped
+    const order1 = db.createOrder({
+      userId: customerId,
+      serviceId: 0,
+      serviceNameOverride: 'WhatsApp GrizzlySMS',
+      apiTypeOverride: 'sms',
+      targetLink: '+966501112200',
+      quantity: 1,
+      cost: 2.0,
+      activationId: 'GRZ_CNCL_TG_1',
+      phoneNumber: '+966501112200',
+      smsServiceCode: 'wa',
+      smsCountryId: '53',
+      providerId: 'grizzlysms',
+      providerName: 'GrizzlySMS',
+    });
+    assert.ok(order1);
+
+    await telegramBot.handleUpdate({
+      update_id: 9601,
+      callback_query: {
+        id: 'cq_cncl_dedup_1',
+        from: { id: customerId, first_name: 'عميل الإلغاء', username: 'cancel_step3_user' },
+        data: `cncl_sms_${order1.id}`,
+        message: { message_id: 9601, chat: { id: customerId } },
+      },
+    });
+    assert.equal(db.getOrderById(order1.id)?.status, 'cancelled');
+
+    const dupNotifSent = await telegramBot.notifyCustomerOrderStatusUpdate(
+      db.getOrderById(order1.id)!,
+      { refundedAmount: 2.0, deduplicateKey: 'cancelled' }
+    );
+    assert.equal(dupNotifSent, false, 'Duplicate cancellation notification must be suppressed');
+
+    // 2. Late OTP arriving right when user clicks cncl_sms_ edits original card & removes swap/cancel buttons
+    const order2 = db.createOrder({
+      userId: customerId,
+      serviceId: 0,
+      serviceNameOverride: 'WhatsApp GrizzlySMS',
+      apiTypeOverride: 'sms',
+      targetLink: '+966501112211',
+      quantity: 1,
+      cost: 2.0,
+      activationId: 'GRZ_LATE_OTP_1',
+      phoneNumber: '+966501112211',
+      smsServiceCode: 'wa',
+      smsCountryId: '53',
+      providerId: 'grizzlysms',
+      providerName: 'GrizzlySMS',
+    });
+    assert.ok(order2);
+
+    const beforeLateOtpClick = calls.length;
+    await telegramBot.handleUpdate({
+      update_id: 9602,
+      callback_query: {
+        id: 'cq_cncl_late_otp',
+        from: { id: customerId, first_name: 'عميل الإلغاء', username: 'cancel_step3_user' },
+        data: `cncl_sms_${order2.id}`,
+        message: { message_id: 9602, chat: { id: customerId } },
+      },
+    });
+    assert.equal(db.getOrderById(order2.id)?.status, 'completed');
+    assert.equal(db.getOrderById(order2.id)?.sms_code, '654321');
+    const lateSlice = calls.slice(beforeLateOtpClick);
+    const editedLateCard = lateSlice.find(
+      (c) => c.method === 'editMessageText' && c.payload.message_id === 9602
+    );
+    assert.ok(editedLateCard, 'Original Telegram card must be edited when late OTP stops cancel');
+    assert.match(String(editedLateCard.payload.text), /654321/);
+    const lateButtons = (
+      (editedLateCard.payload.reply_markup as { inline_keyboard?: Array<Array<{ callback_data?: string }>> })
+        ?.inline_keyboard ?? []
+    ).flat();
+    assert.equal(
+      lateButtons.some((b) => String(b.callback_data || '').startsWith('cncl_sms_')),
+      false,
+      'Cancel button must be removed once late OTP completes the order'
+    );
+
+    // 3. Storefront cancellation notifies Telegram and edits the original tracked card without leaking provider names
+    const order3 = db.createOrder({
+      userId: customerId,
+      serviceId: 0,
+      serviceNameOverride: 'WhatsApp GrizzlySMS',
+      apiTypeOverride: 'sms',
+      targetLink: '+966501112222',
+      quantity: 1,
+      cost: 3.0,
+      activationId: 'GRZ_WEB_CNCL_3',
+      phoneNumber: '+966501112222',
+      smsServiceCode: 'wa',
+      smsCountryId: '53',
+      providerId: 'grizzlysms',
+      providerName: 'GrizzlySMS',
+    });
+    assert.ok(order3);
+
+    // Track card message ID via internal sendSmsOrderCard helper
+    await (
+      telegramBot as unknown as {
+        sendSmsOrderCard: (chatId: number, text: string, orderId: number) => Promise<unknown>;
+      }
+    ).sendSmsOrderCard(customerId, 'بطاقة اختبار الإلغاء من المتجر', order3.id);
+
+    const cancelled3 = db.cancelAndRefundOrder(order3.id)!;
+    const beforeWebCancelNotify = calls.length;
+    const sent = await telegramBot.notifyCustomerOrderStatusUpdate(cancelled3, {
+      refundedAmount: 3.0,
+      newBalance: db.getUser(customerId)!.balance,
+      deduplicateKey: 'cancelled',
+    });
+    assert.equal(sent, true);
+
+    const webCancelSlice = calls.slice(beforeWebCancelNotify);
+    const editedWebCard = webCancelSlice.find((c) => c.method === 'editMessageText');
+    assert.ok(editedWebCard, 'Tracked Telegram card must be updated when cancelled from storefront');
+    assert.match(String(editedWebCard.payload.text), /تم إلغاء شراء الرقم/);
+    assert.doesNotMatch(String(editedWebCard.payload.text), /GrizzlySMS|Hero-SMS/i);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevGrizzlyKey === undefined) delete process.env.GRIZZLY_SMS_API_KEY;
+    else process.env.GRIZZLY_SMS_API_KEY = prevGrizzlyKey;
+    telegramBot.clearConversations();
+    telegramBot.setApiTransport(null);
+  }
+});
+
 
 
 

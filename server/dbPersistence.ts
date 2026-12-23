@@ -53,6 +53,14 @@ export interface PersistedDatabaseSnapshot {
   lastSavedAt: string;
 }
 
+export interface CallbackRateLimitEntry {
+  rate_key: string;
+  count: number;
+  window_reset_at: number;
+  blocked_until: number;
+  violations: number;
+}
+
 export interface WorkspaceConfigBackup {
   version: number;
   updatedAt: string;
@@ -77,6 +85,7 @@ export interface WorkspaceConfigBackup {
 
 const SENSITIVE_SETTING_KEYS = new Set([
   'admin_passcode_hash',
+  'admin_session_epoch',
   'herosms_api_key',
   'jap_api_key',
 ]);
@@ -85,7 +94,7 @@ export function isSensitiveSettingKey(key: string): boolean {
   const normalized = key.trim().toLowerCase();
   if (!normalized) return false;
   if (SENSITIVE_SETTING_KEYS.has(normalized)) return true;
-  return /(_api_key|_secret|_token|_password|_hash|^admin_passcode)$/i.test(normalized);
+  return /(_api_key|_secret|_token|_password|_hash|_epoch|^admin_passcode)$/i.test(normalized);
 }
 
 export function resolveDefaultDbPath(explicitPath?: string | null): string | null {
@@ -317,6 +326,14 @@ export class SqliteDatabasePersistence {
       CREATE TABLE IF NOT EXISTS wallet_transactions (
         id INTEGER PRIMARY KEY,
         payload_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS callback_rate_limits (
+        rate_key TEXT PRIMARY KEY,
+        count INTEGER NOT NULL,
+        window_reset_at INTEGER NOT NULL,
+        blocked_until INTEGER NOT NULL DEFAULT 0,
+        violations INTEGER NOT NULL DEFAULT 0
       );
     `);
     try {
@@ -1055,6 +1072,67 @@ export class SqliteDatabasePersistence {
     }
 
     return savedAt;
+  }
+
+  loadCallbackRateLimits(nowMs = Date.now()): CallbackRateLimitEntry[] {
+    if (!this.sqlite) return [];
+    try {
+      this.sqlite
+        .prepare(`DELETE FROM callback_rate_limits WHERE window_reset_at <= ? AND blocked_until <= ?`)
+        .run(nowMs, nowMs);
+      return this.sqlite
+        .prepare(
+          `SELECT rate_key, count, window_reset_at, blocked_until, violations FROM callback_rate_limits`
+        )
+        .all() as unknown as CallbackRateLimitEntry[];
+    } catch {
+      return [];
+    }
+  }
+
+  upsertCallbackRateLimit(entry: CallbackRateLimitEntry): void {
+    if (!this.sqlite) return;
+    try {
+      this.sqlite
+        .prepare(
+          `INSERT INTO callback_rate_limits (rate_key, count, window_reset_at, blocked_until, violations)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(rate_key) DO UPDATE SET
+             count = excluded.count,
+             window_reset_at = excluded.window_reset_at,
+             blocked_until = excluded.blocked_until,
+             violations = excluded.violations`
+        )
+        .run(
+          entry.rate_key,
+          entry.count,
+          entry.window_reset_at,
+          entry.blocked_until,
+          entry.violations
+        );
+    } catch {
+      // Ignore transient write lock
+    }
+  }
+
+  deleteCallbackRateLimitsByPrefix(prefix: string): void {
+    if (!this.sqlite) return;
+    try {
+      this.sqlite
+        .prepare(`DELETE FROM callback_rate_limits WHERE rate_key LIKE ?`)
+        .run(`${prefix}%`);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  clearAllCallbackRateLimits(): void {
+    if (!this.sqlite) return;
+    try {
+      this.sqlite.exec(`DELETE FROM callback_rate_limits;`);
+    } catch {
+      // Ignore cleanup errors
+    }
   }
 
   close(): void {

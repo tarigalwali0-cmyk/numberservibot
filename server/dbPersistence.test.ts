@@ -911,3 +911,52 @@ test('SQLite persists financial and wallet top-up ledger entries across deposits
     fs.rmSync(tmp.dir, { recursive: true, force: true });
   }
 });
+
+test('SQLite persists Telegram callback rate-limit cooldowns and escalating violations across restarts', () => {
+  const tmp = makeTempDbPath('callback-rate-limits');
+  try {
+    const db1 = createDatabaseInstance(tmp.file);
+    const baseNow = Date.now();
+    const userId = 88001122;
+
+    for (let i = 0; i < 8; i++) {
+      const res = db1.checkAndRecordTelegramCallbackRateLimit(userId, 'main_menu', {
+        nowMs: baseNow + i * 100,
+      });
+      assert.equal(res.allowed, true, `Request #${i + 1} should be allowed`);
+    }
+
+    const spamBlocked = db1.checkAndRecordTelegramCallbackRateLimit(userId, 'main_menu', {
+      nowMs: baseNow + 900,
+    });
+    assert.equal(spamBlocked.allowed, false);
+    assert.equal(spamBlocked.reason, 'repeat_spam');
+    assert.ok(spamBlocked.retryAfterSec >= 1);
+    db1.closePersistence();
+
+    // Restart DB instance and confirm block persists on disk
+    const db2 = createDatabaseInstance(tmp.file);
+    try {
+      const persistedBlock = db2.checkAndRecordTelegramCallbackRateLimit(userId, 'main_menu', {
+        nowMs: baseNow + 2000,
+      });
+      assert.equal(persistedBlock.allowed, false);
+      assert.equal(persistedBlock.reason, 'blocked');
+      assert.ok(persistedBlock.retryAfterSec >= 1);
+
+      const snapshot = db2.getCallbackRateLimitSnapshot();
+      assert.ok(snapshot.some((entry) => entry.rate_key === `act:${userId}:main_menu` && entry.violations >= 1));
+
+      // Unblocked after cooldown expires
+      const afterCooldown = db2.checkAndRecordTelegramCallbackRateLimit(userId, 'main_menu', {
+        nowMs: baseNow + 60_000,
+      });
+      assert.equal(afterCooldown.allowed, true);
+    } finally {
+      db2.closePersistence();
+    }
+  } finally {
+    fs.rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});
+

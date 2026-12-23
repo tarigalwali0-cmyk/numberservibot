@@ -398,6 +398,18 @@ export function translateHeroSmsError(rawText: string): string {
   if (code.includes('WRONG_MAX_PRICE')) {
     return 'السعر الحالي أعلى من الحد المسموح به للطلب.';
   }
+  if (code.includes('NO_ACTIVATION')) {
+    return 'معرّف التفعيل غير موجود أو انتهت صلاحيته (NO_ACTIVATION).';
+  }
+  if (code.includes('BAD_STATUS')) {
+    return 'حالة التفعيل تغيرت بالفعل لدى المزود (BAD_STATUS).';
+  }
+  if (code.includes('BAD_ACTION')) {
+    return 'الطلب غير مدعوم من واجهة المزود (BAD_ACTION).';
+  }
+  if (code.includes('ERROR_SQL')) {
+    return 'خطأ مؤقت في خادم مزود الأرقام (ERROR_SQL). يرجى المحاولة بعد لحظات.';
+  }
   return rawText ? `تعذر تنفيذ الطلب: ${rawText}` : 'تعذر حجز رقم حالياً.';
 }
 

@@ -50,12 +50,15 @@ import {
 } from '../../src/utils/providerCatalog.ts';
 import { filterAndPaginateCatalog } from '../../src/utils/multiProviderCatalog.ts';
 import {
+  checkMaintenanceForCaller,
   checkSmsActivationCodeUnified,
   finalizeOrderPurchaseResponse,
   generateSecureNumericCode,
   parsePositiveInt,
   resolveCustomerContext,
   resolveServerCatalogUnitPrice,
+  validateCleanText,
+  validateIdentifierCode,
   validateSafeTargetLink,
 } from './sharedHelpers.ts';
 
@@ -203,6 +206,11 @@ export function registerProviderCatalogRoutes(app: Express): void {
       });
       return;
     }
+    const maintenanceError = checkMaintenanceForCaller(caller);
+    if (maintenanceError) {
+      res.status(503).json({ error: maintenanceError, maintenanceMode: true });
+      return;
+    }
     const { user } = caller;
     if (user.is_banned) {
       res.status(403).json({ error: 'تم حظر هذا الحساب من تنفيذ الطلبات.' });
@@ -239,8 +247,13 @@ export function registerProviderCatalogRoutes(app: Express): void {
         serviceId: cleanCode,
         countryId: cleanCountry,
         categoryType: 'sms',
-        fallbackPriceHint: expectedPrice,
       });
+      if (!catalogPricing.found) {
+        res.status(404).json({
+          error: 'التطبيق أو الدولة المطلوبة غير متوفرة حالياً في قائمة المزود.',
+        });
+        return;
+      }
       finalPrice = catalogPricing.price;
     }
 
@@ -335,6 +348,11 @@ export function registerProviderCatalogRoutes(app: Express): void {
         error: caller.error,
         requiresAdminAuth: caller.requiresAdminAuth,
       });
+      return;
+    }
+    const maintenanceError = checkMaintenanceForCaller(caller);
+    if (maintenanceError) {
+      res.status(503).json({ error: maintenanceError, maintenanceMode: true });
       return;
     }
     const { user } = caller;
@@ -450,9 +468,14 @@ export function registerProviderCatalogRoutes(app: Express): void {
   });
 
   app.get('/api/providers/catalog/:providerId', async (req, res) => {
-    const providerId = String(req.params.providerId ?? '').trim().toLowerCase();
-    const category = String(req.query.category ?? 'all');
-    const q = String(req.query.q ?? '');
+    const providerCheck = validateIdentifierCode(String(req.params.providerId ?? '').toLowerCase(), 'معرّف المزود');
+    if (!providerCheck.ok) {
+      res.status(400).json({ ok: false, error: providerCheck.error });
+      return;
+    }
+    const providerId = providerCheck.value;
+    const category = String(req.query.category ?? 'all').slice(0, 120);
+    const q = String(req.query.q ?? '').slice(0, 160);
     const forceRefresh = req.query.refresh === '1';
     const page = Math.max(1, Number.parseInt(String(req.query.page ?? '1'), 10) || 1);
     const rawLimit = String(req.query.limit ?? '24').trim().toLowerCase();
@@ -481,8 +504,21 @@ export function registerProviderCatalogRoutes(app: Express): void {
   });
 
   app.get('/api/providers/catalog/:providerId/countries', async (req, res) => {
-    const providerId = String(req.params.providerId ?? '').trim().toLowerCase();
-    const serviceId = String(req.query.service ?? '').trim();
+    const providerCheck = validateIdentifierCode(String(req.params.providerId ?? '').toLowerCase(), 'معرّف المزود');
+    if (!providerCheck.ok) {
+      res.status(400).json({ ok: false, error: providerCheck.error });
+      return;
+    }
+    const providerId = providerCheck.value;
+    const rawServiceId = String(req.query.service ?? '').trim();
+    if (rawServiceId) {
+      const svcCheck = validateIdentifierCode(rawServiceId, 'معرّف الخدمة');
+      if (!svcCheck.ok) {
+        res.status(400).json({ ok: false, error: svcCheck.error });
+        return;
+      }
+    }
+    const serviceId = rawServiceId;
     const forceRefresh = req.query.refresh === '1';
     const includeHidden = req.query.includeHidden === '1' && hasValidAdminSession(req);
 
@@ -528,33 +564,62 @@ export function registerProviderCatalogRoutes(app: Express): void {
       });
       return;
     }
+    const maintenanceError = checkMaintenanceForCaller(caller);
+    if (maintenanceError) {
+      res.status(503).json({ error: maintenanceError, maintenanceMode: true });
+      return;
+    }
     const { user } = caller;
     if (user.is_banned) {
       res.status(403).json({ error: 'تم حظر هذا الحساب من تنفيذ الطلبات.' });
       return;
     }
 
-    const cleanServiceId = String(serviceId ?? '').trim();
-    const cleanServiceName = String(serviceName ?? cleanServiceId).trim();
-    if (!cleanServiceId || !cleanServiceName) {
-      res.status(400).json({ error: 'يرجى تحديد الخدمة المطلوبة.' });
+    const serviceIdCheck = validateIdentifierCode(serviceId, 'معرّف الخدمة');
+    if (!serviceIdCheck.ok) {
+      res.status(400).json({ error: serviceIdCheck.error });
       return;
+    }
+    const cleanServiceId = serviceIdCheck.value;
+
+    const serviceNameCheck = validateCleanText(serviceName ?? cleanServiceId, {
+      fieldLabel: 'اسم الخدمة',
+      minLength: 1,
+      maxLength: 200,
+    });
+    if (!serviceNameCheck.ok) {
+      res.status(400).json({ error: serviceNameCheck.error });
+      return;
+    }
+    const cleanServiceName = serviceNameCheck.value;
+
+    const rawCountryId = String(countryId ?? '').trim();
+    if (rawCountryId) {
+      const countryCheck = validateIdentifierCode(rawCountryId, 'معرّف الدولة');
+      if (!countryCheck.ok) {
+        res.status(400).json({ error: countryCheck.error });
+        return;
+      }
     }
 
     const inferred = inferSmsCoordsFromName(`${cleanServiceName} ${countryName ?? ''}`);
-    const resolvedCountryId = String(countryId ?? '').trim() || inferred.countryId;
-
-    // Resolve authoritative server-side price from provider catalog/country pricing
-    const authoritativePricing = await resolveServerCatalogUnitPrice({
-      providerId: def.id,
-      serviceId: cleanServiceId,
-      countryId: def.category === 'sms' ? resolvedCountryId : undefined,
-      categoryType: def.category,
-      fallbackPriceHint: unitPrice,
-    });
-    const safePrice = authoritativePricing.price;
+    const resolvedCountryId = rawCountryId || inferred.countryId;
 
     if (def.category === 'sms') {
+      const authoritativePricing = await resolveServerCatalogUnitPrice({
+        providerId: def.id,
+        serviceId: cleanServiceId,
+        countryId: resolvedCountryId,
+        categoryType: 'sms',
+      });
+      if (!authoritativePricing.found) {
+        res.status(404).json({
+          error: 'الخدمة أو الدولة المطلوبة غير متوفرة حالياً لدى المزود.',
+        });
+        return;
+      }
+      const safePrice = authoritativePricing.price;
+
       if (user.balance < safePrice) {
         res.status(400).json({
           error: `رصيدك غير كافٍ! سعر الرقم $${formatUsdPrice(safePrice)} ورصيدك $${formatUsdPrice(user.balance)}.`,
@@ -618,13 +683,34 @@ export function registerProviderCatalogRoutes(app: Express): void {
       return;
     }
 
-    // SMM direct order with server-authoritative unit price and quantity range enforcement
+    // SMM direct order: validate target link and quantity syntax first, then resolve authoritative server price
     const linkCheck = validateSafeTargetLink(targetLink);
     if (!linkCheck.ok) {
       res.status(400).json({ error: linkCheck.error });
       return;
     }
-    const parsedQty = parsePositiveInt(quantity ?? 100) ?? 100;
+    const parsedQty =
+      quantity === undefined || quantity === null || String(quantity).trim() === ''
+        ? 100
+        : parsePositiveInt(quantity);
+    if (parsedQty === null) {
+      res.status(400).json({ error: 'الكمية يجب أن تكون رقماً صحيحاً موجباً.' });
+      return;
+    }
+
+    const authoritativePricing = await resolveServerCatalogUnitPrice({
+      providerId: def.id,
+      serviceId: cleanServiceId,
+      categoryType: 'smm',
+    });
+    if (!authoritativePricing.found) {
+      res.status(404).json({
+        error: 'الخدمة المطلوبة غير متوفرة حالياً في قائمة المزود.',
+      });
+      return;
+    }
+    const safePrice = authoritativePricing.price;
+
     const minAllowed = authoritativePricing.min ?? 1;
     const maxAllowed = authoritativePricing.max ?? 1_000_000;
     if (parsedQty < minAllowed || parsedQty > maxAllowed) {
@@ -711,7 +797,29 @@ export function registerProviderCatalogRoutes(app: Express): void {
       buttonRowWidth?: 'full' | 'half';
     };
 
-    let targetItems = items;
+    let targetItems = Array.isArray(items)
+      ? items
+          .filter(
+            (it) =>
+              it &&
+              typeof it.id === 'string' &&
+              typeof it.name === 'string' &&
+              Number.isFinite(Number(it.price)) &&
+              Number(it.price) >= 0 &&
+              Number(it.price) <= 100_000
+          )
+          .slice(0, 500)
+          .map((it) => ({
+            id: it.id.trim().slice(0, 80),
+            name: it.name.trim().slice(0, 140),
+            category: typeof it.category === 'string' ? it.category.trim().slice(0, 80) : undefined,
+            price: Number(it.price),
+            min: Number.isFinite(Number(it.min)) ? Math.max(1, Math.trunc(Number(it.min))) : undefined,
+            max: Number.isFinite(Number(it.max)) ? Math.max(1, Math.trunc(Number(it.max))) : undefined,
+            replyMessage:
+              typeof it.replyMessage === 'string' ? it.replyMessage.trim().slice(0, 1500) : null,
+          }))
+      : undefined;
     if ((!targetItems || targetItems.length === 0) && importTopCount && importTopCount > 0) {
       const catalog = await fetchProviderFullCatalog(providerId, false);
       if (!catalog.ok || catalog.items.length === 0) {
@@ -728,6 +836,7 @@ export function registerProviderCatalogRoutes(app: Express): void {
         price: it.sellPrice > 0 ? it.sellPrice : 0.65,
         min: it.min,
         max: it.max,
+        replyMessage: null,
       }));
     }
 
@@ -894,6 +1003,7 @@ export function registerProviderCatalogRoutes(app: Express): void {
         countryId: resolvedCountryId,
         categoryType: 'sms',
         fallbackPriceHint: body.unitPrice,
+        allowFallbackHint: true,
       });
       const safePrice = pricing.price;
 
@@ -996,6 +1106,7 @@ export function registerProviderCatalogRoutes(app: Express): void {
       serviceId: cleanServiceId,
       categoryType: 'smm',
       fallbackPriceHint: body.unitPrice,
+      allowFallbackHint: true,
     });
     const estimatedCost = Math.max(0.00001, roundUsdPrecision((pricing.price / 1000) * parsedQty));
 

@@ -17,6 +17,7 @@ import {
   updateSmsEndpointMapping,
   type CreateSmsEndpointMappingInput,
 } from '../services/smsProviderAbstraction.ts';
+import { sanitizePublicErrorMessage } from './sharedHelpers.ts';
 
 export function registerSmsConfigRoutes(app: Express): void {
   app.get('/api/sms-config/mappings', requireAdminAuth, (_req, res) => {
@@ -85,7 +86,7 @@ export function registerSmsConfigRoutes(app: Express): void {
       });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to run deferred cancellation sweep.',
+        error: sanitizePublicErrorMessage(err, 'Failed to run deferred cancellation sweep.'),
       });
     }
   });

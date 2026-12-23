@@ -64,6 +64,8 @@ export interface DepositRecord {
   receipt_note: string;
   receipt_file_id: string;
   status: 'pending' | 'approved' | 'rejected';
+  rejection_reason?: string | null;
+  reviewed_at?: string | null;
   created_at: string;
 }
 
@@ -131,6 +133,9 @@ export interface OrderRecord {
   smm_progress_pct?: number | null;
   smm_provider_status?: string | null;
   smm_last_checked_at?: string | null;
+  provider_cost?: number | null;
+  activation_expires_at?: string | null;
+  can_get_another_sms?: boolean | null;
   created_at: string;
 }
 
@@ -317,6 +322,7 @@ export type ProviderLogAction =
   | 'sms_buy'
   | 'sms_check'
   | 'sms_cancel'
+  | 'sms_replace'
   | 'smm_order'
   | 'smm_status'
   | 'balance_check'

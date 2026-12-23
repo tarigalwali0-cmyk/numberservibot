@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import { ADMIN_ID, BOT_TOKEN, CHANNEL_ID, isPlaceholderValue } from './config.ts';
 import {
   db,
+  type DeferredCancelRecord,
+  type DepositRecord,
   type OrderRecord,
   type RequiredChannelRecord,
   type ServiceApiType,
@@ -127,6 +129,7 @@ export interface TelegramApiResponse {
   result?: unknown;
   description?: string;
   error_code?: number;
+  parameters?: { retry_after?: number };
 }
 
 export type TelegramTransport = (
@@ -177,6 +180,7 @@ type ConversationState =
   | { type: 'adm_dep_text' }
   | { type: 'adm_sup_text' }
   | { type: 'adm_ref_text' }
+  | { type: 'adm_maintenance_text' }
   | { type: 'adm_reward_val' }
   | { type: 'adm_add_channel' }
   | { type: 'herosms_search' }
@@ -243,9 +247,141 @@ class TelegramBotBridge {
     }
   >();
   private customTransport: TelegramTransport | null = null;
+  private inflightCallbacks = new Set<string>();
+  private smsOrderCardMessages = new Map<number, { chatId: number; messageId: number }>();
 
   setApiTransport(transport: TelegramTransport | null): void {
     this.customTransport = transport;
+  }
+
+  private rememberSmsOrderCard(orderId: number, chatId: number, res: TelegramApiResponse | null): void {
+    const msgId = (res?.result as { message_id?: unknown } | undefined)?.message_id;
+    if (!res?.ok || typeof msgId !== 'number') return;
+    this.smsOrderCardMessages.set(orderId, { chatId, messageId: msgId });
+    if (this.smsOrderCardMessages.size > 500) {
+      const oldestKey = this.smsOrderCardMessages.keys().next().value;
+      if (oldestKey !== undefined) this.smsOrderCardMessages.delete(oldestKey);
+    }
+  }
+
+  private async sendSmsOrderCard(
+    chatId: number,
+    text: string,
+    orderId: number,
+    extraRows: InlineKeyboard = []
+  ): Promise<TelegramApiResponse | null> {
+    const kb: InlineKeyboard = [...buildSmsOrderActionKeyboard(orderId), ...extraRows];
+    const res = await this.sendMessage(chatId, text, kb, 'Markdown');
+    this.rememberSmsOrderCard(orderId, chatId, res);
+    return res;
+  }
+
+  private async markSmsOrderCardCompleted(
+    order: OrderRecord,
+    code: string,
+    overrideTarget?: { chatId: number; messageId: number }
+  ): Promise<void> {
+    const tracked = this.smsOrderCardMessages.get(order.id);
+    const targets: Array<{ chatId: number; messageId: number }> = [];
+    if (overrideTarget?.messageId) {
+      targets.push(overrideTarget);
+    }
+    if (
+      tracked &&
+      (!overrideTarget || tracked.chatId !== overrideTarget.chatId || tracked.messageId !== overrideTarget.messageId)
+    ) {
+      targets.push(tracked);
+    }
+    this.smsOrderCardMessages.delete(order.id);
+    if (targets.length === 0) return;
+
+    const safeService =
+      this.stripProviderMentionsForTelegram(order.service_name || '') || `طلب #${order.id}`;
+    const doneText =
+      '✅ *تم استلام كود التفعيل بنجاح!*\n' +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
+      `🏷️ *الخدمة:* ${safeService}\n` +
+      `📞 *الرقم:* \`${order.phone_number || '-'}\`\n` +
+      `🔑 *الكود (OTP):* \`${code}\``;
+    const doneKb: InlineKeyboard = [
+      [
+        { text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' },
+        { text: '🏠 القائمة الرئيسية', callback_data: 'main_menu', style: 'primary' },
+      ],
+    ];
+
+    for (const target of targets) {
+      const payload: Record<string, unknown> = {
+        chat_id: target.chatId,
+        message_id: target.messageId,
+        text: doneText,
+        parse_mode: 'Markdown',
+        reply_markup: { inline_keyboard: doneKb },
+      };
+      let res = await this.apiCall('editMessageText', payload);
+      if (res && !res.ok && /style|button|reply_markup/i.test(res.description || '')) {
+        payload.reply_markup = { inline_keyboard: stripInlineKeyboardStyles(doneKb) };
+        res = await this.apiCall('editMessageText', payload);
+      }
+      if (res && !res.ok && /can't parse entities/i.test(res.description || '')) {
+        delete payload.parse_mode;
+        await this.apiCall('editMessageText', payload);
+      }
+    }
+  }
+
+  private async markSmsOrderCardCancelled(
+    order: OrderRecord,
+    opts?: {
+      chatId?: number;
+      messageId?: number;
+      refundedAmount?: number;
+      newBalance?: number;
+      providerCancelQueued?: boolean;
+    }
+  ): Promise<void> {
+    const tracked =
+      this.smsOrderCardMessages.get(order.id) ??
+      (opts?.chatId && opts?.messageId
+        ? { chatId: opts.chatId, messageId: opts.messageId }
+        : undefined);
+    this.smsOrderCardMessages.delete(order.id);
+    if (!tracked) return;
+
+    const refund = opts?.refundedAmount ?? order.cost;
+    const bal = opts?.newBalance ?? db.getUser(order.user_id)?.balance ?? 0;
+    const bgNote = opts?.providerCancelQueued
+      ? '\n⏳ *حالة الطلب:* جاري إلغاء الحجز تلقائياً وسريعاً في الخلفية.'
+      : '';
+    const cancelText =
+      `❌ *تم إلغاء شراء الرقم #${order.id} فوراً واسترداد رصيدك بالكامل!*\n` +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `💰 *المبلغ المسترد للمحفظة:* \`+${this.fmtMoney(refund, order.user_id)}\`\n` +
+      `💵 *رصيد محفظتك الحالي:* \`${this.fmtMoney(bal, order.user_id)}\`\n` +
+      `🏦 *رسوم الإلغاء:* \`${this.fmtMoney(0, order.user_id)}\`` +
+      bgNote;
+    const cancelKb: InlineKeyboard = [
+      [{ text: '📱 شراء رقم جديد', callback_data: 'all_api_providers', style: 'success' }],
+      ...this.getBackMainButtonRow(),
+    ];
+
+    const payload: Record<string, unknown> = {
+      chat_id: tracked.chatId,
+      message_id: tracked.messageId,
+      text: cancelText,
+      parse_mode: 'Markdown',
+      reply_markup: { inline_keyboard: cancelKb },
+    };
+    let res = await this.apiCall('editMessageText', payload);
+    if (res && !res.ok && /style|button|reply_markup/i.test(res.description || '')) {
+      payload.reply_markup = { inline_keyboard: stripInlineKeyboardStyles(cancelKb) };
+      res = await this.apiCall('editMessageText', payload);
+    }
+    if (res && !res.ok && /can't parse entities/i.test(res.description || '')) {
+      delete payload.parse_mode;
+      await this.apiCall('editMessageText', payload);
+    }
   }
 
   clearConversations(): void {
@@ -257,6 +393,8 @@ class TelegramBotBridge {
     this.pendingServiceRedirects.clear();
     this.userNavStack.clear();
     this.userBrowseContext.clear();
+    this.inflightCallbacks.clear();
+    db.clearTelegramCallbackRateLimits();
   }
 
   isTokenConfigured(): boolean {
@@ -289,7 +427,23 @@ class TelegramBotBridge {
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(timeoutMs),
       });
-      return (await res.json()) as TelegramApiResponse;
+      const rawText = await res.text();
+      if (!rawText) {
+        return {
+          ok: false,
+          error_code: res.status,
+          description: `Empty Telegram response (HTTP ${res.status})`,
+        };
+      }
+      try {
+        return JSON.parse(rawText) as TelegramApiResponse;
+      } catch {
+        return {
+          ok: false,
+          error_code: res.status,
+          description: `Invalid Telegram JSON response (HTTP ${res.status})`,
+        };
+      }
     } catch (err) {
       return {
         ok: false,
@@ -350,8 +504,16 @@ class TelegramBotBridge {
         res = await this.apiCall('editMessageText', payload);
         if (res?.ok || /message is not modified/i.test(res?.description || '')) return res;
       }
-      // Fallback to sending a fresh message if the original message cannot be edited
-      return this.sendMessage(chatId, text, keyboard, parseMode);
+      // Fallback to sending a fresh message only when the original message truly cannot be edited
+      const finalDesc = res?.description || desc;
+      if (
+        /message to edit not found|message can't be edited|there is no text in the message|chat not found/i.test(
+          finalDesc
+        )
+      ) {
+        return this.sendMessage(chatId, text, keyboard, parseMode);
+      }
+      return res;
     }
     return res;
   }
@@ -362,7 +524,10 @@ class TelegramBotBridge {
     showAlert = false
   ): Promise<void> {
     const payload: Record<string, unknown> = { callback_query_id: callbackQueryId };
-    if (text) payload.text = text;
+    if (text) {
+      const clean = text.trim();
+      payload.text = clean.length > 200 ? `${clean.slice(0, 197)}...` : clean;
+    }
     if (showAlert) payload.show_alert = true;
     await this.apiCall('answerCallbackQuery', payload);
   }
@@ -913,6 +1078,7 @@ class TelegramBotBridge {
   }
 
   private async pollLoop() {
+    let errorStreak = 0;
     while (this.running) {
       try {
         const data = await this.apiCall(
@@ -926,6 +1092,7 @@ class TelegramBotBridge {
         );
         if (data?.ok && Array.isArray(data.result)) {
           this.lastError = null;
+          errorStreak = 0;
           for (const upd of data.result as TelegramUpdate[]) {
             this.offset = upd.update_id + 1;
             try {
@@ -935,15 +1102,23 @@ class TelegramBotBridge {
             }
           }
         } else if (data && !data.ok) {
+          errorStreak = Math.min(errorStreak + 1, 6);
           this.lastError = data.description || 'getUpdates error';
           if (data.error_code === 409) {
             await this.apiCall('deleteWebhook', { drop_pending_updates: false });
           }
-          await new Promise((r) => setTimeout(r, 3000));
+          const retryAfterSec = data.parameters?.retry_after;
+          const waitMs =
+            data.error_code === 429 && Number.isFinite(retryAfterSec)
+              ? Math.min(30000, Math.max(1000, Number(retryAfterSec) * 1000))
+              : Math.min(20000, 1500 * Math.pow(1.6, errorStreak - 1));
+          await new Promise((r) => setTimeout(r, Math.round(waitMs)));
         }
       } catch (err) {
+        errorStreak = Math.min(errorStreak + 1, 6);
         this.lastError = err instanceof Error ? err.message : 'Polling network error';
-        await new Promise((r) => setTimeout(r, 5000));
+        const waitMs = Math.min(20000, 2000 * Math.pow(1.6, errorStreak - 1));
+        await new Promise((r) => setTimeout(r, Math.round(waitMs)));
       }
     }
   }
@@ -1294,8 +1469,35 @@ class TelegramBotBridge {
     );
   }
 
+  private isMaintenanceActiveForUser(userId: number): boolean {
+    return userId !== ADMIN_ID && db.isMaintenanceModeEnabled();
+  }
+
+  private async sendMaintenanceNotice(chatId: number, callbackId?: string): Promise<void> {
+    const body = db.getMaintenanceMessage();
+    if (callbackId) {
+      await this.answerCallback(
+        callbackId,
+        '🛠️ البوت في حالة صيانة حالياً وستعود الخدمة بأقرب وقت.',
+        true
+      );
+    }
+    await this.sendMessage(
+      chatId,
+      `🛠️ البوت في حالة صيانة حالياً\n━━━━━━━━━━━━━━━━━━\n${body}`
+    );
+  }
+
   private getAdminDashboardKeyboard(): InlineKeyboard {
+    const maintOn = db.isMaintenanceModeEnabled();
     return [
+      [
+        {
+          text: maintOn ? '🟢 إيقاف الصيانة (تشغيل البوت)' : '🛠️ تفعيل وضع الصيانة',
+          callback_data: 'adm_toggle_maintenance',
+          style: maintOn ? 'success' : 'danger',
+        },
+      ],
       [
         {
           text: '🎛️ إدارة أزرار البوت (إضافة / حذف / ربط خدمة)',
@@ -1334,7 +1536,34 @@ class TelegramBotBridge {
       return;
     }
     if (update.callback_query) {
-      await this.handleCallbackQuery(update.callback_query);
+      const cq = update.callback_query;
+      const rateCheck = db.checkAndRecordTelegramCallbackRateLimit(cq.from.id, cq.data ?? '');
+      if (!rateCheck.allowed) {
+        await this.answerCallback(
+          cq.id,
+          `⏳ تم تقييد الضغط المتكرر مؤقتاً لحماية البوت. يرجى الانتظار ${rateCheck.retryAfterSec} ثانية.`,
+          true
+        );
+        return;
+      }
+      const lockKey = `${cq.from.id}:${cq.message?.message_id ?? 0}:${cq.data ?? ''}`;
+      if (cq.data && this.inflightCallbacks.has(lockKey)) {
+        await this.answerCallback(cq.id, '⏳ جاري تنفيذ طلبك بالفعل، يرجى الانتظار لحظة...');
+        return;
+      }
+      if (cq.data) this.inflightCallbacks.add(lockKey);
+      try {
+        await this.handleCallbackQuery(cq);
+      } catch (err) {
+        console.error('[TelegramBot] Callback error:', err);
+        await this.answerCallback(
+          cq.id,
+          '⚠️ حدث خطأ مؤقت أثناء معالجة الطلب. حاول مرة أخرى.',
+          true
+        );
+      } finally {
+        if (cq.data) this.inflightCallbacks.delete(lockKey);
+      }
     }
   }
 
@@ -1344,6 +1573,12 @@ class TelegramBotBridge {
     if (!from) return;
     const chatId = msg.chat.id;
     const text = (msg.text || '').trim();
+
+    if (this.isMaintenanceActiveForUser(from.id)) {
+      this.conversations.delete(from.id);
+      await this.sendMaintenanceNotice(chatId);
+      return;
+    }
 
     if (text.startsWith('/')) {
       const resolved = resolveIncomingBotCommand(text, db.getBotCommands(true));
@@ -1759,21 +1994,23 @@ class TelegramBotBridge {
       smsCountryId: countryId,
       providerId: provDef.id,
       providerName: provDef.name,
+      providerCost: execRes.providerCost ?? null,
+      activationExpiresAt: execRes.activationExpiresAt ?? null,
+      canGetAnotherSms: execRes.canGetAnotherSms ?? null,
     });
     if (!order) {
       await this.sendMessage(chatId, '⚠️ فشل إنشاء الطلب بسبب عدم كفاية الرصيد.');
       return;
     }
     const remBal = db.getUser(user.telegram_id)?.balance ?? 0;
-    await this.sendMessage(
+    await this.sendSmsOrderCard(
       chatId,
       '📱 *تم حجز الرقم عبر الأمر السريع بنجاح!*\n' +
         '━━━━━━━━━━━━━━━━━━\n' +
         `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
         `📞 *الرقم:* \`+${execRes.phoneNumber}\`\n` +
         `💰 *المخصوم:* \`${this.fmtMoney(unitPrice, user)}\` (المتبقي: \`${this.fmtMoney(remBal, user)}\`)`,
-      buildSmsOrderActionKeyboard(order.id),
-      'Markdown'
+      order.id
     );
   }
 
@@ -2571,9 +2808,13 @@ class TelegramBotBridge {
 
   private async showAdminDashboard(chatId: number, editMessageId?: number): Promise<void> {
     const stats = db.getTotalStats();
+    const maintStatus = db.isMaintenanceModeEnabled()
+      ? '🔴 مفعّل (البوت في الصيانة للعملاء)'
+      : '🟢 متوقف (البوت يعمل بشكل طبيعي)';
     const text =
       '⚙️ *لوحة تحكم الإدارة العليا (Admin Dashboard):*\n' +
       '━━━━━━━━━━━━━━━━━━\n' +
+      `🛠️ *حالة الصيانة:* ${maintStatus}\n` +
       `👥 *إجمالي المستخدمين:* \`${stats.total_users}\` مستخدم\n` +
       `📦 *إجمالي الطلبات:* \`${stats.total_orders}\` طلب\n` +
       `💵 *حجم مبيعات الخدمات:* \`$${formatUsdPrice(stats.orders_volume)}\`\n` +
@@ -2602,6 +2843,12 @@ class TelegramBotBridge {
 
     if (user.is_banned && from.id !== ADMIN_ID) {
       await this.answerCallback(cq.id, '⛔ حسابك محظور من استخدام البوت.', true);
+      return;
+    }
+
+    if (this.isMaintenanceActiveForUser(from.id)) {
+      this.conversations.delete(from.id);
+      await this.sendMaintenanceNotice(chatId, cq.id);
       return;
     }
 
@@ -2714,12 +2961,14 @@ class TelegramBotBridge {
       data === 'adm_check_herosms_bal' ||
       data === 'adm_check_jap_bal';
 
-    this.conversations.delete(from.id);
-    if (!data.startsWith('adm_addbtn_')) {
-      this.pendingNewButtonLabel.delete(from.id);
-    }
-    if (!data.startsWith('adm_addsvc_')) {
-      this.pendingNewServices.delete(from.id);
+    if (!passiveCardCallbacks) {
+      this.conversations.delete(from.id);
+      if (!data.startsWith('adm_addbtn_')) {
+        this.pendingNewButtonLabel.delete(from.id);
+      }
+      if (!data.startsWith('adm_addsvc_')) {
+        this.pendingNewServices.delete(from.id);
+      }
     }
 
     // ---- User Navigation ----
@@ -3435,6 +3684,9 @@ class TelegramBotBridge {
         let phoneNumber: string;
         let finalSmsCode = smsCode;
         let finalCountryId = countryCode;
+        let providerCost: number | null = null;
+        let activationExpiresAt: string | null = null;
+        let canGetAnotherSms: boolean | null = null;
 
         if (providerId === 'herosms') {
           if (!smsClient.isConfigured()) {
@@ -3471,6 +3723,9 @@ class TelegramBotBridge {
           }
           activationId = numberRes.data.id;
           phoneNumber = numberRes.data.phone;
+          providerCost = numberRes.data.cost ?? null;
+          activationExpiresAt = numberRes.data.expiresAt ?? null;
+          canGetAnotherSms = numberRes.data.canGetAnotherSms ?? null;
         } else {
           const execRes = await executeProviderSmsOrder(providerId, {
             serviceCode: smsCode,
@@ -3496,6 +3751,9 @@ class TelegramBotBridge {
           phoneNumber = execRes.phoneNumber;
           finalSmsCode = execRes.smsServiceCode ?? smsCode;
           finalCountryId = execRes.smsCountryId ?? countryCode;
+          providerCost = execRes.providerCost ?? null;
+          activationExpiresAt = execRes.activationExpiresAt ?? null;
+          canGetAnotherSms = execRes.canGetAnotherSms ?? null;
         }
 
         const order = db.createOrder({
@@ -3510,6 +3768,9 @@ class TelegramBotBridge {
           smsCountryId: finalCountryId,
           providerId,
           providerName,
+          providerCost,
+          activationExpiresAt,
+          canGetAnotherSms,
         });
         if (!order) {
           await this.sendMessage(chatId, '⚠️ فشل تنفيذ الطلب بسبب عدم كفاية الرصيد.');
@@ -3519,7 +3780,7 @@ class TelegramBotBridge {
         await this.notifyPublicChannelOfPurchase(order);
         const remBal = db.getUser(user.telegram_id)?.balance ?? 0;
 
-        await this.sendMessage(
+        await this.sendSmsOrderCard(
           chatId,
           '📱 *تم استخراج الرقم بنجاح!*\n' +
             '━━━━━━━━━━━━━━━━━━\n' +
@@ -3531,8 +3792,7 @@ class TelegramBotBridge {
             '━━━━━━━━━━━━━━━━━━\n' +
             '⏳ *كود التفعيل (SMS):* `بانتظار وصول الكود...`\n' +
             '💡 الاستبدال يتم فقط عند اختيارك عبر الضغط على «تغيير الرقم».',
-          buildSmsOrderActionKeyboard(order.id),
-          'Markdown'
+          order.id
         );
         return;
       }
@@ -3553,53 +3813,110 @@ class TelegramBotBridge {
       const raw = data.replace(/^chk_sms_/, '').replace(/^check_sms_/, '');
       const { orderId, activationHint } = parseSmsCallbackOrderId(raw);
       const order = orderId ? db.getOrderById(orderId) : null;
+
       if (order && order.user_id !== from.id && from.id !== ADMIN_ID) {
         await this.answerCallback(cq.id, '⛔ لا تملك صلاحية فحص هذا الطلب.', true);
         return;
       }
-      const activationId = order?.activation_id || activationHint || '';
-      if (!activationId) {
+
+      // Legacy callback button without stored order record (activationHint only)
+      if (!order && activationHint) {
+        const legacyRes = await smsClient.getStatusAndCode(activationHint);
+        if (legacyRes.status === 'ok' && legacyRes.code) {
+          await smsClient.setStatus(activationHint, 6).catch(() => {});
+          await this.answerCallback(cq.id, '🎉 وصل كود التفعيل!');
+          await this.sendMessage(
+            chatId,
+            `🎉 *وصل كود التفعيل بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 *الكود:* \`${legacyRes.code}\``,
+            undefined,
+            'Markdown'
+          );
+        } else if (legacyRes.status === 'cancelled') {
+          await this.answerCallback(cq.id, '⚠️ تم إلغاء هذا الرقم مسبقاً.', true);
+        } else if (legacyRes.status === 'error') {
+          await this.answerCallback(
+            cq.id,
+            `⚠️ ${this.stripProviderMentionsForTelegram(legacyRes.message || '') || 'تعذر التحقق من الكود حالياً.'}`,
+            true
+          );
+        } else {
+          await this.answerCallback(
+            cq.id,
+            '⏳ لم يصل الكود بعد! يمكنك الانتظار قليلاً أو الضغط على «تغيير الرقم».',
+            true
+          );
+        }
+        return;
+      }
+
+      if (!order || !order.activation_id) {
         await this.answerCallback(cq.id, '⚠️ تعذر تحديد رقم التفعيل لهذا الطلب.', true);
         return;
       }
 
-      if (order?.sms_code) {
-        await this.answerCallback(cq.id, `🎉 الكود: ${order.sms_code}`, true);
-        return;
-      }
-      if (order?.status === 'cancelled') {
+      if (order.status === 'cancelled') {
+        this.smsOrderCardMessages.delete(order.id);
         await this.answerCallback(cq.id, '⚠️ تم إلغاء هذا الطلب مسبقاً.', true);
         return;
       }
 
-      const provider = order ? resolveProviderForOrder(order) : null;
-      const providerId = provider?.id ?? 'herosms';
-      let res: { status: 'ok' | 'waiting' | 'cancelled' | 'error'; code?: string; message?: string };
-
-      if (providerId === 'herosms') {
-        res = await smsClient.getStatusAndCode(activationId);
-        if (res.status === 'ok' && res.code) {
-          await smsClient.setStatus(activationId, 6);
-        }
-      } else {
-        res = await checkProviderSmsCode(providerId, activationId);
+      if (order.sms_code || order.status === 'completed') {
+        const existingCode = order.sms_code || '-';
+        await this.answerCallback(cq.id, `🎉 الكود: ${existingCode}`, true);
+        await this.markSmsOrderCardCompleted(order, existingCode, { chatId, messageId: msgId });
+        return;
       }
 
+      const { checkSmsActivationCodeUnified } = await import('./routes/sharedHelpers.ts');
+      const res = await checkSmsActivationCodeUnified(order, { skipTelegramNotify: true });
+
       if (res.status === 'ok' && res.code) {
-        db.completeSmsOrder(orderId, res.code);
+        const shouldSendPush = db.markOrderStatusNotified(order.id, 'completed');
         await this.answerCallback(cq.id, '🎉 وصل كود التفعيل!');
-        await this.sendMessage(
-          chatId,
-          `🎉 *وصل كود التفعيل بنجاح!*\n━━━━━━━━━━━━━━━━━━\n📞 *الرقم:* \`${order?.phone_number || '-'}\`\n🔢 *الكود:* \`${res.code}\`\n🔢 *رقم الطلب:* \`#${orderId}\``,
-          undefined,
-          'Markdown'
-        );
+        await this.markSmsOrderCardCompleted(res.order, res.code, { chatId, messageId: msgId });
+        if (shouldSendPush) {
+          await this.sendMessage(
+            chatId,
+            `🎉 *وصل كود التفعيل بنجاح!*\n━━━━━━━━━━━━━━━━━━\n📞 *الرقم:* \`${res.order.phone_number || '-'}\`\n🔢 *الكود:* \`${res.code}\`\n🔢 *رقم الطلب:* \`#${res.order.id}\``,
+            [[{ text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' }]],
+            'Markdown'
+          );
+        }
       } else if (res.status === 'cancelled') {
-        await this.answerCallback(cq.id, '⚠️ تم إلغاء هذا الرقم مسبقاً.', true);
+        if (res.order.status === 'cancelled') {
+          const newBal = db.getUser(res.order.user_id)?.balance ?? 0;
+          const shouldSendPush = db.markOrderStatusNotified(res.order.id, 'cancelled');
+          await this.answerCallback(cq.id, '💰 تم إلغاء الرقم لدى المزود واسترداد المبلغ لمحفظتك!', true);
+          await this.markSmsOrderCardCancelled(res.order, {
+            chatId,
+            messageId: msgId,
+            refundedAmount: res.order.cost,
+            newBalance: newBal,
+          });
+          if (shouldSendPush) {
+            await this.sendMessage(
+              chatId,
+              `💰 *تم إلغاء الرقم واسترداد الرصيد تلقائياً (#${res.order.id})*\n` +
+                '━━━━━━━━━━━━━━━━━━\n' +
+                `${this.stripProviderMentionsForTelegram(res.message || 'تم إلغاء الرقم أو انتهت صلاحيته.')}\n` +
+                `💵 *المبلغ المسترد:* \`${this.fmtMoney(res.order.cost, chatId)}\`\n` +
+                `💳 *رصيدك الحالي:* \`${this.fmtMoney(newBal, chatId)}\``,
+              [[{ text: '📱 تصفح برمجيات الأرقام', callback_data: 'all_api_providers', style: 'success' }]],
+              'Markdown'
+            );
+          }
+        } else {
+          await this.answerCallback(cq.id, '⚠️ تم إلغاء هذا الرقم لدى المزود أو انتهت صلاحيته.', true);
+        }
+      } else if (res.status === 'error') {
+        const cleanErr =
+          this.stripProviderMentionsForTelegram(res.message || '') ||
+          'تعذر التحقق من الكود حالياً، حاول مرة أخرى بعد لحظات.';
+        await this.answerCallback(cq.id, `⚠️ ${cleanErr}`, true);
       } else {
         await this.answerCallback(
           cq.id,
-          '⏳ لم يصل الكود بعد! يمكنك الانتظار قليلاً أو الضغط على «تغيير الرقم».',
+          '⏳ لم يصل الكود بعد! انتظر لحظات (سيصلك تلقائياً عند الوصول) أو اضغط على «تغيير الرقم».',
           true
         );
       }
@@ -3637,6 +3954,7 @@ class TelegramBotBridge {
         const oldLine = bgQueued
           ? `🛡️ *الرقم السابق:* ~\`${result.oldPhone || '-'}\`~ (يتم إلغاؤه تلقائياً في الخلفية فور انتهاء المهلة)\n`
           : `🚫 *الرقم السابق (ملغي مجاناً):* ~\`${result.oldPhone || '-'}\`~\n`;
+        this.smsOrderCardMessages.set(result.order.id, { chatId, messageId: msgId });
         await this.editMessage(
           chatId,
           msgId,
@@ -3703,6 +4021,31 @@ class TelegramBotBridge {
         return;
       }
 
+      if (result.status === 'cancel_failed' && result.stackedLimitReached && result.order) {
+        const waitSec = result.retryAfterSeconds ?? 120;
+        const countInfo = `${result.pendingBackgroundCount ?? 5}/${result.maxStackedSwaps ?? 5}`;
+        await this.answerCallback(
+          cq.id,
+          '⏳ تم الوصول للحد الأقصى (5 أرقام قيد الإلغاء). يرجى الانتظار لمدة دقيقتين ثم المحاولة مرة أخرى.',
+          true
+        );
+        this.smsOrderCardMessages.set(result.order.id, { chatId, messageId: msgId });
+        await this.editMessage(
+          chatId,
+          msgId,
+          `⏳ *يرجى الانتظار لمدة دقيقتين ثم المحاولة مرة أخرى (#${result.order.id})*\n` +
+            '━━━━━━━━━━━━━━━━━━\n' +
+            `📞 *الرقم الحالي:* \`${result.order.phone_number || '-'}\`\n` +
+            `🔄 *الأرقام قيد الإلغاء بالخلفية:* \`${countInfo}\`\n` +
+            `⏱️ *مدة الانتظار:* \`دقيقتين (${waitSec} ثانية)\`\n` +
+            '━━━━━━━━━━━━━━━━━━\n' +
+            '💡 تم تكديس 5 أرقام قيد الإلغاء التلقائي بالخلفية. انتظر دقيقتين ريثما يكتمل إلغاؤها ثم اضغط على «تغيير الرقم» للمحاولة مرة أخرى.',
+          buildSmsOrderActionKeyboard(result.order.id),
+          'Markdown'
+        );
+        return;
+      }
+
       await this.answerCallback(
         cq.id,
         `⚠️ ${result.error || 'تعذر استبدال الرقم حالياً.'}`,
@@ -3720,6 +4063,8 @@ class TelegramBotBridge {
       });
 
       if (result.status === 'cancelled') {
+        this.smsOrderCardMessages.delete(orderId);
+        db.markOrderStatusNotified(orderId, 'cancelled');
         const bgNote = result.providerCancelQueued
           ? '\n⏳ *حالة الطلب:* جاري إلغاء الحجز تلقائياً وسريعاً في الخلفية.'
           : '';
@@ -3748,12 +4093,17 @@ class TelegramBotBridge {
 
       if (result.status === 'code_already_arrived' && result.code) {
         await this.answerCallback(cq.id, `🎉 وصل الكود: ${result.code}`, true);
-        await this.sendMessage(
-          chatId,
-          `🎉 *وصل كود التفعيل بالفعل!*\n🔢 *الكود:* \`${result.code}\`\n🔢 *رقم الطلب:* \`#${orderId}\``,
-          undefined,
-          'Markdown'
-        );
+        if (result.order) {
+          await this.markSmsOrderCardCompleted(result.order, result.code, { chatId, messageId: msgId });
+        }
+        if (db.markOrderStatusNotified(orderId, 'completed')) {
+          await this.sendMessage(
+            chatId,
+            `🎉 *وصل كود التفعيل بالفعل!*\n🔢 *الكود:* \`${result.code}\`\n🔢 *رقم الطلب:* \`#${orderId}\``,
+            [[{ text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' }]],
+            'Markdown'
+          );
+        }
         return;
       }
 
@@ -4691,6 +5041,7 @@ class TelegramBotBridge {
           [{ text: '💳 رسالة شحن الرصيد', callback_data: 'adm_start_edit_dep_text', style: 'primary' }],
           [{ text: '💬 رسالة الدعم الفني', callback_data: 'adm_start_edit_sup_text', style: 'primary' }],
           [{ text: '👥 رسالة الإحالة', callback_data: 'adm_start_edit_ref_text', style: 'primary' }],
+          [{ text: '🛠️ رسالة وضع الصيانة', callback_data: 'adm_start_edit_maintenance_text', style: 'primary' }],
           [{ text: '🎁 تعديل قيمة مكافأة الإحالة ($)', callback_data: 'adm_start_edit_reward', style: 'primary' }],
           [{ text: '🔙 العودة للوحة الإدارة', callback_data: 'admin_dashboard', style: 'danger' }],
         ],
@@ -4723,6 +5074,11 @@ class TelegramBotBridge {
       adm_start_edit_ref_text: {
         state: { type: 'adm_ref_text' },
         prompt: 'أرسل نص الإحالة الجديد (المتغيرات: {link}, {reward}, {count}, {earnings}):',
+        cancelCb: 'adm_manage_texts',
+      },
+      adm_start_edit_maintenance_text: {
+        state: { type: 'adm_maintenance_text' },
+        prompt: 'أرسل نص رسالة الصيانة الذي سيظهر للعملاء عند تفعيل وضع الصيانة:',
         cancelCb: 'adm_manage_texts',
       },
       adm_start_edit_reward: {
@@ -4850,6 +5206,21 @@ class TelegramBotBridge {
     if (data === 'adm_manage_channels') {
       await this.answerCallback(cq.id);
       await this.showManageChannels(chatId, msgId);
+      return;
+    }
+
+    if (data === 'adm_toggle_maintenance') {
+      const current = db.isMaintenanceModeEnabled();
+      const nextVal = current ? '0' : '1';
+      db.setSetting('maintenance_mode', nextVal);
+      await this.answerCallback(
+        cq.id,
+        nextVal === '1'
+          ? '🛠️ تم تفعيل وضع الصيانة! سيظهر للعملاء إشعار الصيانة.'
+          : '🟢 تم إيقاف وضع الصيانة وعاد البوت للعمل بشكل طبيعي.',
+        true
+      );
+      await this.showAdminDashboard(chatId, msgId);
       return;
     }
 
@@ -5559,8 +5930,8 @@ class TelegramBotBridge {
       return;
     }
 
-    // ---- Admin-Only Conversations ----
-    if (from.id !== ADMIN_ID) {
+    // ---- Admin-Only Conversations (must not block customer live search/order flows below) ----
+    if (state.type.startsWith('adm_') && from.id !== ADMIN_ID) {
       this.conversations.delete(from.id);
       return;
     }
@@ -6131,6 +6502,14 @@ class TelegramBotBridge {
       db.setSetting('referral_text', text);
       this.conversations.delete(from.id);
       await this.sendMessage(chatId, '✅ تم حفظ رسالة الإحالة بنجاح!', [
+        [{ text: '🔙 العودة لإدارة النصوص', callback_data: 'adm_manage_texts', style: 'danger' }],
+      ]);
+      return;
+    }
+    if (state.type === 'adm_maintenance_text') {
+      db.setSetting('maintenance_text', text);
+      this.conversations.delete(from.id);
+      await this.sendMessage(chatId, '✅ تم حفظ رسالة وضع الصيانة بنجاح!', [
         [{ text: '🔙 العودة لإدارة النصوص', callback_data: 'adm_manage_texts', style: 'danger' }],
       ]);
       return;
@@ -6764,7 +7143,7 @@ class TelegramBotBridge {
     await this.notifyPublicChannelOfPurchase(order);
     const remBal = db.getUser(user.telegram_id)?.balance ?? 0;
 
-    await this.sendMessage(
+    await this.sendSmsOrderCard(
       chatId,
       '📱 *تم استخراج الرقم بنجاح!*\n' +
         '━━━━━━━━━━━━━━━━━━\n' +
@@ -6776,8 +7155,7 @@ class TelegramBotBridge {
         '━━━━━━━━━━━━━━━━━━\n' +
         '⏳ *كود التفعيل (SMS):* `بانتظار وصول الكود...`\n' +
         '💡 الاستبدال يتم فقط عند اختيارك عبر الضغط على «تغيير الرقم».',
-      buildSmsOrderActionKeyboard(order.id),
-      'Markdown'
+      order.id
     );
   }
 
@@ -7004,17 +7382,22 @@ class TelegramBotBridge {
       orderKb.push([
         { text: '🔍 متابعة كمية الوصول والمتبقي', callback_data: `check_smm_${order.id}`, style: 'primary' },
       ]);
-    } else if (order.api_type === 'sms' && order.status === 'processing') {
       orderKb.push([
-        { text: '📩 استلام الكود', callback_data: `chk_sms_${order.id}`, style: 'success' },
-        { text: '🔄 تغيير الرقم', callback_data: `swap_sms_${order.id}`, style: 'primary' },
+        { text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' },
+        { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
       ]);
+      await this.sendMessage(chatId, successText, orderKb, 'Markdown');
+    } else if (order.api_type === 'sms' && order.status === 'processing') {
+      await this.sendSmsOrderCard(chatId, successText, order.id, [
+        [{ text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' }],
+      ]);
+    } else {
+      orderKb.push([
+        { text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' },
+        { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
+      ]);
+      await this.sendMessage(chatId, successText, orderKb, 'Markdown');
     }
-    orderKb.push([
-      { text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' },
-      { text: '🔙 القائمة الرئيسية', callback_data: 'main_menu', style: 'danger' },
-    ]);
-    await this.sendMessage(chatId, successText, orderKb, 'Markdown');
 
     // Notify Admin
     await this.sendMessage(
@@ -7463,6 +7846,9 @@ class TelegramBotBridge {
       smsCountryId: buyRes.smsCountryId ?? countryId,
       providerId,
       providerName: provName,
+      providerCost: buyRes.providerCost ?? null,
+      activationExpiresAt: buyRes.activationExpiresAt ?? null,
+      canGetAnotherSms: buyRes.canGetAnotherSms ?? null,
     });
 
     if (!order) {
@@ -7473,7 +7859,7 @@ class TelegramBotBridge {
     await this.notifyPublicChannelOfPurchase(order);
     const remaining = db.getUser(from.id)?.balance ?? 0;
 
-    await this.sendMessage(
+    await this.sendSmsOrderCard(
       chatId,
       '✅ *تم حجز الرقم الفوري بنجاح!*\n' +
         '━━━━━━━━━━━━━━━━━━\n' +
@@ -7484,8 +7870,7 @@ class TelegramBotBridge {
         `💰 *المبلغ المخصوم:* \`${this.fmtMoney(sellPrice, user)}\`\n` +
         `💵 *الرصيد المتبقي:* \`${this.fmtMoney(remaining, user)}\`\n\n` +
         '💡 الاستبدال يتم فقط عند اختيارك عبر زر «تغيير الرقم». تحكم بالرقم من الأزرار أدناه:',
-      buildSmsOrderActionKeyboard(order.id),
-      'Markdown'
+      order.id
     );
 
     await this.sendMessage(
@@ -7694,17 +8079,31 @@ class TelegramBotBridge {
     await this.sendOrEdit(chatId, msgId, text, kb, 'Markdown');
   }
 
+  private stripProviderMentionsForTelegram(raw: string): string {
+    return raw
+      .replace(/\[(?:Hero-SMS|GrizzlySMS|Grizzly SMS|5sim|SMSPool|Vak-SMS|JustAnotherPanel|JAP|Peakerr|SMMKings|BulkFollows)[^\]]*\]\s*/gi, '')
+      .replace(/\b(?:Hero-SMS|GrizzlySMS|Grizzly SMS|5sim|SMSPool|Vak-SMS|JustAnotherPanel|JAP|Peakerr|SMMKings|BulkFollows)\b/gi, '')
+      .replace(/hero-sms\.com|justanotherpanel\.com/gi, '')
+      .replace(/المزود/gi, 'الخدمة')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
   /**
    * Pushes real-time Telegram notifications to the buyer when the zero-fee auto-replace
    * watchdog swaps a banned/timed-out number, delivers an OTP, or refunds stock-out.
    */
   public async notifyWatchdogOrderEvent(event: WatchdogOrderEvent): Promise<void> {
-    if (!this.getStatus().configured) return;
+    if (!this.isTokenConfigured() && !this.customTransport) return;
     const chatId = event.order.user_id;
     if (!chatId) return;
 
     try {
       if (event.type === 'code_received' && event.code) {
+        await this.markSmsOrderCardCompleted(event.order, event.code);
+        if (!db.markOrderStatusNotified(event.order.id, 'completed')) {
+          return;
+        }
         await this.sendMessage(
           chatId,
           `🎉 *وصل كود التفعيل تلقائياً!*\n` +
@@ -7712,7 +8111,7 @@ class TelegramBotBridge {
             `🔢 *رقم الطلب:* \`#${event.order.id}\`\n` +
             `📞 *الرقم:* \`${event.order.phone_number || '-'}\`\n` +
             `🔑 *الكود (OTP):* \`${event.code}\``,
-          undefined,
+          [[{ text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' }]],
           'Markdown'
         );
         return;
@@ -7740,19 +8139,179 @@ class TelegramBotBridge {
       }
 
       if (event.type === 'cancelled_and_refunded') {
+        await this.markSmsOrderCardCancelled(event.order, {
+          refundedAmount: event.refundedAmount,
+          newBalance: event.newBalance,
+        });
+        db.markOrderStatusNotified(event.order.id, 'cancelled');
         await this.sendMessage(
           chatId,
           `💰 *تم إلغاء الرقم واسترداد 100% من الرصيد (#${event.order.id})*\n` +
             '━━━━━━━━━━━━━━━━━━\n' +
-            `${event.error || 'لا تتوفر أرقام بديلة حالياً.'}\n` +
+            `${this.stripProviderMentionsForTelegram(event.error || 'لا تتوفر أرقام بديلة حالياً.')}\n` +
             `💵 *المبلغ المسترد:* \`${this.fmtMoney(event.refundedAmount ?? 0, chatId)}\`\n` +
             `💳 *رصيدك الحالي:* \`${this.fmtMoney(event.newBalance ?? 0, chatId)}\``,
           [[{ text: '📱 تصفح برمجيات الأرقام', callback_data: 'all_api_providers', style: 'success' }]],
           'Markdown'
         );
+        return;
       }
     } catch {
       // Never crash watchdog if Telegram delivery fails for a simulated test user ID
+    }
+  }
+
+  /**
+   * Sends an instant Telegram notification to the customer when an admin approves or rejects
+   * a wallet deposit from the web Admin Dashboard.
+   */
+  public async notifyCustomerDepositDecision(
+    dep: DepositRecord,
+    approved: boolean,
+    rejectionReason?: string | null
+  ): Promise<boolean> {
+    if (!this.isTokenConfigured() && !this.customTransport) return false;
+    if (!dep.user_id) return false;
+
+    try {
+      const newBal = db.getUser(dep.user_id)?.balance ?? 0;
+      const rawReason = String(rejectionReason ?? dep.rejection_reason ?? '').trim();
+      const safeReason = rawReason.replace(/[*_`[\]]/g, '').slice(0, 280);
+      const reasonLine = safeReason ? `\n📝 *السبب:* ${safeReason}` : '';
+      const msg = approved
+        ? `🎉 *تم تأكيد إيداع رصيدك بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 *رقم طلب الشحن:* \`#${dep.id}\`\n💰 *المبلغ المضاف:* \`${this.fmtMoney(dep.amount, dep.user_id)}\`\n💵 *رصيدك الحالي:* \`${this.fmtMoney(newBal, dep.user_id)}\``
+        : `⚠️ *نأسف، تم رفض طلب شحن الرصيد رقم \`#${dep.id}\`.*${reasonLine}\nيرجى مراجعة الدعم الفني للاستفسار أو إرسال إيصال واضح.`;
+
+      const res = await this.sendMessage(
+        dep.user_id,
+        msg,
+        [[{ text: '🏠 القائمة الرئيسية', callback_data: 'main_menu', style: 'primary' }]],
+        'Markdown'
+      );
+      return Boolean(res?.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Pushes a deduplicated Telegram notification to the customer whenever an order transitions
+   * to a new milestone (OTP arrived, order completed, or order cancelled & refunded).
+   * Never mentions external provider names.
+   */
+  public async notifyCustomerOrderStatusUpdate(
+    order: OrderRecord,
+    opts?: {
+      code?: string;
+      refundedAmount?: number;
+      newBalance?: number;
+      delivered?: number | null;
+      remainsCount?: number | null;
+      progressPct?: number | null;
+      statusLabelAr?: string;
+      deduplicateKey?: string;
+    }
+  ): Promise<boolean> {
+    if (!this.isTokenConfigured() && !this.customTransport) return false;
+    if (!order.user_id) return false;
+
+    const statusKey = opts?.deduplicateKey || order.status;
+    if (!db.markOrderStatusNotified(order.id, statusKey)) {
+      return false;
+    }
+
+    try {
+      const safeServiceName =
+        this.stripProviderMentionsForTelegram(order.service_name || '') || `طلب #${order.id}`;
+
+      if (order.status === 'completed' && (opts?.code || order.sms_code)) {
+        const otp = String(opts?.code || order.sms_code);
+        await this.markSmsOrderCardCompleted(order, otp);
+        const res = await this.sendMessage(
+          order.user_id,
+          `🎉 *وصل كود التفعيل بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 *رقم الطلب:* \`#${order.id}\`\n🛍️ *الخدمة:* ${safeServiceName}\n📞 *الرقم:* \`${order.phone_number || '-'}\`\n🔑 *الكود (OTP):* \`${otp}\``,
+          [[{ text: '📋 طلباتي', callback_data: 'my_orders', style: 'primary' }]],
+          'Markdown'
+        );
+        return Boolean(res?.ok);
+      }
+
+      if (order.status === 'completed') {
+        const deliveredVal = opts?.delivered ?? order.smm_delivered;
+        const progressVal = opts?.progressPct ?? order.smm_progress_pct;
+        const progressLine =
+          deliveredVal !== null && deliveredVal !== undefined
+            ? `\n✅ *كمية الوصول:* \`${deliveredVal.toLocaleString('en-US')}\` / \`${order.quantity.toLocaleString('en-US')}\` (${progressVal ?? 100}%)`
+            : `\n📦 *الكمية:* \`${order.quantity.toLocaleString('en-US')}\``;
+
+        const res = await this.sendMessage(
+          order.user_id,
+          `✅ *تم اكتمال طلبك بنجاح!*\n━━━━━━━━━━━━━━━━━━\n🔢 *رقم الطلب:* \`#${order.id}\`\n🛍️ *الخدمة:* ${safeServiceName}${progressLine}\n💰 *التكلفة:* \`${this.fmtMoney(order.cost, order.user_id)}\``,
+          [[{ text: '📋 عرض سجل طلباتي', callback_data: 'my_orders', style: 'success' }]],
+          'Markdown'
+        );
+        return Boolean(res?.ok);
+      }
+
+      if (order.status === 'cancelled') {
+        const refund = opts?.refundedAmount ?? order.cost;
+        const bal = opts?.newBalance ?? db.getUser(order.user_id)?.balance ?? 0;
+        await this.markSmsOrderCardCancelled(order, {
+          refundedAmount: refund,
+          newBalance: bal,
+        });
+        const res = await this.sendMessage(
+          order.user_id,
+          `🔄 *تم إلغاء الطلب واسترداد الرصيد*\n━━━━━━━━━━━━━━━━━━\n🔢 *رقم الطلب:* \`#${order.id}\`\n🛍️ *الخدمة:* ${safeServiceName}\n💵 *المبلغ المسترد:* \`${this.fmtMoney(refund, order.user_id)}\`\n💳 *رصيدك الحالي:* \`${this.fmtMoney(bal, order.user_id)}\``,
+          [[{ text: '📋 عرض سجل طلباتي', callback_data: 'my_orders', style: 'primary' }]],
+          'Markdown'
+        );
+        return Boolean(res?.ok);
+      }
+
+      const statusText = this.stripProviderMentionsForTelegram(opts?.statusLabelAr || order.status);
+      const res = await this.sendMessage(
+        order.user_id,
+        `🔔 *تحديث جديد على طلبك*\n━━━━━━━━━━━━━━━━━━\n🔢 *رقم الطلب:* \`#${order.id}\`\n🛍️ *الخدمة:* ${safeServiceName}\n📌 *الحالة الحالية:* ${statusText}`,
+        [[{ text: '📋 عرض سجل طلباتي', callback_data: 'my_orders', style: 'primary' }]],
+        'Markdown'
+      );
+      return Boolean(res?.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Notifies the store administrator via Telegram whenever a background deferred cancellation
+   * fails after max attempts or expires before provider unlock completes.
+   */
+  public async notifyAdminDeferredCancelAlert(
+    job: DeferredCancelRecord,
+    kind: 'failed' | 'expired'
+  ): Promise<void> {
+    if (!ADMIN_ID) return;
+    if (!this.isTokenConfigured() && !this.customTransport) return;
+
+    try {
+      const title =
+        kind === 'failed'
+          ? '⚠️ *تنبيه إداري: فشل إلغاء رقم بالخلفية بعد استنفاد المحاولات*'
+          : '⏰ *تنبيه إداري: انتهت مهلة الإلغاء الخلفي لرقم*';
+      const msg =
+        `${title}\n` +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        `🔢 *رقم الطلب:* \`#${job.order_id}\`\n` +
+        `👤 *معرف العميل:* \`${job.user_id}\`\n` +
+        `🌐 *المزود:* \`${job.provider_name}\`\n` +
+        `🆔 *رقم التفعيل:* \`${job.activation_id}\`\n` +
+        `📞 *الرقم:* \`${job.phone_number}\`\n` +
+        `🔁 *المحاولات:* \`${job.attempts}/${job.max_attempts}\`\n` +
+        `📌 *السبب:* \`${job.reason}\`\n` +
+        `❗ *آخر خطأ:* ${job.last_error || 'غير محدد'}`;
+      await this.sendMessage(ADMIN_ID, msg, undefined, 'Markdown');
+    } catch {
+      // Never throw from background admin alert
     }
   }
 }

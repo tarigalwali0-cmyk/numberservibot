@@ -106,6 +106,45 @@ export function createDefaultSystemButtonsConfig(): DefaultSystemButtonsConfig {
   };
 }
 
+export function normalizeDefaultSystemButtonsConfig(raw: unknown): DefaultSystemButtonsConfig {
+  const base = createDefaultSystemButtonsConfig();
+  if (!raw || typeof raw !== 'object') return base;
+  const obj = raw as Record<string, unknown>;
+
+  const sanitizeList = <K extends string>(
+    defaults: DefaultSystemButtonItem<K>[],
+    incoming: unknown
+  ): DefaultSystemButtonItem<K>[] => {
+    if (!Array.isArray(incoming)) return defaults;
+    const byKey = new Map<string, Record<string, unknown>>();
+    for (const item of incoming) {
+      if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).key === 'string') {
+        byKey.set(String((item as Record<string, unknown>).key), item as Record<string, unknown>);
+      }
+    }
+    return defaults.map((defItem) => {
+      const override = byKey.get(defItem.key);
+      if (!override) return defItem;
+      const cleanLabel =
+        typeof override.label === 'string' && override.label.trim()
+          ? override.label.trim().slice(0, 64)
+          : defItem.label;
+      const cleanStyle = normalizeBotButtonStyle(override.button_style) ?? defItem.button_style;
+      return {
+        ...defItem,
+        label: cleanLabel,
+        is_active: override.is_active !== undefined ? Boolean(override.is_active) : defItem.is_active,
+        ...(cleanStyle ? { button_style: cleanStyle } : {}),
+      };
+    });
+  };
+
+  return {
+    smsOrderButtons: sanitizeList(base.smsOrderButtons, obj.smsOrderButtons),
+    navButtons: sanitizeList(base.navButtons, obj.navButtons),
+  };
+}
+
 export function validateDefaultSystemButtonPatch(input: {
   label?: unknown;
   is_active?: unknown;

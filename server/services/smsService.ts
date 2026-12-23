@@ -1,6 +1,7 @@
 import { HERO_SMS_API_KEY, isPlaceholderValue } from '../config.ts';
 import { db } from '../db.ts';
 import { getActivePrimaryProvider, getProviderApiKey } from './providerRegistry.ts';
+import { providerFetch } from './providerFetch.ts';
 import {
   getFallbackHeroApps,
   parseHeroCountries,
@@ -20,6 +21,9 @@ import { roundUsdPrecision } from '../../shared/currencies.ts';
 export interface HeroSmsNumber {
   id: string;
   phone: string;
+  cost?: number;
+  expiresAt?: string;
+  canGetAnotherSms?: boolean;
 }
 
 export interface HeroSmsOrderResult {
@@ -91,7 +95,7 @@ class HeroSMSClient {
     url.searchParams.set('action', 'getBalance');
 
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      const res = await providerFetch(url, { timeoutMs: 15000, retries: 2 });
       const text = (await res.text()).trim();
       if (text.includes('ACCESS_BALANCE')) {
         const val = Number.parseFloat(text.split(':')[1]?.trim() ?? '');
@@ -101,7 +105,12 @@ class HeroSMSClient {
       }
       return { ok: false, error: translateHeroSmsError(text) };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'فشل الاتصال بخدمة الأرقام.' };
+      return {
+        ok: false,
+        error: err instanceof Error
+          ? (db.redactProviderSensitiveText(err.message) ?? 'فشل الاتصال بخدمة الأرقام.')
+          : 'فشل الاتصال بخدمة الأرقام.',
+      };
     }
   }
 
@@ -136,7 +145,7 @@ class HeroSMSClient {
     url.searchParams.set('lang', 'en');
 
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      const res = await providerFetch(url, { timeoutMs: 15000, retries: 2 });
       const text = (await res.text()).trim();
       const parsed = JSON.parse(text) as unknown;
       const apps = parseHeroServicesList(parsed);
@@ -153,7 +162,9 @@ class HeroSMSClient {
       return {
         ok: fallback.length > 0,
         apps: this.applyAppsOverrides(fallback, includeDisabled),
-        error: err instanceof Error ? err.message : 'تعذر جلب قائمة برمجيات الأرقام حالياً.',
+        error: err instanceof Error
+          ? (db.redactProviderSensitiveText(err.message) ?? 'تعذر جلب قائمة برمجيات الأرقام حالياً.')
+          : 'تعذر جلب قائمة برمجيات الأرقام حالياً.',
       };
     }
   }
@@ -172,7 +183,7 @@ class HeroSMSClient {
     url.searchParams.set('action', 'getCountries');
 
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      const res = await providerFetch(url, { timeoutMs: 15000, retries: 2 });
       const text = (await res.text()).trim();
       const parsed = JSON.parse(text) as unknown;
       const countries = parseHeroCountries(parsed);
@@ -228,7 +239,7 @@ class HeroSMSClient {
       url.searchParams.set('service', cleanCode);
 
       try {
-        const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+        const res = await providerFetch(url, { timeoutMs: 15000, retries: 1 });
         const text = (await res.text()).trim();
         if (!res.ok) continue;
         const parsed = JSON.parse(text) as unknown;
@@ -249,40 +260,117 @@ class HeroSMSClient {
     };
   }
 
-  async getNumberDetailed(service = 'wa', country = '0'): Promise<HeroSmsOrderResult> {
+  async getNumberDetailed(
+    service = 'wa',
+    country = '0',
+    extra?: { maxPrice?: number; phoneException?: string }
+  ): Promise<HeroSmsOrderResult> {
     const apiKey = this.getApiKey();
     if (!apiKey) {
       return { ok: false, error: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.' };
     }
 
-    const url = new URL(this.baseUrl);
-    url.searchParams.set('api_key', apiKey);
-    url.searchParams.set('action', 'getNumber');
-    url.searchParams.set('service', service);
-    url.searchParams.set('country', country);
-    url.searchParams.set('verification', 'false');
+    const active = getActivePrimaryProvider('sms');
+    const actionsToTry: ReadonlyArray<'getNumberV2' | 'getNumber'> =
+      active.id === 'grizzlysms' ? ['getNumberV2', 'getNumber'] : ['getNumber'];
 
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
-      const text = (await res.text()).trim();
-      if (text.includes('ACCESS_NUMBER')) {
-        const parts = text.split(':');
-        if (parts.length >= 3) {
+      let lastText = '';
+      for (let i = 0; i < actionsToTry.length; i++) {
+        const actionName = actionsToTry[i];
+        const url = new URL(this.baseUrl);
+        url.searchParams.set('api_key', apiKey);
+        url.searchParams.set('action', actionName);
+        url.searchParams.set('service', service);
+        url.searchParams.set('country', country);
+        if (active.id !== 'grizzlysms') {
+          url.searchParams.set('verification', 'false');
+        }
+        if (typeof extra?.maxPrice === 'number' && Number.isFinite(extra.maxPrice) && extra.maxPrice > 0) {
+          url.searchParams.set('maxPrice', String(extra.maxPrice));
+        }
+        if (extra?.phoneException?.trim()) {
+          url.searchParams.set('phoneException', extra.phoneException.trim());
+        }
+
+        const res = await providerFetch(url, { timeoutMs: 15000, retries: 0 });
+        const text = (await res.text()).trim();
+        lastText = text;
+
+        const v2Unsupported =
+          actionName === 'getNumberV2' &&
+          i < actionsToTry.length - 1 &&
+          (text.includes('BAD_ACTION') || res.status === 404 || res.status === 405 || res.status === 501);
+        if (v2Unsupported) continue;
+
+        if (!res.ok) {
           return {
-            ok: true,
-            data: { id: parts[1].trim(), phone: parts[2].trim() },
+            ok: false,
+            rawError: text || `HTTP_${res.status}`,
+            error: `تعذر حجز الرقم (HTTP ${res.status}${text ? ` — ${text}` : ''}).`,
           };
         }
+
+        if (actionName === 'getNumberV2' && text.startsWith('{')) {
+          try {
+            const data = JSON.parse(text) as Record<string, unknown>;
+            const idRaw = data.activationId ?? data.id ?? data.activation_id;
+            const phoneRaw = data.phoneNumber ?? data.phone ?? data.phone_number ?? data.number;
+            if (idRaw && phoneRaw) {
+              const costRaw = Number(data.activationCost ?? data.cost ?? data.price);
+              let expiresAt: string | undefined;
+              const endRaw = data.activationEndTime ?? data.endTime ?? data.expiresAt;
+              if (typeof endRaw === 'string' && endRaw.trim()) {
+                const ms = Date.parse(endRaw.trim().replace(' ', 'T'));
+                if (Number.isFinite(ms)) expiresAt = new Date(ms).toISOString();
+              }
+              const anotherRaw = data.canGetAnotherSms;
+              const canGetAnotherSms =
+                typeof anotherRaw === 'boolean'
+                  ? anotherRaw
+                  : anotherRaw === 1 || anotherRaw === '1' || anotherRaw === 'true'
+                  ? true
+                  : anotherRaw === 0 || anotherRaw === '0' || anotherRaw === 'false'
+                  ? false
+                  : undefined;
+              return {
+                ok: true,
+                data: {
+                  id: String(idRaw).trim(),
+                  phone: String(phoneRaw).trim(),
+                  cost: Number.isFinite(costRaw) && costRaw >= 0 ? costRaw : undefined,
+                  expiresAt,
+                  canGetAnotherSms,
+                },
+              };
+            }
+          } catch {
+            // Fall through to legacy text check / error
+          }
+        }
+
+        if (text.includes('ACCESS_NUMBER')) {
+          const parts = text.split(':');
+          if (parts.length >= 3) {
+            return {
+              ok: true,
+              data: { id: parts[1].trim(), phone: parts[2].trim() },
+            };
+          }
+        }
+        break;
       }
       return {
         ok: false,
-        rawError: text,
-        error: translateHeroSmsError(text),
+        rawError: lastText,
+        error: translateHeroSmsError(lastText),
       };
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'فشل الاتصال بخدمة الأرقام.',
+        error: err instanceof Error
+          ? (db.redactProviderSensitiveText(err.message) ?? 'فشل الاتصال بخدمة الأرقام.')
+          : 'فشل الاتصال بخدمة الأرقام.',
       };
     }
   }
@@ -295,7 +383,8 @@ class HeroSMSClient {
     service = 'wa',
     country = '0',
     avoidPhones?: ReadonlySet<string>,
-    maxAttempts = 6
+    maxAttempts = 6,
+    ownerOrderId?: number
   ): Promise<HeroSmsOrderResult> {
     const avoid = avoidPhones ? new Set(avoidPhones) : db.getAllAvoidPhones();
     let lastRes: HeroSmsOrderResult = { ok: false, error: 'لا تتوفر أرقام متاحة حالياً.' };
@@ -318,7 +407,7 @@ class HeroSMSClient {
       const dupCancel = await this.setStatusDetailed(res.data.id, 8);
       if (!dupCancel.ok && dupCancel.earlyCancel) {
         db.enqueueDeferredCancel({
-          orderId: 0,
+          orderId: ownerOrderId ?? 0,
           userId: 0,
           providerId: getActivePrimaryProvider('sms').id,
           providerName: this.getActiveProviderName(),
@@ -355,21 +444,37 @@ class HeroSMSClient {
     url.searchParams.set('id', activationId);
 
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      const res = await providerFetch(url, { timeoutMs: 15000, retries: 2 });
       const text = (await res.text()).trim();
+      if (!res.ok) {
+        return {
+          status: 'error',
+          raw: text || `HTTP_${res.status}`,
+          message: `فشل فحص الكود (${text || `HTTP ${res.status}`}).`,
+        };
+      }
       if (text.includes('STATUS_OK')) {
         const parts = text.split(':');
         return { status: 'ok', code: parts[1]?.trim() || text };
       }
-      if (text.includes('STATUS_WAIT_CODE')) {
+      if (
+        text.includes('STATUS_WAIT_CODE') ||
+        text.includes('STATUS_WAIT_RETRY') ||
+        text.includes('STATUS_WAIT_RESEND')
+      ) {
         return { status: 'waiting' };
       }
       if (text.includes('STATUS_CANCEL')) {
         return { status: 'cancelled' };
       }
-      return { status: 'waiting', raw: text };
+      return { status: 'error', raw: text, message: translateHeroSmsError(text) };
     } catch (err) {
-      return { status: 'error', message: err instanceof Error ? err.message : 'خطأ في الاتصال' };
+      return {
+        status: 'error',
+        message: err instanceof Error
+          ? (db.redactProviderSensitiveText(err.message) ?? 'خطأ في الاتصال')
+          : 'خطأ في الاتصال',
+      };
     }
   }
 
@@ -381,7 +486,7 @@ class HeroSMSClient {
   async setStatusDetailed(
     activationId: string,
     statusCode: number
-  ): Promise<{ ok: boolean; raw: string; earlyCancel?: boolean; error?: string }> {
+  ): Promise<{ ok: boolean; raw: string; earlyCancel?: boolean; badStatus?: boolean; error?: string }> {
     const apiKey = this.getApiKey();
     if (!apiKey) {
       return { ok: false, raw: 'NO_KEY', error: 'الخدمة قيد التجهيز حالياً من إعدادات السيرفر.' };
@@ -394,9 +499,16 @@ class HeroSMSClient {
     url.searchParams.set('id', activationId);
 
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      const res = await providerFetch(url, { timeoutMs: 15000, retries: 1 });
       const text = (await res.text()).trim();
-      if (text.includes('ACCESS') || text.includes('NO_ACTIVATION')) {
+      if (!res.ok) {
+        return {
+          ok: false,
+          raw: text || `HTTP_${res.status}`,
+          error: `تعذر تحديث حالة التفعيل (${text || `HTTP ${res.status}`}).`,
+        };
+      }
+      if (/\bACCESS_(?:CANCEL|ACTIVATION|READY|RETRY_GET)\b/.test(text) || text.includes('NO_ACTIVATION')) {
         return { ok: true, raw: text };
       }
       if (text.includes('EARLY_CANCEL_DENIED')) {
@@ -408,12 +520,19 @@ class HeroSMSClient {
             'النظام يشترط مرور دقيقتين على الأقل من وقت الحجز قبل إلغاء أو استبدال هذا الرقم. حاول مرة أخرى بعد لحظات.',
         };
       }
-      return { ok: false, raw: text, error: translateHeroSmsError(text) };
+      return {
+        ok: false,
+        raw: text,
+        badStatus: text.includes('BAD_STATUS') || undefined,
+        error: translateHeroSmsError(text),
+      };
     } catch (err) {
       return {
         ok: false,
         raw: 'NETWORK_ERROR',
-        error: err instanceof Error ? err.message : 'تعذر الاتصال بخدمة الأرقام حالياً.',
+        error: err instanceof Error
+          ? (db.redactProviderSensitiveText(err.message) ?? 'تعذر الاتصال بخدمة الأرقام حالياً.')
+          : 'تعذر الاتصال بخدمة الأرقام حالياً.',
       };
     }
   }

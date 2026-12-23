@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-17T01:37:13.661Z",
+  "updatedAt": "2026-12-22T22:09:39.615Z",
   "botButtonsClearedIntentionally": false,
   "botButtons": [
     {
@@ -1168,35 +1168,40 @@
         "label": "📩 استلام الكود",
         "defaultLabel": "📩 استلام الكود",
         "description": "فحص وصول كود التفعيل (OTP) للرقم المشتَرى",
-        "is_active": true
+        "is_active": true,
+        "button_style": "success"
       },
       {
         "key": "swap_number",
         "label": "🔄 تغيير الرقم",
         "defaultLabel": "🔄 تغيير الرقم",
         "description": "استبدال الرقم يدوياً برقم جديد نظيف مجاناً",
-        "is_active": true
+        "is_active": true,
+        "button_style": "primary"
       },
       {
         "key": "cancel_order",
         "label": "❌ الغاء شراء الرقم",
         "defaultLabel": "❌ الغاء شراء الرقم",
         "description": "إلغاء الطلب فوراً واسترداد 100% من الرصيد للمحفظة",
-        "is_active": true
+        "is_active": true,
+        "button_style": "danger"
       },
       {
         "key": "copy_number",
         "label": "📋 نسخ الرقم",
         "defaultLabel": "📋 نسخ الرقم",
         "description": "عرض ونسخ رقم الهاتف سريعاً داخل المحادثة",
-        "is_active": true
+        "is_active": true,
+        "button_style": "success"
       },
       {
         "key": "back_home",
         "label": "🔙 رجوع",
         "defaultLabel": "🔙 رجوع",
         "description": "العودة إلى القائمة الرئيسية للبوت",
-        "is_active": true
+        "is_active": true,
+        "button_style": "danger"
       }
     ],
     "navButtons": [
@@ -1205,21 +1210,24 @@
         "label": "🔙 العودة للقائمة الرئيسية",
         "defaultLabel": "🔙 العودة للقائمة الرئيسية",
         "description": "زر الرجوع الافتراضي في جميع القوائم الفرعية",
-        "is_active": true
+        "is_active": true,
+        "button_style": "danger"
       },
       {
         "key": "back_categories",
         "label": "🔙 العودة للأقسام",
         "defaultLabel": "🔙 العودة للأقسام",
         "description": "زر الرجوع من داخل الخدمات إلى قائمة الأقسام",
-        "is_active": true
+        "is_active": true,
+        "button_style": "danger"
       },
       {
         "key": "admin_panel",
         "label": "⚙️ لوحة تحكم الإدارة (Admin)",
         "defaultLabel": "⚙️ لوحة تحكم الإدارة (Admin)",
         "description": "زر دخول الأدمن الظاهر أسفل القائمة الرئيسية للمشرف",
-        "is_active": true
+        "is_active": true,
+        "button_style": "primary"
       }
     ]
   },

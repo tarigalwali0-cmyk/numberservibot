@@ -1,5 +1,6 @@
 import type { Express } from 'express';
-import { db, type ServiceApiType } from '../db.ts';
+import { BOT_TOKEN, isPlaceholderValue } from '../config.ts';
+import { db, DEFAULT_MAINTENANCE_TEXT, type ServiceApiType } from '../db.ts';
 import { requireAdminAuth } from '../security/auth.ts';
 import { isValidExternalButtonUrl } from '../services/botMenuBuilder.ts';
 import { listProviderDirectory } from '../services/providerRegistry.ts';
@@ -64,7 +65,9 @@ export function registerAdminCoreRoutes(app: Express): void {
     const rawSecret = (process.env.TELEGRAM_WEBHOOK_SECRET ?? '').trim();
     const secretConfigured = Boolean(rawSecret);
     const configuredSecretMasked = secretConfigured
-      ? `${rawSecret.slice(0, 4)}...${rawSecret.slice(-4)}`
+      ? rawSecret.length <= 12
+        ? '••••••••'
+        : `${rawSecret.slice(0, 4)}...${rawSecret.slice(-4)}`
       : 'غير مفعل (يعمل بدون مفتاح سر)';
     res.json({
       ok: true,
@@ -226,9 +229,9 @@ export function registerAdminCoreRoutes(app: Express): void {
         message: 'تم استعادة النسخة الاحتياطية وتحديث إعدادات البوت والخدمات بنجاح.',
         summary: db.getDatabaseSummary(),
       });
-    } catch (err) {
-      res.status(500).json({
-        error: `فشل استعادة النسخة الاحتياطية: ${err instanceof Error ? err.message : String(err)}`,
+    } catch {
+      res.status(400).json({
+        error: 'فشل استعادة النسخة الاحتياطية: تنسيق البيانات غير صالح.',
       });
     }
   });
@@ -241,17 +244,91 @@ export function registerAdminCoreRoutes(app: Express): void {
       res.status(400).json({ error: 'هذا الطلب تمت معالجته مسبقاً أو غير موجود.' });
       return;
     }
+    void telegramBot.notifyCustomerDepositDecision(dep, true);
     res.json({ deposit: dep, user: db.getUser(dep.user_id) });
   });
 
   app.post('/api/admin/deposits/:id/reject', requireAdminAuth, (req, res) => {
     const id = parsePositiveInt(req.params.id);
-    const dep = id !== null ? db.rejectDeposit(id) : null;
+    const body = (req.body ?? {}) as { reason?: unknown };
+    const cleanReason =
+      typeof body.reason === 'string' ? body.reason.trim().slice(0, 300) : '';
+    const dep = id !== null ? db.rejectDeposit(id, cleanReason || null) : null;
     if (!dep) {
       res.status(400).json({ error: 'هذا الطلب تمت معالجته مسبقاً أو غير موجود.' });
       return;
     }
+    void telegramBot.notifyCustomerDepositDecision(dep, false, cleanReason || null);
     res.json({ deposit: dep });
+  });
+
+  app.get('/api/admin/deposits/:id/receipt', requireAdminAuth, async (req, res) => {
+    const id = parsePositiveInt(req.params.id);
+    if (id === null) {
+      res.status(400).json({ error: 'معرف طلب الشحن غير صالح.' });
+      return;
+    }
+    const dep = db.getDeposits().find((d) => d.id === id);
+    if (!dep) {
+      res.status(404).json({ error: 'طلب الشحن غير موجود.' });
+      return;
+    }
+    const fileId = (dep.receipt_file_id ?? '').trim();
+    if (!fileId || !/^[A-Za-z0-9_-]{8,256}$/.test(fileId)) {
+      res.status(404).json({ error: 'لا توجد صورة إيصال مرفقة لهذا الطلب.' });
+      return;
+    }
+    if (!BOT_TOKEN || isPlaceholderValue(BOT_TOKEN)) {
+      res.status(503).json({ error: 'تعذر عرض الإيصال لأن توكن بوت تيليجرام غير مهيأ على الخادم.' });
+      return;
+    }
+    try {
+      const metaRes = await fetch(
+        `https://api.telegram.org/bot${BOT_TOKEN}/getFile?file_id=${encodeURIComponent(fileId)}`,
+        { signal: AbortSignal.timeout(10000) }
+      );
+      if (!metaRes.ok) {
+        res.status(502).json({ error: 'تعذر جلب بيانات ملف الإيصال من تيليجرام.' });
+        return;
+      }
+      const meta = (await metaRes.json()) as {
+        ok?: boolean;
+        result?: { file_path?: string; file_size?: number };
+      };
+      const filePath = meta?.result?.file_path?.trim();
+      if (!meta?.ok || !filePath || filePath.includes('..') || filePath.startsWith('/')) {
+        res.status(404).json({ error: 'ملف الإيصال غير متاح على تيليجرام.' });
+        return;
+      }
+      const fileRes = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${filePath}`, {
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!fileRes.ok) {
+        res.status(502).json({ error: 'تعذر تحميل صورة الإيصال من تيليجرام.' });
+        return;
+      }
+      const buf = Buffer.from(await fileRes.arrayBuffer());
+      if (buf.length === 0 || buf.length > 10 * 1024 * 1024) {
+        res.status(413).json({ error: 'حجم ملف الإيصال غير مسموح به.' });
+        return;
+      }
+      const lower = filePath.toLowerCase();
+      const contentType = lower.endsWith('.png')
+        ? 'image/png'
+        : lower.endsWith('.webp')
+        ? 'image/webp'
+        : lower.endsWith('.gif')
+        ? 'image/gif'
+        : lower.endsWith('.jpg') || lower.endsWith('.jpeg')
+        ? 'image/jpeg'
+        : 'application/octet-stream';
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(buf);
+    } catch {
+      res.status(502).json({ error: 'انتهت مهلة الاتصال أثناء تحميل صورة الإيصال.' });
+    }
   });
 
   // ---- Categories ----
@@ -413,7 +490,10 @@ export function registerAdminCoreRoutes(app: Express): void {
     }
     const parsedPrice =
       body.price !== undefined ? Number.parseFloat(String(body.price)) : undefined;
-    if (parsedPrice !== undefined && (!Number.isFinite(parsedPrice) || parsedPrice < 0)) {
+    if (
+      parsedPrice !== undefined &&
+      (!Number.isFinite(parsedPrice) || parsedPrice < 0 || parsedPrice > 100_000)
+    ) {
       res.status(400).json({ error: 'يرجى إدخال سعر صالح.' });
       return;
     }
@@ -428,15 +508,30 @@ export function registerAdminCoreRoutes(app: Express): void {
       name: body.name !== undefined ? String(body.name).trim().slice(0, 140) : undefined,
       description:
         body.description !== undefined ? String(body.description).trim().slice(0, 600) : undefined,
-      reply_message: body.reply_message,
+      reply_message:
+        body.reply_message !== undefined
+          ? body.reply_message === null
+            ? null
+            : String(body.reply_message).trim().slice(0, 1500) || null
+          : undefined,
       price: parsedPrice,
       is_active: typeof body.is_active === 'boolean' ? body.is_active : undefined,
       api_type:
         body.api_type === 'sms' || body.api_type === 'smm' || body.api_type === 'manual'
           ? body.api_type
           : undefined,
-      provider_name: body.provider_name,
-      api_service_id: body.api_service_id,
+      provider_name:
+        body.provider_name !== undefined
+          ? typeof body.provider_name === 'string'
+            ? body.provider_name.trim().slice(0, 64) || null
+            : null
+          : undefined,
+      api_service_id:
+        body.api_service_id !== undefined
+          ? typeof body.api_service_id === 'string'
+            ? body.api_service_id.trim().slice(0, 80) || null
+            : null
+          : undefined,
     });
     if (!updated) {
       res.status(404).json({ error: 'الخدمة غير موجودة.' });
@@ -511,6 +606,8 @@ export function registerAdminCoreRoutes(app: Express): void {
       'show_herosms_section',
       'show_jap_section',
       'human_verification_enabled',
+      'maintenance_mode',
+      'maintenance_text',
       'herosms_section_label',
       'herosms_section_text',
       'jap_section_label',
@@ -533,6 +630,13 @@ export function registerAdminCoreRoutes(app: Express): void {
         const parsed = Number.parseFloat(v);
         if (!Number.isFinite(parsed) || parsed < 0 || parsed > 500) continue;
         db.setSetting(k, String(parsed));
+      } else if (k === 'maintenance_mode') {
+        db.setSetting(k, v === '1' ? '1' : '0');
+      } else if (k === 'maintenance_text') {
+        const nextText = rawVal.replace(/\r\n/g, '\n').trim();
+        if (nextText.length <= 2500) {
+          db.setSetting(k, nextText || DEFAULT_MAINTENANCE_TEXT);
+        }
       } else if (
         k === 'show_herosms_section' ||
         k === 'show_jap_section' ||
@@ -805,7 +909,7 @@ export function registerAdminCoreRoutes(app: Express): void {
         providerStatus: statusRes.status,
         fallbackOrderStatus: order.status,
       });
-      db.updateOrderSmmTracking(order.id, {
+      const updatedOrder = db.updateOrderSmmTracking(order.id, {
         startCount:
           statusRes.startCount ??
           (summary.startCountNum !== null ? String(summary.startCountNum) : null),
@@ -818,6 +922,18 @@ export function registerAdminCoreRoutes(app: Express): void {
         providerStatus: statusRes.status || summary.statusLabelAr,
         mappedStatus: summary.mappedOrderStatus,
       });
+      if (
+        updatedOrder &&
+        (summary.mappedOrderStatus === 'completed' || summary.mappedOrderStatus === 'cancelled')
+      ) {
+        void telegramBot.notifyCustomerOrderStatusUpdate(updatedOrder, {
+          delivered: summary.deliveredCount,
+          remainsCount: summary.remainsCount,
+          progressPct: summary.progressPct,
+          statusLabelAr: summary.statusLabelAr,
+          deduplicateKey: summary.mappedOrderStatus,
+        });
+      }
       updatedCount += 1;
     }
 

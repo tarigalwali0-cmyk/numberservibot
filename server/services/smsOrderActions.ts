@@ -7,6 +7,7 @@ import {
   checkProviderSmsCode,
   executeProviderSmsOrder,
   generateCleanUniqueSimPhone,
+  replaceHeroSmsActivationV1,
   resolveProviderForOrder,
 } from './providerOrderRouter.ts';
 import {
@@ -39,9 +40,13 @@ export interface SmsReplaceResult {
   retryAfterSeconds?: number;
   backgroundCancelQueued?: boolean;
   deferredCancelJobId?: number;
+  usedNativeReplace?: boolean;
   replaceCount?: number;
   maxFreeReplacements?: number;
   unlimitedReplacements?: boolean;
+  stackedLimitReached?: boolean;
+  pendingBackgroundCount?: number;
+  maxStackedSwaps?: number;
   reason?: SmsReplaceReason;
   error?: string;
 }
@@ -86,13 +91,37 @@ export interface DeferredCancelSweepSummary {
   checked: number;
   cancelled: number;
   expired: number;
+  failed: number;
   retried: number;
   jobs: DeferredCancelRecord[];
+}
+
+export const MAX_STACKED_DEFERRED_CANCELS_PER_ORDER = 5;
+export const STACKED_LIMIT_WAIT_SECONDS = 120;
+
+export type DeferredCancelAlertHandler = (
+  job: DeferredCancelRecord,
+  kind: 'failed' | 'expired'
+) => Promise<void> | void;
+
+let registeredDeferredCancelAlertHandler: DeferredCancelAlertHandler | null = null;
+
+/**
+ * Registers a global alert callback (e.g. Telegram admin notification) so both the watchdog
+ * sweep and the fast 1.2s cancel retry timer notify the administrator on permanent failure/expiry.
+ */
+export function registerDeferredCancelAlertHandler(
+  handler: DeferredCancelAlertHandler | null
+): void {
+  registeredDeferredCancelAlertHandler = handler;
 }
 
 // Per-order and per-job mutexes to prevent double-refund or double-booking on concurrent clicks/sweeps
 const activeSmsOrderLocks = new Set<number>();
 const activeDeferredCancelLocks = new Set<number>();
+const lastOtpPollAtMs = new Map<number, number>();
+const OTP_WATCHDOG_POLL_INTERVAL_MS = 10_000;
+const OTP_WATCHDOG_INITIAL_DELAY_MS = 5_000;
 
 const COUNTRY_DIAL_PREFIX: Record<string, string> = {
   '53': '966',
@@ -174,11 +203,11 @@ function checkOwnership(order: OrderRecord, options?: SmsOrderActionOptions): st
 
 /**
  * Instant Order Cancellation + Guaranteed Wallet Refund + Fast Automatic Provider Cancellation:
- * 1. Guards against cancelling an order whose OTP already arrived cleanly.
- * 2. Immediately cancels the order in the bot and refunds 100% of `order.cost` to the user's wallet.
- * 3. Cancels the reservation immediately on the provider site (status=8 / cancel API). If the provider
- *    enforces an early-cancel cooldown or returns a transient error, queues it in the rapid background
- *    worker so the site reservation is automatically cancelled without blocking the customer's refund.
+ * 1. Validates SMS order type, ownership, and guards against cancelling an order whose OTP already arrived.
+ * 2. Immediately cancels the reservation on the provider site (status=8 / cancel API).
+ * 3. Atomically cancels the order in DB and refunds 100% of `order.cost` to the customer's persisted wallet balance.
+ * 4. If the provider enforces an early-cancel cooldown or returns a transient error, queues it in the rapid
+ *    background worker so the site reservation is automatically cancelled without blocking the customer's refund.
  */
 export async function cancelHeroSmsOrder(
   orderId: number,
@@ -192,6 +221,9 @@ export async function cancelHeroSmsOrder(
     const order = db.getOrderById(orderId);
     if (!order) {
       return { status: 'error', error: 'الطلب غير موجود.' };
+    }
+    if (order.api_type !== 'sms') {
+      return { status: 'error', error: 'هذا الطلب ليس طلب رقم تفعيل.' };
     }
     const authErr = checkOwnership(order, options);
     if (authErr) {
@@ -211,7 +243,7 @@ export async function cancelHeroSmsOrder(
 
     const provider = resolveProviderForOrder(order);
     const providerId = provider?.id ?? 'herosms';
-    const providerName = provider?.name ?? 'Hero-SMS';
+    const providerName = provider?.name ?? order.provider_name ?? 'Hero-SMS';
     const isSimulated = !order.activation_id || order.activation_id.startsWith('SIM');
     const fetchImpl = options?.fetchImpl ?? fetch;
 
@@ -228,12 +260,26 @@ export async function cancelHeroSmsOrder(
             if (check.status === 'ok' && check.code) {
               await smsClient.setStatus(order.activation_id, 6).catch(() => {});
               const completed = db.completeSmsOrder(order.id, check.code) ?? order;
+              lastOtpPollAtMs.delete(order.id);
               return { status: 'code_already_arrived', code: check.code, order: completed, providerName };
             }
           } catch {
             // Proceed directly to cancellation if OTP pre-check throws transiently
           }
           const cancelRes = await smsClient.setStatusDetailed(order.activation_id, 8);
+          if (!cancelRes.ok && cancelRes.badStatus) {
+            try {
+              const recheck = await smsClient.getStatusAndCode(order.activation_id);
+              if (recheck.status === 'ok' && recheck.code) {
+                await smsClient.setStatus(order.activation_id, 6).catch(() => {});
+                const completed = db.completeSmsOrder(order.id, recheck.code) ?? order;
+                lastOtpPollAtMs.delete(order.id);
+                return { status: 'code_already_arrived', code: recheck.code, order: completed, providerName };
+              }
+            } catch {
+              // Proceed to cancel/refund if OTP recheck fails
+            }
+          }
           providerCancelOk = cancelRes.ok;
           earlyCancel = Boolean(cancelRes.earlyCancel);
           cancelErrMsg = cancelRes.error;
@@ -243,67 +289,82 @@ export async function cancelHeroSmsOrder(
           const check = await checkProviderSmsCode(provider.id, order.activation_id, fetchImpl);
           if (check.status === 'ok' && check.code) {
             const completed = db.completeSmsOrder(order.id, check.code) ?? order;
+            lastOtpPollAtMs.delete(order.id);
             return { status: 'code_already_arrived', code: check.code, order: completed, providerName };
           }
         } catch {
           // Proceed directly to cancellation
         }
-        const cancelRes = await cancelProviderSmsActivation(provider.id, order.activation_id, fetchImpl);
+        const cancelRes = await cancelProviderSmsActivation(provider.id, order.activation_id, {
+          reason: 'manual',
+          fetchImpl,
+        });
+        if (!cancelRes.ok && cancelRes.badStatus) {
+          try {
+            const recheck = await checkProviderSmsCode(provider.id, order.activation_id, fetchImpl);
+            if (recheck.status === 'ok' && recheck.code) {
+              const completed = db.completeSmsOrder(order.id, recheck.code) ?? order;
+              lastOtpPollAtMs.delete(order.id);
+              return { status: 'code_already_arrived', code: recheck.code, order: completed, providerName };
+            }
+          } catch {
+            // Proceed to cancel/refund if OTP recheck fails
+          }
+        }
         providerCancelOk = cancelRes.ok;
         earlyCancel = Boolean(cancelRes.earlyCancel);
         cancelErrMsg = cancelRes.error;
       }
-
-      if (!providerCancelOk) {
-        // Queue rapid background cancellation on the provider site so customer refund is NEVER blocked
-        deferredJob = db.enqueueDeferredCancel({
-          orderId: order.id,
-          userId: order.user_id,
-          providerId,
-          providerName,
-          activationId: order.activation_id,
-          phoneNumber: order.phone_number || order.activation_id,
-          reason: 'manual',
-          assignedAtIso: order.last_number_assigned_at || order.created_at,
-          unlockAfterSec: earlyCancel ? GRIZZLY_MIN_CANCEL_WINDOW_SEC : 1,
-        });
-        if (!earlyCancel) {
-          const fastTimer = setTimeout(() => {
-            void runDeferredCancelBackgroundWorker({ fetchImpl }).catch(() => {});
-          }, 1200);
-          fastTimer.unref();
-        }
-      }
     }
 
-    const balanceBeforeRefund = db.getUser(order.user_id)?.balance ?? 0;
     const cancelled = db.cancelAndRefundOrder(order.id);
     if (!cancelled) {
       return { status: 'error', error: 'تعذر إتمام الإلغاء واسترداد الرصيد.' };
     }
+    lastOtpPollAtMs.delete(order.id);
 
-    const userAfter = db.getUser(order.user_id);
-    const verifiedBalance = userAfter?.balance ?? roundUsdPrecision(balanceBeforeRefund + order.cost);
-    const expectedMinBalance = roundUsdPrecision(balanceBeforeRefund + cancelled.cost);
-    // Double-check wallet balance increased accurately
-    if (userAfter && userAfter.balance < expectedMinBalance) {
-      userAfter.balance = expectedMinBalance;
+    // Enqueue deferred background cancellation ONLY after atomic DB cancel/refund succeeds
+    if (!isSimulated && order.activation_id && !providerCancelOk) {
+      deferredJob = db.enqueueDeferredCancel({
+        orderId: order.id,
+        userId: order.user_id,
+        providerId,
+        providerName,
+        activationId: order.activation_id,
+        phoneNumber: order.phone_number || order.activation_id,
+        reason: 'manual',
+        assignedAtIso: order.last_number_assigned_at || order.created_at,
+        unlockAfterSec: earlyCancel ? GRIZZLY_MIN_CANCEL_WINDOW_SEC : 1,
+      });
+      if (!earlyCancel) {
+        const fastTimer = setTimeout(() => {
+          void runDeferredCancelBackgroundWorker({
+            fetchImpl,
+            onJobAlert: registeredDeferredCancelAlertHandler ?? undefined,
+          }).catch(() => {});
+        }, 1200);
+        fastTimer.unref();
+      }
     }
+
+    const newBalance = roundUsdPrecision(db.getUser(order.user_id)?.balance ?? 0);
 
     return {
       status: 'cancelled',
       order: cancelled,
       providerName,
       refundedAmount: cancelled.cost,
-      newBalance: userAfter?.balance ?? verifiedBalance,
+      newBalance,
       providerCancelQueued: Boolean(deferredJob),
       deferredCancelJobId: deferredJob?.id,
       earlyCancel: earlyCancel || undefined,
       retryAfterSeconds: deferredJob
-        ? computeCooldownRemainingSeconds(
-            order.last_number_assigned_at || order.created_at,
-            GRIZZLY_MIN_CANCEL_WINDOW_SEC
-          )
+        ? earlyCancel
+          ? computeCooldownRemainingSeconds(
+              order.last_number_assigned_at || order.created_at,
+              GRIZZLY_MIN_CANCEL_WINDOW_SEC
+            )
+          : 2
         : undefined,
       error: cancelErrMsg,
     };
@@ -373,14 +434,11 @@ export async function replaceHeroSmsOrderNumber(
     const oldPhone = order.phone_number;
     const oldActivationId = order.activation_id;
     const oldAssignedAt = order.last_number_assigned_at || order.created_at;
-    if (oldPhone) {
-      db.recordRejectedPhone(oldPhone);
-    }
     const avoidSet = db.getAllAvoidPhones([...(order.replaced_phones ?? []), oldPhone]);
     const { smsCode, countryId } = resolveOrderSmsCoords(order);
     const provider = resolveProviderForOrder(order);
     const providerId = provider?.id ?? 'herosms';
-    const providerName = provider?.name ?? 'Hero-SMS';
+    const providerName = provider?.name ?? order.provider_name ?? 'Hero-SMS';
     const isSimulated = oldActivationId.startsWith('SIM');
     const fetchImpl = options?.fetchImpl ?? fetch;
     const shouldQueueOnEarly =
@@ -403,54 +461,159 @@ export async function replaceHeroSmsOrderNumber(
       if (check.status === 'ok' && check.code) {
         await smsClient.setStatus(oldActivationId, 6);
         const completed = db.completeSmsOrder(order.id, check.code) ?? order;
+        lastOtpPollAtMs.delete(order.id);
         return { status: 'code_already_arrived', code: check.code, order: completed, providerName };
       }
 
-      const cancelRes = await smsClient.setStatusDetailed(oldActivationId, 8);
+      // STEP 0: Try Hero-SMS official REST API v1 native replacement first
+      let targetCancelActivationId = oldActivationId;
+      let targetCancelPhone = oldPhone;
+      const v1Res = await replaceHeroSmsActivationV1(oldActivationId, {
+        apiKeyOverride: smsClient.getApiKey(),
+        fetchImpl,
+      });
+      if (v1Res.ok && v1Res.activationId && v1Res.phoneNumber) {
+        const cleanNewDigits = v1Res.phoneNumber.replace(/[^0-9]/g, '');
+        if (!policy.avoidDuplicateNumbers || !avoidSet.has(cleanNewDigits)) {
+          const updated = db.replaceSmsOrderNumber(order.id, v1Res.activationId, v1Res.phoneNumber, reason);
+          lastOtpPollAtMs.delete(order.id);
+          return {
+            status: 'replaced',
+            order: updated ?? order,
+            providerName,
+            oldPhone,
+            newPhone: `+${v1Res.phoneNumber.replace(/^\+/, '')}`,
+            newActivationId: v1Res.activationId,
+            backgroundCancelQueued: false,
+            usedNativeReplace: true,
+            replaceCount: updated?.replace_count ?? currentReplaceCount + 1,
+            maxFreeReplacements: policy.maxFreeReplacements,
+            unlimitedReplacements: policy.unlimitedReplacements,
+            reason,
+          };
+        }
+        // Returned a previously rejected duplicate phone -> cancel this new activation via legacy fallback
+        targetCancelActivationId = v1Res.activationId;
+        targetCancelPhone = v1Res.phoneNumber;
+      }
+
+      const cancelRes = await smsClient.setStatusDetailed(targetCancelActivationId, 8);
       let deferredJob: DeferredCancelRecord | null = null;
       let retrySec: number | undefined;
 
       if (!cancelRes.ok) {
+        if (cancelRes.badStatus) {
+          try {
+            const recheck = await smsClient.getStatusAndCode(oldActivationId);
+            if (recheck.status === 'ok' && recheck.code) {
+              await smsClient.setStatus(oldActivationId, 6).catch(() => {});
+              const completed = db.completeSmsOrder(order.id, recheck.code) ?? order;
+              lastOtpPollAtMs.delete(order.id);
+              return { status: 'code_already_arrived', code: recheck.code, order: completed, providerName };
+            }
+          } catch {
+            // Fall through to standard error handling
+          }
+        }
         retrySec = cancelRes.earlyCancel
           ? Math.max(10, computeCooldownRemainingSeconds(oldAssignedAt, GRIZZLY_MIN_CANCEL_WINDOW_SEC))
           : undefined;
+        const pendingBgCount = db.countPendingDeferredCancelsForOrder(order.id);
+        const stackedCapReached =
+          Boolean(cancelRes.earlyCancel) &&
+          policy.instantSwapWithBackgroundCancel &&
+          pendingBgCount >= MAX_STACKED_DEFERRED_CANCELS_PER_ORDER;
 
-        if (cancelRes.earlyCancel && policy.instantSwapWithBackgroundCancel) {
+        if (cancelRes.earlyCancel && policy.instantSwapWithBackgroundCancel && !stackedCapReached) {
           // Seamless Instant Swap: book clean non-duplicate fresh number immediately, auto-cancel old activation in background!
           const freshRes = policy.avoidDuplicateNumbers
-            ? await smsClient.getNumberCleanDetailed(smsCode, countryId, avoidSet, 6)
+            ? await smsClient.getNumberCleanDetailed(smsCode, countryId, avoidSet, 6, order.id)
             : await smsClient.getNumberDetailed(smsCode, countryId);
 
           if (freshRes.ok && freshRes.data) {
+            const updated = db.replaceSmsOrderNumber(
+              order.id,
+              freshRes.data.id,
+              freshRes.data.phone,
+              reason,
+              {
+                providerCost: freshRes.data.cost,
+                activationExpiresAt: freshRes.data.expiresAt,
+                canGetAnotherSms: freshRes.data.canGetAnotherSms,
+              }
+            );
+            if (!updated) {
+              await smsClient.setStatusDetailed(freshRes.data.id, 8).catch(() => {});
+              return {
+                status: 'error',
+                error: 'تعذر تحديث بيانات الطلب أثناء الاستبدال، يرجى المحاولة مجدداً.',
+                order,
+                providerName,
+              };
+            }
             deferredJob = db.enqueueDeferredCancel({
               orderId: order.id,
               userId: order.user_id,
               providerId,
               providerName,
-              activationId: oldActivationId,
-              phoneNumber: oldPhone || oldActivationId,
+              activationId: targetCancelActivationId,
+              phoneNumber: targetCancelPhone || targetCancelActivationId,
               reason,
               assignedAtIso: oldAssignedAt,
               unlockAfterSec: GRIZZLY_MIN_CANCEL_WINDOW_SEC,
             });
-            const updated = db.replaceSmsOrderNumber(order.id, freshRes.data.id, freshRes.data.phone, reason);
+            lastOtpPollAtMs.delete(order.id);
             return {
               status: 'replaced',
-              order: updated ?? order,
+              order: updated,
               providerName,
               oldPhone,
               newPhone: `+${freshRes.data.phone.replace(/^\+/, '')}`,
               newActivationId: freshRes.data.id,
               backgroundCancelQueued: true,
               deferredCancelJobId: deferredJob.id,
+              pendingBackgroundCount: pendingBgCount + 1,
+              maxStackedSwaps: MAX_STACKED_DEFERRED_CANCELS_PER_ORDER,
               retryAfterSeconds: retrySec,
-              replaceCount: updated?.replace_count ?? currentReplaceCount + 1,
+              replaceCount: updated.replace_count ?? currentReplaceCount + 1,
               maxFreeReplacements: policy.maxFreeReplacements,
               unlimitedReplacements: policy.unlimitedReplacements,
               reason,
             };
           }
           // Out of stock while old number still in early-cancel cooldown -> fall back to auto-queue
+        }
+
+        if (stackedCapReached) {
+          if (shouldQueueOnEarly) {
+            const queued = db.markOrderPendingAutoReplace(order.id, true, reason) ?? order;
+            return {
+              status: 'queued_for_auto_replace',
+              order: queued,
+              providerName,
+              earlyCancel: true,
+              stackedLimitReached: true,
+              pendingBackgroundCount: pendingBgCount,
+              maxStackedSwaps: MAX_STACKED_DEFERRED_CANCELS_PER_ORDER,
+              retryAfterSeconds: STACKED_LIMIT_WAIT_SECONDS,
+              reason,
+              replaceCount: currentReplaceCount,
+              maxFreeReplacements: policy.maxFreeReplacements,
+              unlimitedReplacements: policy.unlimitedReplacements,
+              error: `تم تكديس ${pendingBgCount} أرقام قيد الإلغاء بالخلفية. يرجى الانتظار لمدة دقيقتين ثم المحاولة مرة أخرى.`,
+            };
+          }
+          return {
+            status: 'cancel_failed',
+            earlyCancel: true,
+            stackedLimitReached: true,
+            pendingBackgroundCount: pendingBgCount,
+            maxStackedSwaps: MAX_STACKED_DEFERRED_CANCELS_PER_ORDER,
+            retryAfterSeconds: STACKED_LIMIT_WAIT_SECONDS,
+            error: `تم الوصول للحد الأقصى للأرقام المكدسة قيد الإلغاء (${pendingBgCount}/${MAX_STACKED_DEFERRED_CANCELS_PER_ORDER}). يرجى الانتظار لمدة دقيقتين ثم المحاولة مرة أخرى.`,
+            order,
+            providerName,
+          };
         }
 
         if (cancelRes.earlyCancel && shouldQueueOnEarly) {
@@ -478,12 +641,16 @@ export async function replaceHeroSmsOrderNumber(
         };
       }
 
+      if (oldPhone) {
+        db.recordRejectedPhone(oldPhone);
+      }
       const freshRes = policy.avoidDuplicateNumbers
-        ? await smsClient.getNumberCleanDetailed(smsCode, countryId, avoidSet, 6)
+        ? await smsClient.getNumberCleanDetailed(smsCode, countryId, avoidSet, 6, order.id)
         : await smsClient.getNumberDetailed(smsCode, countryId);
 
       if (!freshRes.ok || !freshRes.data) {
         const refunded = db.cancelAndRefundOrder(order.id);
+        lastOtpPollAtMs.delete(order.id);
         const user = db.getUser(order.user_id);
         return {
           status: 'cancelled_and_refunded',
@@ -498,16 +665,36 @@ export async function replaceHeroSmsOrderNumber(
         };
       }
 
-      const updated = db.replaceSmsOrderNumber(order.id, freshRes.data.id, freshRes.data.phone, reason);
+      const updated = db.replaceSmsOrderNumber(
+        order.id,
+        freshRes.data.id,
+        freshRes.data.phone,
+        reason,
+        {
+          providerCost: freshRes.data.cost,
+          activationExpiresAt: freshRes.data.expiresAt,
+          canGetAnotherSms: freshRes.data.canGetAnotherSms,
+        }
+      );
+      if (!updated) {
+        await smsClient.setStatusDetailed(freshRes.data.id, 8).catch(() => {});
+        return {
+          status: 'error',
+          error: 'تعذر تحديث بيانات الطلب أثناء الاستبدال، يرجى المحاولة مجدداً.',
+          order,
+          providerName,
+        };
+      }
+      lastOtpPollAtMs.delete(order.id);
       return {
         status: 'replaced',
-        order: updated ?? order,
+        order: updated,
         providerName,
         oldPhone,
         newPhone: `+${freshRes.data.phone.replace(/^\+/, '')}`,
         newActivationId: freshRes.data.id,
         backgroundCancelQueued: false,
-        replaceCount: updated?.replace_count ?? currentReplaceCount + 1,
+        replaceCount: updated.replace_count ?? currentReplaceCount + 1,
         maxFreeReplacements: policy.maxFreeReplacements,
         unlimitedReplacements: policy.unlimitedReplacements,
         reason,
@@ -518,18 +705,95 @@ export async function replaceHeroSmsOrderNumber(
       const check = await checkProviderSmsCode(provider.id, oldActivationId, fetchImpl);
       if (check.status === 'ok' && check.code) {
         const completed = db.completeSmsOrder(order.id, check.code) ?? order;
+        lastOtpPollAtMs.delete(order.id);
         return { status: 'code_already_arrived', code: check.code, order: completed, providerName };
       }
 
-      // STEP 1: Try immediate zero-fee cancellation (status=8 on GrizzlySMS)
-      const cancelRes = await cancelProviderSmsActivation(provider.id, oldActivationId, fetchImpl);
+      // STEP 0 (Hero-SMS only): Try official REST API v1 native replacement first
+      let targetCancelActivationId = oldActivationId;
+      let targetCancelPhone = oldPhone;
+      if (provider.id === 'herosms') {
+        const v1Res = await replaceHeroSmsActivationV1(oldActivationId, { fetchImpl });
+        if (v1Res.ok && v1Res.activationId && v1Res.phoneNumber) {
+          const cleanNewDigits = v1Res.phoneNumber.replace(/[^0-9]/g, '');
+          if (!policy.avoidDuplicateNumbers || !avoidSet.has(cleanNewDigits)) {
+            const updated = db.replaceSmsOrderNumber(
+              order.id,
+              v1Res.activationId,
+              v1Res.phoneNumber,
+              reason
+            );
+            lastOtpPollAtMs.delete(order.id);
+            return {
+              status: 'replaced',
+              order: updated ?? order,
+              providerName,
+              oldPhone,
+              newPhone: `+${v1Res.phoneNumber.replace(/^\+/, '')}`,
+              newActivationId: v1Res.activationId,
+              backgroundCancelQueued: false,
+              usedNativeReplace: true,
+              replaceCount: updated?.replace_count ?? currentReplaceCount + 1,
+              maxFreeReplacements: policy.maxFreeReplacements,
+              unlimitedReplacements: policy.unlimitedReplacements,
+              reason,
+            };
+          }
+          targetCancelActivationId = v1Res.activationId;
+          targetCancelPhone = v1Res.phoneNumber;
+        }
+      }
+
+      // Fast-path: on rapid repeat swaps for GrizzlySMS while still inside the 120s lock window
+      // (already has pending background cancels < 5), skip the doomed setStatus(8) round-trip
+      const existingPendingBg = db.countPendingDeferredCancelsForOrder(order.id);
+      const remainingLockSec = computeCooldownRemainingSeconds(
+        oldAssignedAt,
+        GRIZZLY_MIN_CANCEL_WINDOW_SEC
+      );
+      const skipDoomedEarlyCancel =
+        provider.id === 'grizzlysms' &&
+        policy.instantSwapWithBackgroundCancel &&
+        existingPendingBg > 0 &&
+        existingPendingBg < MAX_STACKED_DEFERRED_CANCELS_PER_ORDER &&
+        remainingLockSec > 0;
+
+      // STEP 1: Try immediate zero-fee cancellation (or short-circuit known early-lock repeat swap)
+      const cancelRes = skipDoomedEarlyCancel
+        ? {
+            ok: false,
+            earlyCancel: true,
+            providerName,
+            error: 'تخطي طلب الإلغاء المباشر داخل مهلة القفل السريعة — جاري الإلغاء بالخلفية تلقائياً.',
+          }
+        : await cancelProviderSmsActivation(provider.id, targetCancelActivationId, {
+            reason,
+            fetchImpl,
+          });
       if (!cancelRes.ok) {
+        if (cancelRes.badStatus) {
+          try {
+            const recheck = await checkProviderSmsCode(provider.id, oldActivationId, fetchImpl);
+            if (recheck.status === 'ok' && recheck.code) {
+              const completed = db.completeSmsOrder(order.id, recheck.code) ?? order;
+              lastOtpPollAtMs.delete(order.id);
+              return { status: 'code_already_arrived', code: recheck.code, order: completed, providerName };
+            }
+          } catch {
+            // Fall through to standard error handling
+          }
+        }
         const retrySec = cancelRes.earlyCancel
           ? Math.max(10, computeCooldownRemainingSeconds(oldAssignedAt, GRIZZLY_MIN_CANCEL_WINDOW_SEC))
           : undefined;
+        const pendingBgCount = existingPendingBg;
+        const stackedCapReached =
+          Boolean(cancelRes.earlyCancel) &&
+          policy.instantSwapWithBackgroundCancel &&
+          pendingBgCount >= MAX_STACKED_DEFERRED_CANCELS_PER_ORDER;
 
         // Seamless Instant Swap Mode: book clean unique fresh number immediately and monitor old activation in background!
-        if (cancelRes.earlyCancel && policy.instantSwapWithBackgroundCancel) {
+        if (cancelRes.earlyCancel && policy.instantSwapWithBackgroundCancel && !stackedCapReached) {
           const freshRes = await executeProviderSmsOrder(
             provider.id,
             {
@@ -538,45 +802,98 @@ export async function replaceHeroSmsOrderNumber(
               allowSimulationWhenUnconfigured: false,
               avoidPhones: policy.avoidDuplicateNumbers ? avoidSet : undefined,
               maxDuplicateRetries: 5,
+              ownerOrderId: order.id,
             },
             fetchImpl
           );
 
           if (freshRes.ok && freshRes.activationId && freshRes.phoneNumber) {
+            const updated = db.replaceSmsOrderNumber(
+              order.id,
+              freshRes.activationId,
+              freshRes.phoneNumber,
+              reason,
+              {
+                providerCost: freshRes.providerCost,
+                activationExpiresAt: freshRes.activationExpiresAt,
+                canGetAnotherSms: freshRes.canGetAnotherSms,
+              }
+            );
+            if (!updated) {
+              await cancelProviderSmsActivation(provider.id, freshRes.activationId, {
+                reason: 'manual',
+                fetchImpl,
+              }).catch(() => {});
+              return {
+                status: 'error',
+                error: 'تعذر تحديث بيانات الطلب أثناء الاستبدال، يرجى المحاولة مجدداً.',
+                order,
+                providerName,
+              };
+            }
             const deferredJob = db.enqueueDeferredCancel({
               orderId: order.id,
               userId: order.user_id,
               providerId: provider.id,
               providerName,
-              activationId: oldActivationId,
-              phoneNumber: oldPhone || oldActivationId,
+              activationId: targetCancelActivationId,
+              phoneNumber: targetCancelPhone || targetCancelActivationId,
               reason,
               assignedAtIso: oldAssignedAt,
               unlockAfterSec: GRIZZLY_MIN_CANCEL_WINDOW_SEC,
             });
-            const updated = db.replaceSmsOrderNumber(
-              order.id,
-              freshRes.activationId,
-              freshRes.phoneNumber,
-              reason
-            );
+            lastOtpPollAtMs.delete(order.id);
             return {
               status: 'replaced',
-              order: updated ?? order,
+              order: updated,
               providerName,
               oldPhone,
               newPhone: `+${freshRes.phoneNumber.replace(/^\+/, '')}`,
               newActivationId: freshRes.activationId,
               backgroundCancelQueued: true,
               deferredCancelJobId: deferredJob.id,
+              pendingBackgroundCount: pendingBgCount + 1,
+              maxStackedSwaps: MAX_STACKED_DEFERRED_CANCELS_PER_ORDER,
               retryAfterSeconds: retrySec,
-              replaceCount: updated?.replace_count ?? currentReplaceCount + 1,
+              replaceCount: updated.replace_count ?? currentReplaceCount + 1,
               maxFreeReplacements: policy.maxFreeReplacements,
               unlimitedReplacements: policy.unlimitedReplacements,
               reason,
             };
           }
           // If fresh stock failed during early cancel, fall through to queue/error without losing user's order
+        }
+
+        if (stackedCapReached) {
+          if (shouldQueueOnEarly) {
+            const queued = db.markOrderPendingAutoReplace(order.id, true, reason) ?? order;
+            return {
+              status: 'queued_for_auto_replace',
+              order: queued,
+              providerName,
+              earlyCancel: true,
+              stackedLimitReached: true,
+              pendingBackgroundCount: pendingBgCount,
+              maxStackedSwaps: MAX_STACKED_DEFERRED_CANCELS_PER_ORDER,
+              retryAfterSeconds: STACKED_LIMIT_WAIT_SECONDS,
+              reason,
+              replaceCount: currentReplaceCount,
+              maxFreeReplacements: policy.maxFreeReplacements,
+              unlimitedReplacements: policy.unlimitedReplacements,
+              error: `تم تكديس ${pendingBgCount} أرقام قيد الإلغاء بالخلفية. يرجى الانتظار لمدة دقيقتين ثم المحاولة مرة أخرى.`,
+            };
+          }
+          return {
+            status: 'cancel_failed',
+            earlyCancel: true,
+            stackedLimitReached: true,
+            pendingBackgroundCount: pendingBgCount,
+            maxStackedSwaps: MAX_STACKED_DEFERRED_CANCELS_PER_ORDER,
+            retryAfterSeconds: STACKED_LIMIT_WAIT_SECONDS,
+            error: `تم الوصول للحد الأقصى للأرقام المكدسة قيد الإلغاء (${pendingBgCount}/${MAX_STACKED_DEFERRED_CANCELS_PER_ORDER}). يرجى الانتظار لمدة دقيقتين ثم المحاولة مرة أخرى.`,
+            order,
+            providerName,
+          };
         }
 
         if (cancelRes.earlyCancel && shouldQueueOnEarly) {
@@ -604,6 +921,9 @@ export async function replaceHeroSmsOrderNumber(
         };
       }
 
+      if (oldPhone) {
+        db.recordRejectedPhone(oldPhone);
+      }
       // STEP 2: Immediate cancel succeeded -> request fresh clean non-repeated number (up to 6 tries)
       const freshRes = await executeProviderSmsOrder(
         provider.id,
@@ -613,12 +933,14 @@ export async function replaceHeroSmsOrderNumber(
           allowSimulationWhenUnconfigured: false,
           avoidPhones: policy.avoidDuplicateNumbers ? avoidSet : undefined,
           maxDuplicateRetries: 5,
+          ownerOrderId: order.id,
         },
         fetchImpl
       );
 
       if (!freshRes.ok || !freshRes.activationId || !freshRes.phoneNumber) {
         const refunded = db.cancelAndRefundOrder(order.id);
+        lastOtpPollAtMs.delete(order.id);
         const user = db.getUser(order.user_id);
         return {
           status: 'cancelled_and_refunded',
@@ -637,17 +959,35 @@ export async function replaceHeroSmsOrderNumber(
         order.id,
         freshRes.activationId,
         freshRes.phoneNumber,
-        reason
+        reason,
+        {
+          providerCost: freshRes.providerCost,
+          activationExpiresAt: freshRes.activationExpiresAt,
+          canGetAnotherSms: freshRes.canGetAnotherSms,
+        }
       );
+      if (!updated) {
+        await cancelProviderSmsActivation(provider.id, freshRes.activationId, {
+          reason: 'manual',
+          fetchImpl,
+        }).catch(() => {});
+        return {
+          status: 'error',
+          error: 'تعذر تحديث بيانات الطلب أثناء الاستبدال، يرجى المحاولة مجدداً.',
+          order,
+          providerName,
+        };
+      }
+      lastOtpPollAtMs.delete(order.id);
       return {
         status: 'replaced',
-        order: updated ?? order,
+        order: updated,
         providerName,
         oldPhone,
         newPhone: `+${freshRes.phoneNumber.replace(/^\+/, '')}`,
         newActivationId: freshRes.activationId,
         backgroundCancelQueued: false,
-        replaceCount: updated?.replace_count ?? currentReplaceCount + 1,
+        replaceCount: updated.replace_count ?? currentReplaceCount + 1,
         maxFreeReplacements: policy.maxFreeReplacements,
         unlimitedReplacements: policy.unlimitedReplacements,
         reason,
@@ -706,14 +1046,17 @@ export async function replaceHeroSmsOrderNumber(
 export async function runDeferredCancelBackgroundWorker(opts?: {
   nowMs?: number;
   fetchImpl?: typeof fetch;
+  onJobAlert?: DeferredCancelAlertHandler;
 }): Promise<DeferredCancelSweepSummary> {
   const nowMs = opts?.nowMs ?? Date.now();
   const fetchImpl = opts?.fetchImpl ?? fetch;
+  const alertHandler = opts?.onJobAlert ?? registeredDeferredCancelAlertHandler;
   const pendingJobs = db.getPendingDeferredCancels();
   const summary: DeferredCancelSweepSummary = {
     checked: pendingJobs.length,
     cancelled: 0,
     expired: 0,
+    failed: 0,
     retried: 0,
     jobs: [],
   };
@@ -738,6 +1081,9 @@ export async function runDeferredCancelBackgroundWorker(opts?: {
           }) ?? job;
         summary.expired += 1;
         summary.jobs.push(expired);
+        if (alertHandler) {
+          await Promise.resolve(alertHandler(expired, 'expired')).catch(() => {});
+        }
         continue;
       }
 
@@ -761,7 +1107,10 @@ export async function runDeferredCancelBackgroundWorker(opts?: {
           cancelOk = true;
         }
       } else if (providerDef && isProviderConfigured(providerDef)) {
-        const res = await cancelProviderSmsActivation(providerDef.id, job.activation_id, fetchImpl);
+        const res = await cancelProviderSmsActivation(providerDef.id, job.activation_id, {
+          reason: job.reason,
+          fetchImpl,
+        });
         cancelOk = res.ok;
         earlyCancel = Boolean(res.earlyCancel);
         errMsg = res.error ?? null;
@@ -800,8 +1149,12 @@ export async function runDeferredCancelBackgroundWorker(opts?: {
             completed_at: new Date(nowMs).toISOString(),
             last_error: errMsg || 'تعذر إلغاء التفعيل في الخلفية بعد استنفاد المحاولات.',
           }) ?? job;
+        summary.failed += 1;
         summary.expired += 1;
         summary.jobs.push(failed);
+        if (alertHandler) {
+          await Promise.resolve(alertHandler(failed, 'failed')).catch(() => {});
+        }
       } else {
         const retrying =
           db.updateDeferredCancel(job.id, {
@@ -822,26 +1175,167 @@ export async function runDeferredCancelBackgroundWorker(opts?: {
 }
 
 /**
- * Background watchdog sweep for BOTH:
+ * Polls a live (non-simulated) active SMS order for arrived OTP on a safe interval,
+ * preventing customers on Telegram from having to manually press "Check Code" repeatedly.
+ */
+async function pollLiveOrderOtpIfDue(
+  order: OrderRecord,
+  nowMs: number,
+  opts?: { fetchImpl?: typeof fetch; forceCheck?: boolean }
+): Promise<WatchdogOrderEvent | null> {
+  if (
+    order.api_type !== 'sms' ||
+    order.status !== 'processing' ||
+    order.sms_code ||
+    !order.activation_id ||
+    order.activation_id.startsWith('SIM') ||
+    activeSmsOrderLocks.has(order.id)
+  ) {
+    return null;
+  }
+
+  const lastChecked = lastOtpPollAtMs.get(order.id) ?? 0;
+  const assignedAtMs = Date.parse(order.last_number_assigned_at || order.created_at);
+  const dueByInterval =
+    lastChecked > 0
+      ? nowMs - lastChecked >= OTP_WATCHDOG_POLL_INTERVAL_MS
+      : !Number.isFinite(assignedAtMs) || nowMs - assignedAtMs >= OTP_WATCHDOG_INITIAL_DELAY_MS;
+
+  if (!opts?.forceCheck && !dueByInterval) {
+    return null;
+  }
+
+  const provider = resolveProviderForOrder(order);
+  const providerId = provider?.id ?? 'herosms';
+  const providerName = provider?.name ?? order.provider_name ?? 'Hero-SMS';
+  const useHeroLegacy = providerId === 'herosms' && !opts?.fetchImpl && smsClient.isConfigured();
+  const useRouter = Boolean(provider && isProviderConfigured(provider));
+
+  if (!useHeroLegacy && !useRouter) {
+    return null;
+  }
+
+  activeSmsOrderLocks.add(order.id);
+  lastOtpPollAtMs.set(order.id, nowMs);
+  try {
+    const freshOrder = db.getOrderById(order.id);
+    if (!freshOrder || freshOrder.status !== 'processing' || freshOrder.sms_code || !freshOrder.activation_id) {
+      return null;
+    }
+
+    if (useHeroLegacy) {
+      const check = await smsClient.getStatusAndCode(freshOrder.activation_id);
+      if (check.status === 'ok' && check.code) {
+        await smsClient.setStatus(freshOrder.activation_id, 6).catch(() => {});
+        const completed = db.completeSmsOrder(freshOrder.id, check.code) ?? freshOrder;
+        lastOtpPollAtMs.delete(freshOrder.id);
+        return {
+          type: 'code_received',
+          order: completed,
+          providerName,
+          code: check.code,
+        };
+      }
+      if (check.status === 'cancelled') {
+        const refunded = db.cancelAndRefundOrder(freshOrder.id);
+        lastOtpPollAtMs.delete(freshOrder.id);
+        if (refunded) {
+          const newBalance = roundUsdPrecision(db.getUser(refunded.user_id)?.balance ?? 0);
+          return {
+            type: 'cancelled_and_refunded',
+            order: refunded,
+            providerName,
+            oldPhone: refunded.phone_number,
+            refundedAmount: refunded.cost,
+            newBalance,
+            error: 'تم إلغاء الرقم أو انتهت صلاحيته لدى المزود وتم استرداد 100% من المبلغ تلقائياً لمحفظتك.',
+          };
+        }
+      }
+      return null;
+    }
+
+    if (useRouter && provider) {
+      const check = await checkProviderSmsCode(
+        provider.id,
+        freshOrder.activation_id,
+        opts?.fetchImpl ?? fetch
+      );
+      if (check.status === 'ok' && check.code) {
+        const completed = db.completeSmsOrder(freshOrder.id, check.code) ?? freshOrder;
+        lastOtpPollAtMs.delete(freshOrder.id);
+        return {
+          type: 'code_received',
+          order: completed,
+          providerName,
+          code: check.code,
+        };
+      }
+      if (check.status === 'cancelled') {
+        const refunded = db.cancelAndRefundOrder(freshOrder.id);
+        lastOtpPollAtMs.delete(freshOrder.id);
+        if (refunded) {
+          const newBalance = roundUsdPrecision(db.getUser(refunded.user_id)?.balance ?? 0);
+          return {
+            type: 'cancelled_and_refunded',
+            order: refunded,
+            providerName,
+            oldPhone: refunded.phone_number,
+            refundedAmount: refunded.cost,
+            newBalance,
+            error: 'تم إلغاء الرقم أو انتهت صلاحيته لدى المزود وتم استرداد 100% من المبلغ تلقائياً لمحفظتك.',
+          };
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    activeSmsOrderLocks.delete(order.id);
+  }
+}
+
+/**
+ * Background watchdog sweep for:
  * 1. Background deferred cancellations (cancelling old numbers silently once provider cooldown ends)
- * 2. Active SMS orders (delivering arrived OTPs or auto-replacing numbers with $0 extra fee)
+ * 2. Active SMS orders (delivering arrived OTPs automatically or auto-replacing numbers with $0 extra fee)
  */
 export async function runAutoReplaceWatchdogSweep(
   onEvent?: (event: WatchdogOrderEvent) => Promise<void> | void,
-  opts?: { nowMs?: number; fetchImpl?: typeof fetch }
+  opts?: {
+    nowMs?: number;
+    fetchImpl?: typeof fetch;
+    checkLiveOtpNow?: boolean;
+    onDeferredCancelAlert?: (job: DeferredCancelRecord, kind: 'failed' | 'expired') => Promise<void> | void;
+  }
 ): Promise<WatchdogOrderEvent[]> {
   const events: WatchdogOrderEvent[] = [];
   const nowMs = opts?.nowMs ?? Date.now();
 
   // 1. Process all background deferred cancellations first
-  await runDeferredCancelBackgroundWorker({ nowMs, fetchImpl: opts?.fetchImpl });
+  await runDeferredCancelBackgroundWorker({
+    nowMs,
+    fetchImpl: opts?.fetchImpl,
+    onJobAlert: opts?.onDeferredCancelAlert,
+  });
 
-  // 2. Process active processing SMS orders for timeout / queued auto-replacement
+  // 2. Process active processing SMS orders: deliver arrived OTPs automatically, then evaluate auto-replace
   const policy = getSmsReplacementPolicy();
   const activeOrders = db.getActiveProcessingSmsOrders();
 
   for (const order of activeOrders) {
     if (activeSmsOrderLocks.has(order.id)) continue;
+
+    const otpEvent = await pollLiveOrderOtpIfDue(order, nowMs, {
+      fetchImpl: opts?.fetchImpl,
+      forceCheck: opts?.checkLiveOtpNow,
+    });
+    if (otpEvent) {
+      events.push(otpEvent);
+      if (onEvent) await onEvent(otpEvent);
+      continue;
+    }
 
     const trigger = evaluateAutoReplaceTrigger(order, policy, nowMs);
     if (!trigger.shouldRun || !trigger.reason) continue;

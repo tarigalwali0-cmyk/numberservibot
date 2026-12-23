@@ -1,5 +1,6 @@
 import { isPlaceholderValue } from '../config.ts';
 import { db } from '../db.ts';
+import { providerFetch } from './providerFetch.ts';
 
 export type ProviderCategory = 'sms' | 'smm';
 
@@ -349,7 +350,7 @@ export async function checkProviderBalance(
       const url = new URL(def.endpointUrl);
       url.searchParams.set('api_key', apiKey);
       url.searchParams.set('action', 'getBalance');
-      const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
+      const res = await providerFetch(url, { timeoutMs: 15000, retries: 2, fetchImpl });
       const text = (await res.text()).trim();
       if (text.includes('ACCESS_BALANCE')) {
         const val = Number.parseFloat(text.split(':')[1]?.trim() ?? '');
@@ -376,10 +377,12 @@ export async function checkProviderBalance(
 
     if (def.protocol === 'smm-v2') {
       const body = new URLSearchParams({ key: apiKey, action: 'balance' });
-      const res = await fetchImpl(def.endpointUrl, {
+      const res = await providerFetch(def.endpointUrl, {
         method: 'POST',
         body,
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
+        retries: 2,
+        fetchImpl,
       });
       const data = (await res.json()) as { balance?: string | number; currency?: string; error?: string };
       if (data.balance !== undefined) {
@@ -412,12 +415,14 @@ export async function checkProviderBalance(
     }
 
     if (def.protocol === '5sim-rest') {
-      const res = await fetchImpl(`${def.endpointUrl}/user/profile`, {
+      const res = await providerFetch(`${def.endpointUrl}/user/profile`, {
         headers: {
           Authorization: `Bearer ${apiKey}`,
           Accept: 'application/json',
         },
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
+        retries: 2,
+        fetchImpl,
       });
       if (!res.ok) {
         return recordBalanceLog(
@@ -451,10 +456,12 @@ export async function checkProviderBalance(
 
     if (def.protocol === 'smspool-rest') {
       const body = new URLSearchParams({ key: apiKey });
-      const res = await fetchImpl(`${def.endpointUrl}/request/balance`, {
+      const res = await providerFetch(`${def.endpointUrl}/request/balance`, {
         method: 'POST',
         body,
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
+        retries: 2,
+        fetchImpl,
       });
       const data = (await res.json()) as { balance?: number | string; message?: string; error?: string };
       const val = Number.parseFloat(String(data.balance ?? ''));
@@ -481,7 +488,7 @@ export async function checkProviderBalance(
     if (def.protocol === 'vaksms-rest') {
       const url = new URL(`${def.endpointUrl}/getBalance/`);
       url.searchParams.set('apiKey', apiKey);
-      const res = await fetchImpl(url, { signal: AbortSignal.timeout(15000) });
+      const res = await providerFetch(url, { timeoutMs: 15000, retries: 2, fetchImpl });
       const data = (await res.json()) as { balance?: number | string; error?: string };
       const val = Number.parseFloat(String(data.balance ?? ''));
       if (Number.isFinite(val)) {

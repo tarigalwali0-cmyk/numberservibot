@@ -27,6 +27,7 @@ import {
   Search,
   ShieldCheck,
   SlidersHorizontal,
+  Star,
   Terminal,
   Trash2,
   Users,
@@ -53,6 +54,7 @@ import ProviderLogsSection from './ProviderLogsSection';
 import TransactionHistoryTable from './TransactionHistoryTable';
 import FinancialWalletTrackingSection from './FinancialWalletTrackingSection';
 import BackupManagerSection from './BackupManagerSection';
+import TelegramStarsLabSection from './TelegramStarsLabSection';
 import ConfirmModal from './ConfirmModal';
 import DashboardSkeleton, { type DashboardSkeletonVariant } from './DashboardSkeleton';
 
@@ -74,6 +76,7 @@ export type AdminTab =
   | 'channel_template'
   | 'channels'
   | 'providers'
+  | 'telegram_stars'
   | 'provider_logs'
   | 'webhook_logs'
   | 'backup';
@@ -152,6 +155,10 @@ const TAB_META: Record<AdminTab, { title: string; subtitle: string }> = {
   providers: {
     title: 'إدارة مزودي الـ API',
     subtitle: 'فحص أرصدة المزودين، استيراد الخدمات والدول، وضبط هامش الربح التلقائي.',
+  },
+  telegram_stars: {
+    title: 'دليل واختبار نجوم تيليجرام',
+    subtitle: 'دليل خطوة بخطوة للتحقق من وصول النجوم بشكل حقيقي، تنفيذ طلبات اختبارية، ومعاينة الردود الفورية للبوت.',
   },
   provider_logs: {
     title: 'سجلات طلبات وأخطاء المزودين (الصيانة)',
@@ -499,6 +506,7 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
         { id: 'channel_template', label: 'قالب إشعارات القناة', icon: Radio },
         { id: 'channels', label: 'القنوات والإذاعة', icon: Megaphone },
         { id: 'providers', label: 'مزودو الـ API', icon: Plug },
+        { id: 'telegram_stars', label: 'دليل واختبار النجوم', icon: Star },
         {
           id: 'provider_logs',
           label: 'سجلات وأخطاء المزودين',
@@ -2118,6 +2126,78 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
               </button>
             </div>
 
+            <div className="rounded-2xl border border-amber-500/30 bg-slate-900 p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-base font-bold text-white">⭐ الدفع عبر نجوم تيليجرام (XTR)</h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    يسمح للعملاء بشحن رصيد المحفظة تلقائياً وفورياً باستخدام نجوم تيليجرام الرسمية داخل البوت.
+                  </p>
+                </div>
+                <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={(settingsDraft.stars_topup_enabled ?? '1') !== '0'}
+                    onChange={(e) =>
+                      setSettingsDraft((prev) => ({
+                        ...prev,
+                        stars_topup_enabled: e.target.checked ? '1' : '0',
+                      }))
+                    }
+                    className="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-amber-400"
+                  />
+                  <span>{(settingsDraft.stars_topup_enabled ?? '1') !== '0' ? 'مفعّل' : 'معطّل'}</span>
+                </label>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-slate-300">
+                    قيمة النجمة الواحدة بالدولار (USD)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    min="0.001"
+                    max="0.5"
+                    value={settingsDraft.stars_topup_usd_per_star ?? '0.013'}
+                    onChange={(e) =>
+                      setSettingsDraft((prev) => ({
+                        ...prev,
+                        stars_topup_usd_per_star: e.target.value,
+                      }))
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-300 flex flex-col justify-center">
+                  {(() => {
+                    const r = Number.parseFloat(settingsDraft.stars_topup_usd_per_star ?? '0.013');
+                    const safeRate = Number.isFinite(r) && r > 0 ? Math.min(0.5, Math.max(0.001, r)) : 0.013;
+                    return (
+                      <>
+                        <div>معاينة: <strong className="text-amber-300">100 ⭐ = ${(100 * safeRate).toFixed(2)}</strong></div>
+                        <div>معاينة: <strong className="text-amber-300">1,000 ⭐ = ${(1000 * safeRate).toFixed(2)}</strong></div>
+                      </>
+                    );
+                  })()}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  await api.updateSettings({
+                    stars_topup_enabled: (settingsDraft.stars_topup_enabled ?? '1') !== '0' ? '1' : '0',
+                    stars_topup_usd_per_star: settingsDraft.stars_topup_usd_per_star ?? '0.013',
+                  });
+                  await syncAll();
+                  onNotify('تم حفظ إعدادات الدفع بنجوم تيليجرام بنجاح.');
+                }}
+                className="rounded-lg bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-300"
+              >
+                حفظ إعدادات النجوم (XTR)
+              </button>
+            </div>
+
             <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
               <h3 className="text-base font-bold text-white">إدارة بيانات طرق الدفع</h3>
               {Object.entries(overview.paymentMethods).map(([key, pm]) => (
@@ -2410,6 +2490,11 @@ export default function AdminDashboardView({ onRefreshParent, onNotify, initialT
             }}
             onNotify={onNotify}
           />
+        )}
+
+        {/* TAB: TELEGRAM STARS LAB */}
+        {tab === 'telegram_stars' && (
+          <TelegramStarsLabSection onNotify={onNotify} onRefreshOverview={syncAll} />
         )}
 
         {/* TAB: PROVIDER MAINTENANCE LOGS */}

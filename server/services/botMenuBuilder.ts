@@ -59,6 +59,7 @@ export const BUILTIN_BUTTON_ACTIONS: ReadonlyArray<{
   { value: 'my_orders', label: 'طلباتي الأخيرة' },
   { value: 'my_referral', label: 'رابط الإحالة والأرباح' },
   { value: 'currency_menu', label: 'تغيير العملة' },
+  { value: 'stars_menu', label: '⭐ نجوم تيليجرام (Telegram Stars)' },
   { value: 'contact_support', label: 'الدعم الفني والاستفسارات' },
 ];
 
@@ -139,6 +140,17 @@ export const DEFAULT_BOT_MENU_BUTTONS: ReadonlyArray<
     row_width: 'full',
     button_style: 'primary',
     sort_order: 40,
+    is_active: true,
+    is_system: true,
+  },
+  {
+    label: '⭐ نجوم تيليجرام',
+    target_type: 'builtin',
+    target_value: 'stars_menu',
+    parent_button_id: null,
+    row_width: 'full',
+    button_style: 'primary',
+    sort_order: 45,
     is_active: true,
     is_system: true,
   },

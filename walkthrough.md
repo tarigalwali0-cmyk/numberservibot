@@ -1,36 +1,71 @@
 # Security Summary
 
-Following a full 20-point security audit across the backend routes, SQLite database persistence, authentication/session management, Telegram webhook handler, provider integrations, and React frontend, all identified vulnerabilities were remediated and verified without disrupting storefront customer flows or first-run admin setup.
+**Reviewed Files**: Codebase scan across `src/`, `server/`, `shared/`, `api/`, `data/`, `public/`, `dist/`, `.env.example`, and `.gitignore` (plus `bun audit --production`: 0 vulnerabilities across 122 packages)
+**Issues Resolved**: 3
 
-### Summary of Hardening & Fixes
-- **Credential & Secret Protection**: `db.getAllSettings()` now filters sensitive keys (including `admin_passcode_hash`, `admin_session_epoch`, and provider API keys) by default so they never appear in public bootstrap payloads, settings responses, or workspace JSON backups. Webhook and upstream error messages are automatically redacted before being stored or returned to callers, and short Telegram webhook secrets (`<= 12` chars) are fully masked (`••••••••`) in admin views.
-- **Admin Session Rotation on Passcode Change**: Added a persistent `admin_session_epoch` counter verified inside every Bearer session check. Claiming or rotating the admin passcode immediately bumps the epoch and revokes prior tokens so stale sessions cannot remain active, while issuing a fresh token to the admin client.
-- **Authoritative Server-Side Pricing**: Customer purchase endpoints (`/api/providers/catalog/:providerId/order` and `/api/providers/herosms/order`) strictly ignore client-supplied price hints on unlisted services and reject non-existent catalog IDs with HTTP `404` before any balance check or deduction occurs. Admin-only sandbox testing continues to work with an explicit internal opt-in.
-- **Strict Caller Ownership (IDOR Prevention)**: `verifyOrderCallerAccess` now requires non-admin callers to pass a matching positive `userId` on order actions (`/check-sms`, `/check-smm`, `/cancel-sms`, `/replace-sms`), and the storefront UI sends `data.currentUser.telegram_id` on every polling and manual check request.
-- **Schema Validation & Bounds**: Workspace backup imports (`applyWorkspaceBackup`) strictly validate and sanitize categories, services, bot buttons (`url` targets require `http:`/`https:`), required channels, payment methods, default system buttons, and non-sensitive settings. Admin service updates and catalog imports enforce finite price caps (`<= 100,000`) and bounded string lengths.
-- **XSS & Safe External Links**: Added `sanitizeExternalHref` to allow only `http:` and `https:` URLs on custom admin quick-access buttons and required channel invite links in `StorefrontView.tsx`, enforcing `rel="noopener noreferrer"` and rendering plain non-clickable labels for rejected URLs.
-- **Telegram Webhook Hardening**: `POST /api/telegram/webhook` enforces payload shape validation (`400` on invalid shapes or non-positive `update_id`) and bounded replay deduplication (`2000` recent update IDs) evaluated after secret token verification succeeds.
+### Issues Resolved
+| Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
+|---|---|---|---|---|---|---|
+| Git Ignore Coverage | `.gitignore` | 6–19 | Only `.env` and `.env.local` were ignored; other `.env.*` variants, `data/bot-workspace-snapshot.json`, and private key files (`*.pem`, `*.key`, `*.p12`) were not excluded. | Medium | Fixed | Expanded `.gitignore` to exclude `.env.*` (while keeping `!.env.example`), `data/bot-workspace-snapshot.json`, and key extensions. |
+| Token Redaction Patterns | `server/db.ts` | 2527–2535 | Error redaction masked query params and `Bearer`/`ApiKey` headers, but did not catch Telegram `/bot<id>:<token>` URL segments or JSON-quoted secret fields. | Medium | Fixed | Added redaction patterns for Telegram bot API URL tokens and JSON-formatted secret keys. |
+| Telegram Startup Error Masking | `server/telegramBot.ts` | 1035–1075 | Raw error text from Telegram connection/startup failures was assigned to `lastError` and logged directly. | Low | Fixed | Routed `TelegramBot` startup, `getMe`, and broadcast errors through `db.redactProviderSensitiveText`. |
+| Remote GitHub Check | External Repository | — | This workspace is not connected to a local `.git` repository, so remote GitHub commit history could not be scanned directly from here. | Info | Needs Follow-Up | Review GitHub Secret Scanning in your repository settings and rotate `BOT_TOKEN` via `@BotFather` if it was ever pushed previously. |
+
+### Safeguards Verified
+| Area | File | How It's Protected |
+|---|---|---|
+| No Hardcoded API Keys | `src/`, `server/`, `shared/`, `api/`, `dist/` | Zero literal provider API keys, bot tokens, private keys, or `.env` secret values appear in source code, built frontend assets, `data/bot-workspace-snapshot.json`, or `public/`. |
+| Server-Only Secrets | `server/config.ts`, `server/services/providerRegistry.ts` | All 9 SMS/SMM provider keys and `BOT_TOKEN` are loaded solely from server-side `process.env` with zero `VITE_` secret exposure to the browser. |
+| Public Settings Filtering | `server/db.ts` | `db.getAllSettings()` strips `admin_passcode_hash`, `admin_session_epoch`, and provider API keys from bootstrap, settings, and backup exports. |
+| Deposit Receipt Proxy | `server/routes/adminCoreRoutes.ts` | Admin-only `GET /api/admin/deposits/:id/receipt` proxies Telegram images server-side so `BOT_TOKEN` never reaches the browser, with strict `file_id` validation, 10 MB limit, and `nosniff`. |
+| Dependency Security | `package.json`, `bun.lock` | `bun audit --production` reported 0 known vulnerabilities across 122 packages. |
 
 ---
 
 ## PoC Verification
 
-All checks below were executed against the running Express router (`server/app.ts`) and database layer via `npx tsx --test server/security/securityFirewall.test.ts` (part of the full 160-test suite, all passing):
+### 1. Telegram URL Token & JSON Secret Redaction
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Sensitive Token Leakage in Error Text |
+| Impact | Medium |
+| Affected File | `server/db.ts:2527-2535`, `server/telegramBot.ts:1035-1075` |
+| Test Scenario | Error string containing `https://api.telegram.org/bot123456789:AAFakeTokenValueForTestingPurposesOnly123/getFile` and `{"api_key":"secret12345"}` |
 
-1. **Public Settings Secret Exposure (`GET /api/bootstrap`)**:
-   - Stored test values for `herosms_api_key`, `jap_api_key`, and `admin_passcode_hash` in SQLite.
-   - Requested `GET /api/bootstrap` and verified `settings` returned `undefined` for `herosms_api_key`, `jap_api_key`, `admin_passcode_hash`, and `admin_session_epoch`.
-2. **Stale Admin Token Invalidation After Passcode Change (`POST /api/admin/auth/change-passcode`)**:
-   - Claimed initial passcode (`tokenA`), logged in separately (`tokenB`), verified both could access `GET /api/admin/overview`, then rotated passcode using `tokenB` to receive `tokenC`.
-   - Verified both `tokenA` and `tokenB` immediately failed with `401 Unauthorized` while `tokenC` returned `200 OK`.
-3. **Catalog Price Spoofing (`POST /api/providers/catalog/bulkfollows/order`)**:
-   - Submitted an unlisted `serviceId` (`spoofed_999999`) with `unitPrice: 0.00001`.
-   - Verified the server rejected the request with `404` and the customer wallet balance remained completely unchanged.
-4. **Missing/Mismatched Caller Check on Order Inspection (`POST /api/orders/:id/check-sms`)**:
-   - Created an active SMS order for Customer A, then attempted to check its code without `userId` (`403 Forbidden`) and with Customer B's `userId` (`403 Forbidden`).
-   - Verified Customer A's matching `userId` succeeded with `200 OK`.
-5. **Backup Sanitization & Safe External Link Rendering (`POST /api/admin/backup/import`, `sanitizeExternalHref`)**:
-   - Submitted a backup payload containing a `javascript:alert(...)` URL bot button, a `data:text/html,...` channel link, and an attempted override of `herosms_api_key`.
-   - Verified unsafe URLs were dropped, `herosms_api_key` remained intact, and `sanitizeExternalHref` returned `null` for `javascript:` / `data:` URIs while preserving `https://t.me/...`.
-6. **Telegram Webhook Validation & Replay Deduplication (`POST /api/telegram/webhook`)**:
-   - Verified array payloads return `400`, wrong secret headers return `403`, and replaying an identical `update_id` returns `{ ok: true, deduplicated: true }` without re-running bot handlers.
+#### How It Was Fixed
+Extended `db.redactProviderSensitiveText` to mask Telegram bot token URL segments and JSON-quoted secret values, and routed `TelegramBot` connection/startup errors through it.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Error text enters `db.redactProviderSensitiveText(text)` | Raw error text processed |
+| 2 | Reaches regex replacements at `server/db.ts:2530-2535` | `/bot<id>:<token>` becomes `/bot[REDACTED]` and `"api_key":"..."` becomes `"api_key":"[REDACTED]"` |
+| 3 | Stored in `this.lastError` or provider log | **Handled Safely** |
+
+#### Conclusion
+**Fix Verified** - Telegram bot tokens and JSON-formatted API keys are scrubbed before being stored or logged.
+
+### 2. `.gitignore` Protection Against Accidental Secret Commits
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Accidental Secret File Tracking |
+| Impact | Medium |
+| Affected File | `.gitignore:6-19` |
+| Test Scenario | Presence of `.env.production`, `data/bot-workspace-snapshot.json`, or `server.key` alongside `.env.example` |
+
+#### How It Was Fixed
+Added `.env.*` (with `!.env.example`), `data/bot-workspace-snapshot.json`, `*.pem`, `*.key`, and `*.p12` to `.gitignore`.
+
+#### Conclusion
+**Fix Verified** - Local secret and snapshot files are ignored while `.env.example` remains safe to commit.
+
+### 3. Prior Core Security Audit Checks (Still Passing)
+All prior checks remain verified via `npx tsx --test server/security/securityFirewall.test.ts`:
+- `GET /api/bootstrap` excludes `herosms_api_key`, `jap_api_key`, `admin_passcode_hash`, and `admin_session_epoch`.
+- Rotating the admin passcode bumps `admin_session_epoch` and invalidates prior Bearer tokens (`401`).
+- Unlisted catalog purchases ignore client price hints (`404`).
+- Order actions enforce caller ownership (`403` on missing/mismatched `userId`).
+- Workspace backups sanitize unsafe `javascript:`/`data:` URLs and ignore secret overrides.
+- `POST /api/telegram/webhook` enforces shape checks, secret header verification, and replay deduplication.

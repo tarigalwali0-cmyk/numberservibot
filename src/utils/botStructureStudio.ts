@@ -178,6 +178,7 @@ const BUILTIN_CALLBACKS = new Set([
   'my_orders',
   'my_referral',
   'currency_menu',
+  'stars_menu',
   'contact_support',
 ]);
 

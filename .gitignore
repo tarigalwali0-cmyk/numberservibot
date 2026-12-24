@@ -8,10 +8,15 @@ data/*.db
 data/*.db-journal
 data/*.db-wal
 data/*.db-shm
+data/bot-workspace-snapshot.json
 
 # Environment variables & secrets
 .env
-.env.local
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
 
 # Node build outputs
 node_modules/

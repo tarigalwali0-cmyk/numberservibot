@@ -15,6 +15,17 @@ import {
   DEFAULT_CHANNEL_ORDER_BUTTON_LABEL,
 } from '../shared/channelBroadcastTemplate.ts';
 import {
+  DEFAULT_STARS_TOPUP_USD_PER_STAR,
+  DEFAULT_TELEGRAM_STARS_PACKAGES,
+  TELEGRAM_STARS_BUILTIN_ACTION,
+  TELEGRAM_STARS_CATEGORY_ICON,
+  TELEGRAM_STARS_CATEGORY_NAME,
+  TELEGRAM_STARS_PROVIDER_NAME,
+  TELEGRAM_STARS_TOPUP_ENABLED_KEY,
+  TELEGRAM_STARS_TOPUP_RATE_KEY,
+  parseStarsCountFromApiServiceId,
+} from '../shared/telegramStars.ts';
+import {
   buildDailyPerformanceSeries,
   type DailyPerformancePoint,
 } from '../src/utils/dailyMetrics.ts';
@@ -392,9 +403,84 @@ class InMemoryDatabase {
       }
       this.persist();
     }
+    if (this.ensureTelegramStarsCatalog()) {
+      this.persist();
+    }
     for (const rl of this.persistence.loadCallbackRateLimits()) {
       this.callbackRateLimits.set(rl.rate_key, rl);
     }
+  }
+
+  /**
+   * Idempotently ensures the Telegram Stars category, default packages, and main-menu
+   * button exist without overwriting any custom prices, names, or visibility changes
+   * already made by the store admin.
+   */
+  ensureTelegramStarsCatalog(): boolean {
+    let changed = false;
+    const prevSuspend = this.persistSuspended;
+    this.persistSuspended = true;
+    try {
+      const hasAnyStarsService = Array.from(this.services.values()).some(
+        (s) => parseStarsCountFromApiServiceId(s.api_service_id) !== null
+      );
+      if (!hasAnyStarsService) {
+        let cat = Array.from(this.categories.values()).find(
+          (c) => c.name.trim() === TELEGRAM_STARS_CATEGORY_NAME
+        );
+        const catId = cat
+          ? cat.id
+          : this.addCategory(
+              TELEGRAM_STARS_CATEGORY_NAME,
+              TELEGRAM_STARS_CATEGORY_ICON,
+              'شحن نجوم تيليجرام الرسمية مباشرة عبر معرف الحساب @username بدون كلمة مرور.'
+            );
+        for (const pkg of DEFAULT_TELEGRAM_STARS_PACKAGES) {
+          this.addService(
+            catId,
+            pkg.name,
+            pkg.description,
+            pkg.priceUsd,
+            1,
+            1,
+            'manual',
+            pkg.apiServiceId,
+            TELEGRAM_STARS_PROVIDER_NAME
+          );
+        }
+        changed = true;
+      }
+
+      if (this.settings.get('telegram_stars_menu_seeded') !== '1') {
+        const allButtons = Array.from(this.botButtons.values());
+        if (allButtons.length > 0 && !this.botButtonsClearedIntentionally) {
+          const hasStarsButton = allButtons.some(
+            (b) => b.target_type === 'builtin' && b.target_value === TELEGRAM_STARS_BUILTIN_ACTION
+          );
+          if (!hasStarsButton) {
+            const created = this.addBotButton({
+              label: '⭐ نجوم تيليجرام',
+              target_type: 'builtin',
+              target_value: TELEGRAM_STARS_BUILTIN_ACTION,
+              parent_button_id: null,
+              row_width: 'full',
+              button_style: 'primary',
+              is_active: true,
+            });
+            created.sort_order = 45;
+            created.is_system = true;
+          }
+        }
+        this.settings.set('telegram_stars_menu_seeded', '1');
+        changed = true;
+      }
+    } finally {
+      this.persistSuspended = prevSuspend;
+    }
+    if (changed && !prevSuspend) {
+      this.persist();
+    }
+    return changed;
   }
 
   private buildSnapshot(): Omit<PersistedDatabaseSnapshot, 'lastSavedAt'> {
@@ -857,6 +943,8 @@ class InMemoryDatabase {
     }
 
     if (
+      order.provider_id !== 'gramix' &&
+      order.provider_id !== 'krab' &&
       (order.api_type === 'smm' || Boolean(order.external_order_id)) &&
       Boolean(order.external_order_id) &&
       (order.status === 'pending' || order.status === 'processing')
@@ -976,6 +1064,8 @@ class InMemoryDatabase {
       '👥 نظام الإحالة ومكافآت الأصدقاء:\nاحصل على ${reward} رصيد مجاني يُضاف لمحفظتك تلقائياً عن كل صديق ينضم عبر رابطك الخاص!\n\n🔗 رابط الدعوة: {link}'
     );
     this.settings.set('referral_reward', String(REFERRAL_REWARD));
+    this.settings.set(TELEGRAM_STARS_TOPUP_ENABLED_KEY, '1');
+    this.settings.set(TELEGRAM_STARS_TOPUP_RATE_KEY, String(DEFAULT_STARS_TOPUP_USD_PER_STAR));
     this.settings.set('public_channel_id', CHANNEL_ID);
     this.settings.set(CHANNEL_TEMPLATE_SETTING_KEYS.enabled, '1');
     this.settings.set(
@@ -1741,6 +1831,84 @@ class InMemoryDatabase {
     return deposit;
   }
 
+  /**
+   * Atomically and idempotently records an approved Telegram Stars (XTR) wallet top-up.
+   * Deduplicates strictly on `telegram_payment_charge_id` so retried updates can never
+   * double-credit a customer's wallet.
+   */
+  recordApprovedStarsTopup(params: {
+    userId: number;
+    stars: number;
+    amountUsd: number;
+    chargeId: string;
+    invoicePayload: string;
+    username?: string;
+    firstName?: string;
+  }): { deposit: DepositRecord; user: UserRecord; alreadyProcessed: boolean } {
+    const cleanChargeId = params.chargeId.trim();
+    const receiptKey = `xtr:${cleanChargeId}`;
+    const existing = Array.from(this.deposits.values()).find(
+      (d) =>
+        d.receipt_file_id === receiptKey ||
+        (cleanChargeId.length >= 6 &&
+          d.currency_code === 'XTR' &&
+          d.receipt_note.includes(cleanChargeId))
+    );
+    const user = this.getOrCreateUser(
+      params.userId,
+      params.username || '',
+      params.firstName || 'مستخدم'
+    );
+    if (existing) {
+      return { deposit: existing, user, alreadyProcessed: true };
+    }
+
+    const creditUsd = roundUsdPrecision(Math.max(0.01, params.amountUsd));
+    const starsCount = Math.max(1, Math.trunc(params.stars));
+    const now = new Date().toISOString();
+    const id = this.nextDepositId++;
+    const deposit: DepositRecord = {
+      id,
+      user_id: user.telegram_id,
+      user_name: user.first_name || `User ${user.telegram_id}`,
+      account_id: user.account_id,
+      method: '⭐ نجوم تيليجرام (XTR)',
+      amount: creditUsd,
+      currency_code: 'XTR',
+      currency_name: 'نجوم تيليجرام',
+      currency_symbol: '⭐',
+      original_amount: starsCount,
+      exchange_rate: Math.round((starsCount / creditUsd) * 100) / 100,
+      receipt_note: `شحن فوري تلقائي عبر نجوم تيليجرام (${starsCount} ⭐) — Charge: ${cleanChargeId}`,
+      receipt_file_id: receiptKey,
+      status: 'approved',
+      created_at: now,
+      reviewed_at: now,
+      rejection_reason: null,
+    };
+    this.deposits.set(id, deposit);
+    user.balance = roundUsdPrecision(user.balance + creditUsd);
+    this.recordWalletTransaction({
+      userId: user.telegram_id,
+      type: 'deposit',
+      direction: 'credit',
+      amount: creditUsd,
+      balanceAfter: user.balance,
+      status: 'approved',
+      methodOrSource: deposit.method,
+      referenceType: 'deposit',
+      referenceId: deposit.id,
+      note: deposit.receipt_note,
+      currencyCode: 'XTR',
+      currencySymbol: '⭐',
+      originalAmount: starsCount,
+      exchangeRate: deposit.exchange_rate,
+      createdAt: now,
+    });
+    this.persist();
+    return { deposit, user, alreadyProcessed: false };
+  }
+
   getDeposit(id: number): DepositRecord | null {
     return this.deposits.get(id) ?? null;
   }
@@ -2085,6 +2253,8 @@ class InMemoryDatabase {
       const o = this.orders.get(id);
       if (
         o &&
+        o.provider_id !== 'gramix' &&
+        o.provider_id !== 'krab' &&
         (o.api_type === 'smm' || Boolean(o.external_order_id)) &&
         Boolean(o.external_order_id) &&
         (o.status === 'pending' || o.status === 'processing')
@@ -2094,6 +2264,20 @@ class InMemoryDatabase {
       }
     }
     return results;
+  }
+
+  setOrderExternalRef(
+    orderId: number,
+    ref: { externalOrderId: string; providerId: string; providerName: string }
+  ): OrderRecord | null {
+    const order = this.orders.get(orderId);
+    if (!order) return null;
+    order.external_order_id = ref.externalOrderId;
+    order.provider_id = ref.providerId;
+    order.provider_name = ref.providerName;
+    this.indexOrder(order, true);
+    this.persist();
+    return order;
   }
 
   updateOrderStatus(orderId: number, status: OrderRecord['status']): OrderRecord | null {
@@ -2217,6 +2401,15 @@ class InMemoryDatabase {
     const order = this.orders.get(orderId);
     if (!order) return null;
     order.sms_code = code;
+    order.status = 'completed';
+    this.indexOrder(order, true);
+    this.persist();
+    return order;
+  }
+
+  completeManualOrder(orderId: number): OrderRecord | null {
+    const order = this.orders.get(orderId);
+    if (!order || order.status === 'cancelled' || order.status === 'completed') return null;
     order.status = 'completed';
     this.indexOrder(order, true);
     this.persist();
@@ -2527,7 +2720,12 @@ class InMemoryDatabase {
     let cleaned = String(text)
       .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, 'Bearer [REDACTED]')
       .replace(/ApiKey\s+[A-Za-z0-9._\-+/=]+/gi, 'ApiKey [REDACTED]')
-      .replace(/((?:api_?key|apiKey|key|token|secret)=)([^&\s"']+)/gi, '$1[REDACTED]');
+      .replace(/\/bot\d{6,12}:[A-Za-z0-9_-]{20,}/g, '/bot[REDACTED]')
+      .replace(/((?:api_?key|apiKey|key|token|secret)=)([^&\s"']+)/gi, '$1[REDACTED]')
+      .replace(
+        /("(?:api_?key|apiKey|authorization|bot_?token|access_?token|webhook_?secret|passcode)"\s*:\s*")([^"]+)(")/gi,
+        '$1[REDACTED]$3'
+      );
 
     const envSecretNames = [
       'FIVESIM_API_KEY',
@@ -2539,6 +2737,8 @@ class InMemoryDatabase {
       'PEAKERR_API_KEY',
       'SMMKINGS_API_KEY',
       'BULKFOLLOWS_API_KEY',
+      'GRAMIX_API_KEY',
+      'KRAB_API_KEY',
       'BOT_TOKEN',
       'TELEGRAM_BOT_TOKEN',
       'TELEGRAM_WEBHOOK_SECRET',

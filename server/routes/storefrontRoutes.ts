@@ -5,6 +5,11 @@ import { isAdminPasscodeClaimed, isEnvPasscodeConfigured } from '../security/aut
 import { mutationRateLimiter, verifyTelegramWebhookRequest } from '../security/firewall.ts';
 import { getSmsReplacementPolicy, type SmsReplaceReason } from '../services/grizzlyAutoReplace.ts';
 import {
+  TELEGRAM_STARS_PROVIDER_NAME,
+  isTelegramStarsService,
+  normalizeTelegramStarsUsername,
+} from '../../shared/telegramStars.ts';
+import {
   executeProviderSmmOrder,
   executeProviderSmsOrder,
   parseSmsApiServiceId,
@@ -390,11 +395,23 @@ export function registerStorefrontRoutes(app: Express): void {
       return;
     }
 
-    // 2. SMM & Manual orders
-    const linkCheck = validateSafeTargetLink(targetLink);
-    if (!linkCheck.ok) {
-      res.status(400).json({ error: linkCheck.error });
-      return;
+    // 2. SMM, Telegram Stars & Manual orders
+    const isStarsSvc = isTelegramStarsService(svc);
+    let safeTargetLink: string;
+    if (isStarsSvc) {
+      const check = normalizeTelegramStarsUsername(String(targetLink ?? ''));
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      safeTargetLink = check.display;
+    } else {
+      const linkCheck = validateSafeTargetLink(targetLink);
+      if (!linkCheck.ok) {
+        res.status(400).json({ error: linkCheck.error });
+        return;
+      }
+      safeTargetLink = linkCheck.value;
     }
 
     const parsedQty = parsePositiveInt(quantity);
@@ -419,11 +436,14 @@ export function registerStorefrontRoutes(app: Express): void {
     let providerLive = false;
     const provider = resolveProviderForService(svc);
     const providerId = provider?.id ?? (svc.api_type === 'smm' ? 'jap' : undefined);
-    const providerName = provider?.name ?? svc.provider_name ?? 'تنفيذ مباشر';
+    const providerName =
+      provider?.name ??
+      svc.provider_name ??
+      (isStarsSvc ? TELEGRAM_STARS_PROVIDER_NAME : 'تنفيذ مباشر');
 
     if (svc.api_type === 'smm') {
       if (providerId === 'jap' && svc.api_service_id && smmClient.isConfigured()) {
-        const japRes = await smmClient.addOrderDetailed(svc.api_service_id, linkCheck.value, parsedQty);
+        const japRes = await smmClient.addOrderDetailed(svc.api_service_id, safeTargetLink, parsedQty);
         if (!japRes.ok || !japRes.orderId) {
           res.status(502).json({
             error: japRes.error || 'تعذر تنفيذ الطلب من مزود JustAnotherPanel. لم يتم خصم أي رصيد.',
@@ -436,7 +456,7 @@ export function registerStorefrontRoutes(app: Express): void {
         const smmRes = await executeProviderSmmOrder(providerId, {
           apiServiceId: svc.api_service_id,
           serviceName: svc.name,
-          targetLink: linkCheck.value,
+          targetLink: safeTargetLink,
           quantity: parsedQty,
           allowSimulationWhenUnconfigured: true,
         });
@@ -454,7 +474,7 @@ export function registerStorefrontRoutes(app: Express): void {
     const order = db.createOrder({
       userId: user.telegram_id,
       serviceId: svc.id,
-      targetLink: linkCheck.value,
+      targetLink: safeTargetLink,
       quantity: parsedQty,
       cost: totalCost,
       externalOrderId,
@@ -465,6 +485,15 @@ export function registerStorefrontRoutes(app: Express): void {
     if (!order) {
       res.status(400).json({ error: 'رصيدك غير كافٍ.' });
       return;
+    }
+
+    if (isStarsSvc) {
+      const starsOutcome = await telegramBot.dispatchStarsOrderFulfillment(order, {
+        notifyAdminOnResult: true,
+      });
+      if (starsOutcome.attempted && starsOutcome.externalOrderId) {
+        providerLive = true;
+      }
     }
 
     res.status(201).json(await finalizeOrderPurchaseResponse(order, user.telegram_id, { providerLive }));

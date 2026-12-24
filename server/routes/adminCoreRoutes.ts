@@ -7,6 +7,8 @@ import { listProviderDirectory } from '../services/providerRegistry.ts';
 import { checkProviderSmmOrderStatus, resolveProviderForOrder } from '../services/providerOrderRouter.ts';
 import { smmClient } from '../services/smmService.ts';
 import { smsClient } from '../services/smsService.ts';
+import { gramixClient } from '../services/gramixService.ts';
+import { krabClient } from '../services/krabService.ts';
 import { telegramBot } from '../telegramBot.ts';
 import { parsePositiveInt } from './sharedHelpers.ts';
 import { computeSmmTrackingSummary } from '../../shared/smmTracking.ts';
@@ -16,8 +18,506 @@ import {
   DEFAULT_CHANNEL_BROADCAST_TEMPLATE,
   DEFAULT_CHANNEL_ORDER_BUTTON_LABEL,
 } from '../../shared/channelBroadcastTemplate.ts';
+import {
+  TELEGRAM_STARS_TOPUP_ENABLED_KEY,
+  TELEGRAM_STARS_TOPUP_RATE_KEY,
+  computeUsdForStars,
+  isTelegramStarsService,
+  normalizeTelegramStarsUsername,
+  parseStarsCountFromApiServiceId,
+  resolveStarsTopupUsdPerStar,
+} from '../../shared/telegramStars.ts';
 
 export function registerAdminCoreRoutes(app: Express): void {
+  app.get('/api/admin/gramix/status', requireAdminAuth, async (_req, res) => {
+    const configured = gramixClient.isConfigured();
+    const autoFulfill = gramixClient.isAutoFulfillEnabled();
+    const paymentCurrency = gramixClient.getPaymentCurrency();
+    if (!configured) {
+      res.json({
+        configured: false,
+        autoFulfill: false,
+        paymentCurrency,
+        balance: null,
+        error: null,
+      });
+      return;
+    }
+    const bal = await gramixClient.getBalance();
+    res.json({
+      configured: true,
+      autoFulfill,
+      paymentCurrency,
+      balance: bal.ok ? { usdt: bal.usdt, gram: bal.gram } : null,
+      error: bal.ok ? null : bal.error,
+    });
+  });
+
+  app.get('/api/admin/krab/status', requireAdminAuth, async (_req, res) => {
+    const configured = krabClient.isConfigured();
+    const autoFulfill = krabClient.isAutoFulfillEnabled();
+    const testMode = krabClient.isTestMode();
+    const activeSupplier = telegramBot.resolveActiveStarsSupplier();
+    if (!configured) {
+      res.json({
+        configured: false,
+        testMode: false,
+        autoFulfill: false,
+        activeSupplier,
+        balance: null,
+        error: null,
+      });
+      return;
+    }
+    const bal = await krabClient.getBalance();
+    res.json({
+      configured: true,
+      testMode,
+      autoFulfill,
+      activeSupplier,
+      balance: bal.ok ? { balance: bal.balance, currency: bal.currency } : null,
+      error: bal.ok ? null : bal.error,
+    });
+  });
+
+  // ---- Telegram Stars Diagnostics, Live Delivery Verifier & Instant Bot Preview ----
+  app.get('/api/admin/stars/diagnostics', requireAdminAuth, async (_req, res) => {
+    const activeSupplier = telegramBot.resolveActiveStarsSupplier();
+    const preferredRaw = (
+      db.getSetting('stars_supplier_provider', '') ||
+      process.env.STARS_FULFILLMENT_PROVIDER ||
+      'auto'
+    )
+      .trim()
+      .toLowerCase();
+    const preferredSupplier =
+      preferredRaw === 'krab' || preferredRaw === 'gramix' || preferredRaw === 'manual'
+        ? preferredRaw
+        : 'auto';
+
+    const [krabBal, krabQuote, gramixBal] = await Promise.all([
+      krabClient.isConfigured() && !krabClient.isTestMode()
+        ? krabClient.getBalance()
+        : Promise.resolve(null),
+      krabClient.isConfigured()
+        ? krabClient.quoteStarsPrice(50)
+        : Promise.resolve(null),
+      gramixClient.isConfigured() ? gramixClient.getBalance() : Promise.resolve(null),
+    ]);
+
+    const krabKeyValid = !krabClient.isConfigured()
+      ? false
+      : krabClient.isTestMode()
+      ? Boolean(krabQuote?.ok)
+      : Boolean(krabBal?.ok);
+    const krabError =
+      krabBal && !krabBal.ok
+        ? krabBal.error
+        : krabQuote && !krabQuote.ok
+        ? krabQuote.error
+        : null;
+
+    const xtrEnabled = db.getSetting(TELEGRAM_STARS_TOPUP_ENABLED_KEY, '1') !== '0';
+    const xtrRate = resolveStarsTopupUsdPerStar(db.getSetting(TELEGRAM_STARS_TOPUP_RATE_KEY, ''));
+
+    const allServices = db.getAllServicesAdmin(true);
+    const starsServiceIds = new Set<number>();
+    const packages = allServices
+      .filter((s) => isTelegramStarsService(s))
+      .map((s) => {
+        starsServiceIds.add(s.id);
+        return {
+          id: s.id,
+          name: s.name,
+          stars: parseStarsCountFromApiServiceId(s.api_service_id),
+          priceUsd: s.price,
+          isActive: s.is_active,
+        };
+      })
+      .sort((a, b) => (a.stars ?? Number.MAX_SAFE_INTEGER) - (b.stars ?? Number.MAX_SAFE_INTEGER));
+
+    const recentOrders = db
+      .getAllOrders(120)
+      .filter(
+        (o) =>
+          starsServiceIds.has(o.service_id) ||
+          o.provider_id === 'krab' ||
+          o.provider_id === 'gramix' ||
+          (o.provider_name ?? '').toLowerCase().includes('stars')
+      )
+      .slice(0, 15)
+      .map((o) => ({
+        id: o.id,
+        targetLink: o.target_link,
+        serviceName: o.service_name || 'نجوم تيليجرام',
+        cost: o.cost,
+        status: o.status,
+        providerId: o.provider_id ?? null,
+        providerName: o.provider_name ?? null,
+        externalOrderId: o.external_order_id ?? null,
+        createdAt: o.created_at,
+      }));
+
+    res.json({
+      activeSupplier,
+      preferredSupplier,
+      bot: {
+        tokenConfigured: Boolean(BOT_TOKEN && !isPlaceholderValue(BOT_TOKEN)),
+        adminIdConfigured: true,
+      },
+      krab: {
+        configured: krabClient.isConfigured(),
+        testMode: krabClient.isTestMode(),
+        keyValid: krabKeyValid,
+        autoFulfill: krabClient.isAutoFulfillEnabled(),
+        balance: krabBal && krabBal.ok ? { balance: krabBal.balance, currency: krabBal.currency } : null,
+        quote50: krabQuote && krabQuote.ok ? { price: krabQuote.price, currency: krabQuote.currency } : null,
+        error: krabError,
+      },
+      gramix: {
+        configured: gramixClient.isConfigured(),
+        autoFulfill: gramixClient.isAutoFulfillEnabled(),
+        paymentCurrency: gramixClient.getPaymentCurrency(),
+        balance: gramixBal && gramixBal.ok ? { usdt: gramixBal.usdt, gram: gramixBal.gram } : null,
+        error: gramixBal && !gramixBal.ok ? gramixBal.error : null,
+      },
+      xtrTopup: {
+        enabled: xtrEnabled,
+        usdPerStar: xtrRate,
+        preview100: computeUsdForStars(100, xtrRate),
+        preview1000: computeUsdForStars(1000, xtrRate),
+      },
+      packages,
+      recentOrders,
+    });
+  });
+
+  app.post('/api/admin/stars/check-recipient', requireAdminAuth, async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const norm = normalizeTelegramStarsUsername(String(body.username ?? ''));
+    if (!norm.ok) {
+      res.status(400).json({ ok: false, error: norm.error });
+      return;
+    }
+    const starsNum = parsePositiveInt(body.stars) ?? 50;
+    const clampedStars = Math.min(100000, Math.max(50, starsNum));
+
+    const pkg = db
+      .getAllServicesAdmin(true)
+      .find((s) => parseStarsCountFromApiServiceId(s.api_service_id) === clampedStars);
+
+    if (!krabClient.isConfigured()) {
+      res.json({
+        ok: true,
+        syntaxValid: true,
+        normalizedUsername: norm.username,
+        display: norm.display,
+        liveChecked: false,
+        accountValid: null,
+        accountName: null,
+        wholesalePrice: null,
+        wholesaleCurrency: null,
+        storePrice: pkg?.price ?? null,
+        estimatedProfit: null,
+        note: 'صيغة المعرف صحيحة محلياً. للتحقق المباشر من وجود الحساب وجلب سعر الجملة الفوري أضف KRAB_API_KEY في متغيرات البيئة.',
+      });
+      return;
+    }
+
+    const [checkRes, quoteRes] = await Promise.all([
+      krabClient.checkRecipient(norm.username),
+      krabClient.quoteStarsPrice(clampedStars),
+    ]);
+    const wholesalePrice = quoteRes.ok ? quoteRes.price : null;
+    const storePrice = pkg?.price ?? null;
+    const estimatedProfit =
+      wholesalePrice !== null && storePrice !== null
+        ? Math.round((storePrice - wholesalePrice) * 1000) / 1000
+        : null;
+
+    const checkUnavailable = !checkRes.ok && checkRes.statusCode === 404;
+
+    res.json({
+      ok: true,
+      syntaxValid: true,
+      normalizedUsername: norm.username,
+      display: norm.display,
+      liveChecked: checkRes.ok,
+      accountValid: checkRes.ok ? checkRes.valid : null,
+      accountName: checkRes.ok ? checkRes.name ?? null : null,
+      wholesalePrice,
+      wholesaleCurrency: quoteRes.ok ? quoteRes.currency : null,
+      storePrice,
+      estimatedProfit,
+      error: checkUnavailable
+        ? !quoteRes.ok
+          ? quoteRes.error
+          : null
+        : !checkRes.ok
+        ? checkRes.error
+        : !quoteRes.ok
+        ? quoteRes.error
+        : null,
+      note: checkRes.ok
+        ? checkRes.valid
+          ? 'تم التحقق من الحساب مباشرة عبر KRAB.GG وهو جاهز لاستلام النجوم.'
+          : 'المعرف غير صالح أو لا يقبل استلام النجوم حالياً.'
+        : checkUnavailable
+        ? 'صيغة المعرف صحيحة وتم جلب سعر الجملة الفوري من KRAB.GG. (فحص وجود الحساب المسبق غير متاح حالياً في هذا الإصدار من API، ويتم التحقق عند تنفيذ الطلب).'
+        : 'تعذر إتمام الفحص المباشر حالياً.',
+    });
+  });
+
+  app.post('/api/admin/stars/test-order', requireAdminAuth, async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const norm = normalizeTelegramStarsUsername(String(body.username ?? ''));
+    if (!norm.ok) {
+      res.status(400).json({ ok: false, error: norm.error });
+      return;
+    }
+    const stars = parsePositiveInt(body.stars) ?? 50;
+    if (stars < 50 || stars > 10000) {
+      res.status(400).json({ ok: false, error: 'عدد نجوم الاختبار يجب أن يكون بين 50 و 10,000.' });
+      return;
+    }
+
+    const reqSupplier = String(body.supplier ?? '').trim().toLowerCase();
+    const supplier: 'krab' | 'gramix' =
+      reqSupplier === 'gramix' ? 'gramix' : 'krab';
+    const isTestMode = supplier === 'krab' ? krabClient.isTestMode() : false;
+    const isConfigured =
+      supplier === 'krab' ? krabClient.isConfigured() : gramixClient.isConfigured();
+
+    if (!isConfigured) {
+      res.status(400).json({
+        ok: false,
+        error:
+          supplier === 'krab'
+            ? 'مفتاح KRAB_API_KEY غير مضبوط في متغيرات البيئة.'
+            : 'مفتاح GRAMIX_API_KEY غير مضبوط في متغيرات البيئة.',
+      });
+      return;
+    }
+
+    if (!isTestMode && body.confirmLiveSpend !== true) {
+      res.status(400).json({
+        ok: false,
+        requiresConfirmation: true,
+        error: 'هذا اختبار حقيقي سيخصم التكلفة من رصيد المزوّد. فعّل خيار التأكيد أولاً.',
+      });
+      return;
+    }
+
+    const orderKey = `admin-test-${Date.now().toString(36)}-${stars}`;
+    const startedAt = Date.now();
+    const result =
+      supplier === 'krab'
+        ? await krabClient.purchaseStars({ username: norm.username, stars, orderId: orderKey })
+        : await gramixClient.purchaseStars({
+            recipientUsername: norm.username,
+            stars,
+            idempotencyKey: orderKey,
+          });
+    const latencyMs = Date.now() - startedAt;
+
+    if (!result.ok) {
+      res.json({
+        ok: false,
+        supplier,
+        testMode: isTestMode,
+        latencyMs,
+        error: result.error,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      supplier,
+      testMode: isTestMode,
+      latencyMs,
+      orderId: result.orderId,
+      status: result.status,
+      rawStatus: result.rawStatus,
+      price: supplier === 'krab' ? (result as { price?: number }).price ?? null : (result as { amount?: string }).amount ?? null,
+    });
+  });
+
+  app.post('/api/admin/stars/check-order-status', requireAdminAuth, async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const orderId = String(body.orderId ?? '').trim();
+    const supplier = String(body.supplier ?? 'krab').trim().toLowerCase() === 'gramix' ? 'gramix' : 'krab';
+    if (!orderId) {
+      res.status(400).json({ ok: false, error: 'معرف الطلب الخارجي مطلوب.' });
+      return;
+    }
+    const statusRes =
+      supplier === 'krab'
+        ? await krabClient.getOrder(orderId)
+        : await gramixClient.getOrder(orderId);
+    if (!statusRes.ok) {
+      res.json({ ok: false, error: statusRes.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      orderId: statusRes.orderId,
+      status: statusRes.status,
+      rawStatus: statusRes.rawStatus,
+    });
+  });
+
+  app.post('/api/admin/stars/preview-bot-responses', requireAdminAuth, async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const scenario = String(body.scenario ?? 'stars_menu').trim();
+    const norm = normalizeTelegramStarsUsername(String(body.username ?? '@ahmed_store'));
+    const display = norm.ok ? norm.display : '@ahmed_store';
+    const starsNum = Math.min(10000, Math.max(50, parsePositiveInt(body.stars) ?? 50));
+    const pkg =
+      db.getAllServicesAdmin(true).find((s) => parseStarsCountFromApiServiceId(s.api_service_id) === starsNum) ??
+      db.getAllServicesAdmin(true).find((s) => isTelegramStarsService(s));
+    const priceUsd = pkg?.price ?? 0.99;
+    const pkgName = pkg?.name ?? `${starsNum.toLocaleString('en-US')} نجمة تيليجرام`;
+    const xtrRate = resolveStarsTopupUsdPerStar(db.getSetting(TELEGRAM_STARS_TOPUP_RATE_KEY, ''));
+    const xtrCredit = computeUsdForStars(starsNum, xtrRate);
+    const activeSupplier = telegramBot.resolveActiveStarsSupplier();
+    const supplierLabel =
+      activeSupplier === 'krab' ? 'KRAB.GG' : activeSupplier === 'gramix' ? 'Gramix' : 'Fragment (يدوي)';
+
+    let customerText = '';
+    let customerButtons: Array<Array<{ text: string; style: 'primary' | 'success' | 'danger' }>> = [];
+    let adminText = '';
+    let adminButtons: Array<Array<{ text: string; style: 'primary' | 'success' | 'danger' }>> = [];
+
+    if (scenario === 'stars_confirm') {
+      customerText =
+        '🧾 تأكيد طلب نجوم تيليجرام\n━━━━━━━━━━━━━━━━━━\n' +
+        `⭐ الباقة: ${pkgName}\n` +
+        `🎯 المستلم: ${display}\n` +
+        `💰 السعر: $${priceUsd.toFixed(2)}\n` +
+        '💳 رصيدك الحالي: $10.00\n' +
+        `💵 الرصيد بعد الشراء: $${Math.max(0, 10 - priceUsd).toFixed(2)}\n\n` +
+        'تحقق من المعرف بدقة قبل التأكيد.';
+      customerButtons = [
+        [{ text: '✅ تأكيد وشراء النجوم الآن', style: 'success' }],
+        [
+          { text: '✏️ تغيير المعرف', style: 'primary' },
+          { text: '❌ إلغاء', style: 'danger' },
+        ],
+      ];
+      adminText =
+        'لا يُرسل إشعار للمشرف قبل تأكيد العميل للشراء وخصم المبلغ من المحفظة.';
+    } else if (scenario === 'stars_delivered') {
+      customerText =
+        '🎉 تم شحن طلبك بنجاح (#1042)!\n━━━━━━━━━━━━━━━━━━\n' +
+        `⭐ الباقة: ${pkgName}\n` +
+        `🎯 الحساب المستلم: ${display}\n` +
+        'شكراً لاختيارك متجرنا! 💙';
+      customerButtons = [[{ text: '📦 طلباتي', style: 'success' }]];
+      adminText =
+        `✅ تم تسليم نجوم تيليجرام تلقائياً عبر ${supplierLabel}\n━━━━━━━━━━━━━━━━━━\n` +
+        '🔢 رقم الطلب: #1042\n' +
+        '🆔 معرف المزوّد: test-order-1042\n' +
+        `⭐ الكمية: ${starsNum.toLocaleString('en-US')} ⭐\n` +
+        `🎯 المستلم: ${display}\n` +
+        `💰 المبلغ: $${priceUsd.toFixed(2)}`;
+    } else if (scenario === 'stars_failed') {
+      customerText =
+        '✅ تم استلام طلب نجوم تيليجرام بنجاح!\n━━━━━━━━━━━━━━━━━━\n' +
+        '🔢 رقم الطلب: #1042\n' +
+        `⭐ الباقة: ${pkgName}\n` +
+        `🎯 الحساب المستلم: ${display}\n` +
+        '⏳ جاري تنفيذ وشحن النجوم لحسابك — سيصلك إشعار فوري فور التسليم.\n\n' +
+        '(ملاحظة: لا يظهر اسم المزوّد أو سبب الخطأ الداخلي للعميل إطلاقاً)';
+      customerButtons = [
+        [{ text: '📦 متابعة طلباتي', style: 'success' }],
+        [{ text: '🏠 القائمة الرئيسية', style: 'primary' }],
+      ];
+      adminText =
+        `⚠️ فشل التسليم التلقائي لنجوم تيليجرام عبر ${supplierLabel}\n━━━━━━━━━━━━━━━━━━\n` +
+        '🔢 رقم الطلب: #1042\n' +
+        `⭐ الباقة: ${pkgName}\n` +
+        `🎯 المستلم: ${display}\n` +
+        `💰 المدفوع: $${priceUsd.toFixed(2)}\n` +
+        '❗ سبب الفشل: Insufficient USDT balance';
+      adminButtons = [
+        [{ text: `🔁 إعادة المحاولة عبر ${supplierLabel}`, style: 'primary' }],
+        [
+          { text: '✅ تم تسليم النجوم', style: 'success' },
+          { text: '❌ إلغاء واسترداد', style: 'danger' },
+        ],
+      ];
+    } else if (scenario === 'xtr_invoice') {
+      customerText =
+        'فاتورة تيليجرام الرسمية (XTR)\n━━━━━━━━━━━━━━━━━━\n' +
+        'العنوان: شحن رصيد المحفظة بالنجوم\n' +
+        `الوصف: إضافة $${xtrCredit.toFixed(2)} إلى رصيد محفظتك مقابل ${starsNum.toLocaleString('en-US')} نجمة تيليجرام. يُضاف الرصيد تلقائياً فور إتمام الدفع.`;
+      customerButtons = [[{ text: `Pay ⭐ ${starsNum.toLocaleString('en-US')}`, style: 'primary' }]];
+      adminText = 'يُتحقق تلقائياً من pre_checkout_query خلال أقل من 10 ثوانٍ قبل خصم أي نجمة من العميل.';
+    } else if (scenario === 'xtr_paid') {
+      customerText =
+        '✅ تم شحن محفظتك بنجاح عبر نجوم تيليجرام!\n━━━━━━━━━━━━━━━━━━\n' +
+        `⭐ النجوم المدفوعة: ${starsNum.toLocaleString('en-US')} ⭐\n` +
+        `💰 المبلغ المضاف: $${xtrCredit.toFixed(2)}\n` +
+        `💳 رصيدك الجديد: $${(10 + xtrCredit).toFixed(2)}\n` +
+        '🧾 رقم العملية: #88\n' +
+        '🔑 مرجع تيليجرام: stx_sample_charge_id';
+      customerButtons = [
+        [{ text: '🛒 تصفح الخدمات الآن', style: 'success' }],
+        [{ text: '👤 ملفي الشخصي', style: 'primary' }],
+      ];
+      adminText =
+        '⭐ إيداع تلقائي جديد عبر نجوم تيليجرام (XTR)\n━━━━━━━━━━━━━━━━━━\n' +
+        '🧾 رقم الإيداع: #88\n' +
+        `⭐ المدفوع: ${starsNum.toLocaleString('en-US')} ⭐\n` +
+        `💰 المضاف للمحفظة: $${xtrCredit.toFixed(2)}\n` +
+        '🔑 مرجع الدفع: stx_sample_charge_id';
+    } else {
+      customerText =
+        '⭐ نجوم تيليجرام (Telegram Stars)\n━━━━━━━━━━━━━━━━━━\n' +
+        '💳 رصيدك الحالي: $10.00\n' +
+        '⚡ شحن رسمي وآمن مباشرة إلى معرف الحساب (@username)\n' +
+        '🔒 لا نطلب كلمة المرور أو أي صلاحيات دخول\n' +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        '👇 اختر باقة النجوم المطلوبة:';
+      customerButtons = [
+        [
+          { text: '⭐ 50 — $0.99', style: 'primary' },
+          { text: '⭐ 100 — $1.85', style: 'primary' },
+        ],
+        [
+          { text: '⭐ 250 — $4.50', style: 'primary' },
+          { text: '⭐ 500 — $8.90', style: 'primary' },
+        ],
+        [{ text: '💳 شحن الرصيد', style: 'success' }],
+      ];
+      adminText = 'تُعرض الباقات مباشرة بأسعارك المحفوظة في لوحة التحكم مع 2 باقات في كل صف.';
+    }
+
+    let sentToTelegram = false;
+    let sendError: string | null = null;
+    if (body.sendToAdminTelegram === true) {
+      const targetText =
+        scenario === 'stars_failed' || scenario === 'stars_delivered' || scenario === 'xtr_paid'
+          ? `[معاينة تجريبية]\n${adminText}`
+          : `[معاينة تجريبية لرسالة العميل]\n${customerText}`;
+      const targetKb =
+        scenario === 'stars_failed' ? adminButtons : customerButtons;
+      const sendRes = await telegramBot.sendAdminPreviewCard(targetText, targetKb);
+      sentToTelegram = sendRes.ok;
+      sendError = sendRes.ok ? null : sendRes.error ?? 'تعذر إرسال المعاينة إلى تيليجرام.';
+    }
+
+    res.json({
+      ok: true,
+      scenario,
+      customer: { text: customerText, buttons: customerButtons },
+      admin: { text: adminText, buttons: adminButtons },
+      sentToTelegram,
+      sendError,
+    });
+  });
+
   app.get('/api/admin/overview', requireAdminAuth, (_req, res) => {
     res.json({
       stats: db.getTotalStats(),

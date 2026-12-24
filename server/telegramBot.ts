@@ -14,8 +14,35 @@ import {
   buildChannelBroadcastKeyboard,
   resolveChannelBroadcastConfig,
 } from '../shared/channelBroadcastTemplate.ts';
+import {
+  DEFAULT_TELEGRAM_STARS_TOPUP_AMOUNTS,
+  MAX_STARS_TOPUP_AMOUNT,
+  MIN_STARS_TOPUP_AMOUNT,
+  TELEGRAM_STARS_PAY_CURRENCY,
+  TELEGRAM_STARS_PROVIDER_NAME,
+  TELEGRAM_STARS_TOPUP_ENABLED_KEY,
+  TELEGRAM_STARS_TOPUP_RATE_KEY,
+  buildStarsTopupPayload,
+  computeUsdForStars,
+  isTelegramStarsService,
+  normalizeTelegramStarsUsername,
+  parseStarsCountFromApiServiceId,
+  parseStarsTopupPayload,
+  resolveStarsTopupUsdPerStar,
+} from '../shared/telegramStars.ts';
 import { smsClient } from './services/smsService.ts';
 import { smmClient } from './services/smmService.ts';
+import {
+  GRAMIX_PROVIDER_ID,
+  GRAMIX_PROVIDER_NAME,
+  gramixClient,
+} from './services/gramixService.ts';
+import {
+  KRAB_PROVIDER_ID,
+  KRAB_PROVIDER_NAME,
+  STARS_SUPPLIER_SETTING_KEY,
+  krabClient,
+} from './services/krabService.ts';
 import {
   cancelHeroSmsOrder,
   inferSmsCoordsFromName,
@@ -92,6 +119,22 @@ export interface TelegramPhotoSize {
   file_id: string;
 }
 
+export interface TelegramSuccessfulPayment {
+  currency: string;
+  total_amount: number;
+  invoice_payload: string;
+  telegram_payment_charge_id: string;
+  provider_payment_charge_id?: string;
+}
+
+export interface TelegramPreCheckoutQuery {
+  id: string;
+  from: TelegramUser;
+  currency: string;
+  total_amount: number;
+  invoice_payload: string;
+}
+
 export interface TelegramMessage {
   message_id: number;
   chat: { id: number };
@@ -100,6 +143,7 @@ export interface TelegramMessage {
   caption?: string;
   photo?: TelegramPhotoSize[];
   document?: { file_id: string; file_name?: string };
+  successful_payment?: TelegramSuccessfulPayment;
 }
 
 export interface TelegramCallbackQuery {
@@ -113,6 +157,7 @@ export interface TelegramUpdate {
   update_id: number;
   message?: TelegramMessage;
   callback_query?: TelegramCallbackQuery;
+  pre_checkout_query?: TelegramPreCheckoutQuery;
 }
 
 export interface InlineKeyboardButton {
@@ -150,6 +195,8 @@ type ConversationState =
     }
   | { type: 'order_link'; serviceId: number }
   | { type: 'order_qty'; serviceId: number; targetLink: string }
+  | { type: 'stars_username'; serviceId: number }
+  | { type: 'stars_pay_custom' }
   | { type: 'adm_broadcast' }
   | { type: 'adm_balance_edit' }
   | { type: 'adm_add_cat' }
@@ -231,6 +278,14 @@ class TelegramBotBridge {
     { token: string; answer: number; a: number; b: number; pendingSvcId?: number }
   >();
   private pendingServiceRedirects = new Map<number, number>();
+  private pendingStarsOrders = new Map<
+    number,
+    { serviceId: number; username: string; display: string }
+  >();
+  private pendingStarsInvoices = new Map<
+    string,
+    { userId: number; stars: number; creditUsd: number; rate: number }
+  >();
   private userNavStack = new Map<number, Array<{ callbackData: string; label: string }>>();
   private userBrowseContext = new Map<
     number,
@@ -1032,7 +1087,10 @@ class TelegramBotBridge {
         channelId: targetChannel,
         message,
         keyboard,
-        error: err instanceof Error ? err.message : 'تعذر الاتصال بتيليجرام.',
+        error:
+          db.redactProviderSensitiveText(
+            err instanceof Error ? err.message : 'تعذر الاتصال بتيليجرام.'
+          ) ?? 'تعذر الاتصال بتيليجرام.',
       };
     }
   }
@@ -1050,7 +1108,9 @@ class TelegramBotBridge {
       if (!me?.ok || !me.result || typeof me.result !== 'object') {
         this.connected = false;
         this.running = false;
-        this.lastError = me?.description || 'فشل التحقق من توكن البوت (getMe).';
+        this.lastError =
+          db.redactProviderSensitiveText(me?.description || 'فشل التحقق من توكن البوت (getMe).') ??
+          'فشل التحقق من توكن البوت (getMe).';
         console.error(`[TelegramBot] getMe failed: ${this.lastError}`);
         return;
       }
@@ -1068,7 +1128,10 @@ class TelegramBotBridge {
     } catch (err) {
       this.connected = false;
       this.running = false;
-      this.lastError = err instanceof Error ? err.message : 'تعذر الاتصال بخوادم تيليجرام.';
+      this.lastError =
+        db.redactProviderSensitiveText(
+          err instanceof Error ? err.message : 'تعذر الاتصال بخوادم تيليجرام.'
+        ) ?? 'تعذر الاتصال بخوادم تيليجرام.';
       console.warn('[TelegramBot] Startup failed; continuing in web mode:', this.lastError);
     }
   }
@@ -1086,7 +1149,7 @@ class TelegramBotBridge {
           {
             offset: this.offset,
             timeout: 25,
-            allowed_updates: ['message', 'callback_query'],
+            allowed_updates: ['message', 'callback_query', 'pre_checkout_query'],
           },
           35000
         );
@@ -1531,6 +1594,10 @@ class TelegramBotBridge {
 
   // ==================== Main Update Dispatcher ====================
   async handleUpdate(update: TelegramUpdate): Promise<void> {
+    if (update.pre_checkout_query) {
+      await this.handlePreCheckoutQuery(update.pre_checkout_query);
+      return;
+    }
     if (update.message) {
       await this.handleMessage(update.message);
       return;
@@ -1573,6 +1640,11 @@ class TelegramBotBridge {
     if (!from) return;
     const chatId = msg.chat.id;
     const text = (msg.text || '').trim();
+
+    if (msg.successful_payment) {
+      await this.handleSuccessfulStarsPayment(msg, msg.successful_payment);
+      return;
+    }
 
     if (this.isMaintenanceActiveForUser(from.id)) {
       this.conversations.delete(from.id);
@@ -1892,6 +1964,9 @@ class TelegramBotBridge {
         return;
       case 'all_api_providers':
         await this.renderAllProvidersScreen(chatId, undefined);
+        return;
+      case 'stars_menu':
+        await this.renderTelegramStarsMenu(chatId, undefined, user);
         return;
       case 'my_referral':
         await this.renderReferralScreen(chatId, undefined, user);
@@ -2280,13 +2355,25 @@ class TelegramBotBridge {
       '💱 *خطوة 1 من 2 — حدد نوع العملة التي ستحول بها:*\n' +
       `${ratesSummary}`;
 
-    const kb: InlineKeyboard = currencies.map((c) => [
-      {
-        text: `${c.code === userPrefCode ? '✅' : '💱'} ${c.buttonLabel}`,
-        callback_data: `dep_curr_${c.code}`,
-        style: 'success' as const,
-      },
-    ]);
+    const kb: InlineKeyboard = [];
+    if (this.isStarsTopupEnabled()) {
+      kb.push([
+        {
+          text: '⭐ شحن فوري عبر نجوم تيليجرام (XTR)',
+          callback_data: 'stars_pay_menu',
+          style: 'primary',
+        },
+      ]);
+    }
+    for (const c of currencies) {
+      kb.push([
+        {
+          text: `${c.code === userPrefCode ? '✅' : '💱'} ${c.buttonLabel}`,
+          callback_data: `dep_curr_${c.code}`,
+          style: 'success' as const,
+        },
+      ]);
+    }
     kb.push(...this.getContextualBackRows(user?.telegram_id ?? chatId));
     await this.sendOrEdit(chatId, msgId, text, kb, 'Markdown');
   }
@@ -2318,9 +2405,21 @@ class TelegramBotBridge {
       '━━━━━━━━━━━━━━━━━━\n' +
       'اختر الآن طريقة الدفع المناسبة لك لإظهار بيانات التحويل:';
 
-    const kb: InlineKeyboard = Object.entries(methods).map(([k, v]) => [
-      { text: `💵 ${v.title}`, callback_data: `dep_m_${currency.code}__${k}`, style: 'success' },
-    ]);
+    const kb: InlineKeyboard = [];
+    if (this.isStarsTopupEnabled()) {
+      kb.push([
+        {
+          text: '⭐ شحن فوري عبر نجوم تيليجرام (XTR)',
+          callback_data: 'stars_pay_menu',
+          style: 'primary',
+        },
+      ]);
+    }
+    for (const [k, v] of Object.entries(methods)) {
+      kb.push([
+        { text: `💵 ${v.title}`, callback_data: `dep_m_${currency.code}__${k}`, style: 'success' },
+      ]);
+    }
     kb.push([{ text: '🔄 تغيير نوع العملة', callback_data: 'deposit_menu', style: 'primary' }]);
     kb.push(...this.getContextualBackRows(user?.telegram_id ?? chatId));
     await this.sendOrEdit(chatId, msgId, text, kb, 'Markdown');
@@ -2664,6 +2763,10 @@ class TelegramBotBridge {
       return;
     }
     if (callbackId) await this.answerCallback(callbackId);
+    if (isTelegramStarsService(svc)) {
+      await this.startTelegramStarsPackageStep(chatId, msgId, user, svc.id);
+      return;
+    }
     const linkedProvider = resolveProviderForService(svc);
     const activeSvcButtons = db
       .getBotButtons(false)
@@ -3047,10 +3150,421 @@ class TelegramBotBridge {
       return;
     }
 
+    // ---- Telegram Stars Flow ----
+    if (data === 'stars_menu') {
+      await this.answerCallback(cq.id);
+      this.conversations.delete(from.id);
+      this.pendingStarsOrders.delete(from.id);
+      await this.renderTelegramStarsMenu(chatId, msgId, user);
+      return;
+    }
+
+    if (data.startsWith('stars_pkg_')) {
+      const svcId = Number.parseInt(data.replace('stars_pkg_', ''), 10);
+      if (!Number.isInteger(svcId) || svcId <= 0) {
+        await this.answerCallback(cq.id, '⚠️ باقة غير صالحة.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      await this.startTelegramStarsPackageStep(chatId, msgId, user, svcId);
+      return;
+    }
+
+    if (data.startsWith('stars_self_')) {
+      const svcId = Number.parseInt(data.replace('stars_self_', ''), 10);
+      const check = normalizeTelegramStarsUsername(from.username || '');
+      if (!check.ok) {
+        await this.answerCallback(cq.id, '⚠️ حسابك لا يحتوي على معرف @username صالح. أرسله يدوياً.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      this.conversations.delete(from.id);
+      await this.renderTelegramStarsConfirmScreen(chatId, msgId, user, svcId, check.username, check.display);
+      return;
+    }
+
+    if (data.startsWith('stars_confirm_')) {
+      const svcId = Number.parseInt(data.replace('stars_confirm_', ''), 10);
+      await this.executeTelegramStarsOrder(cq.id, chatId, msgId, from, svcId);
+      return;
+    }
+
+    if (data.startsWith('adm_ord_done_') || data.startsWith('adm_ord_ref_')) {
+      if (from.id !== ADMIN_ID) {
+        await this.answerCallback(cq.id, '⛔ هذا الإجراء متاح للمشرف العام فقط.', true);
+        return;
+      }
+      const isComplete = data.startsWith('adm_ord_done_');
+      const orderId = Number.parseInt(
+        data.replace(isComplete ? 'adm_ord_done_' : 'adm_ord_ref_', ''),
+        10
+      );
+      if (!Number.isInteger(orderId) || orderId <= 0) {
+        await this.answerCallback(cq.id, '⚠️ رقم طلب غير صالح.', true);
+        return;
+      }
+      if (isComplete) {
+        const updated = db.completeManualOrder(orderId);
+        if (!updated) {
+          await this.answerCallback(cq.id, '⚠️ تم تنفيذ هذا الطلب أو إلغاؤه مسبقاً.', true);
+          return;
+        }
+        await this.answerCallback(cq.id, '✅ تم تأكيد تسليم الطلب وإشعار العميل!');
+        await this.editMessage(
+          chatId,
+          msgId,
+          `✅ *تم تسليم الطلب بنجاح (#${updated.id})*\n` +
+            '━━━━━━━━━━━━━━━━━━\n' +
+            `🏷️ *الخدمة:* ${updated.service_name || 'نجوم تيليجرام'}\n` +
+            `🎯 *المستلم:* \`${updated.target_link || '-'}\`\n` +
+            `💰 *المبلغ:* \`$${updated.cost.toFixed(2)}\``,
+          undefined,
+          'Markdown'
+        );
+        await this.sendMessage(
+          updated.user_id,
+          `🎉 *تم شحن طلبك بنجاح (#${updated.id})!*\n` +
+            '━━━━━━━━━━━━━━━━━━\n' +
+            `⭐ *الباقة:* ${updated.service_name || 'نجوم تيليجرام'}\n` +
+            `🎯 *الحساب المستلم:* \`${updated.target_link || '-'}\`\n` +
+            'شكراً لاختيارك متجرنا! 💙',
+          [[{ text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' }]],
+          'Markdown'
+        );
+      } else {
+        const refunded = db.cancelAndRefundOrder(orderId);
+        if (!refunded) {
+          await this.answerCallback(cq.id, '⚠️ تم تنفيذ هذا الطلب أو إلغاؤه مسبقاً.', true);
+          return;
+        }
+        const newBal = db.getUser(refunded.user_id)?.balance ?? 0;
+        await this.answerCallback(cq.id, '💰 تم إلغاء الطلب واسترداد المبلغ للعميل!');
+        await this.editMessage(
+          chatId,
+          msgId,
+          `❌ *تم إلغاء الطلب واسترداد الرصيد (#${refunded.id})*\n` +
+            '━━━━━━━━━━━━━━━━━━\n' +
+            `🏷️ *الخدمة:* ${refunded.service_name || 'نجوم تيليجرام'}\n` +
+            `🎯 *المستلم:* \`${refunded.target_link || '-'}\`\n` +
+            `💵 *المبلغ المسترد:* \`$${refunded.cost.toFixed(2)}\``,
+          undefined,
+          'Markdown'
+        );
+        await this.sendMessage(
+          refunded.user_id,
+          `💰 *تم إلغاء طلبك واسترداد الرصيد (#${refunded.id})*\n` +
+            '━━━━━━━━━━━━━━━━━━\n' +
+            `⭐ *الباقة:* ${refunded.service_name || 'نجوم تيليجرام'}\n` +
+            `💵 *المبلغ المسترد:* \`${this.fmtMoney(refunded.cost, refunded.user_id)}\`\n` +
+            `💳 *رصيدك الحالي:* \`${this.fmtMoney(newBal, refunded.user_id)}\``,
+          [[{ text: '⭐ نجوم تيليجرام', callback_data: 'stars_menu', style: 'primary' }]],
+          'Markdown'
+        );
+      }
+      return;
+    }
+
+    if (data.startsWith('adm_gramix_retry_') || data.startsWith('adm_gramix_check_')) {
+      if (from.id !== ADMIN_ID) {
+        await this.answerCallback(cq.id, '⛔ هذا الإجراء متاح للمشرف العام فقط.', true);
+        return;
+      }
+      const isRetry = data.startsWith('adm_gramix_retry_');
+      const orderId = Number.parseInt(
+        data.replace(isRetry ? 'adm_gramix_retry_' : 'adm_gramix_check_', ''),
+        10
+      );
+      if (!Number.isInteger(orderId) || orderId <= 0) {
+        await this.answerCallback(cq.id, '⚠️ رقم طلب غير صالح.', true);
+        return;
+      }
+      const order = db.getOrderById(orderId);
+      if (!order || order.status === 'cancelled' || order.status === 'completed') {
+        await this.answerCallback(cq.id, '⚠️ تم تنفيذ هذا الطلب أو إلغاؤه مسبقاً.', true);
+        return;
+      }
+
+      if (isRetry) {
+        await this.answerCallback(cq.id, '⏳ جاري إعادة إرسال الطلب عبر Gramix...');
+        const outcome = await this.dispatchStarsOrderFulfillment(order, {
+          notifyAdminOnResult: false,
+        });
+        if (outcome.status === 'completed') {
+          await this.editMessage(
+            chatId,
+            msgId,
+            `✅ *تم تنفيذ الطلب تلقائياً عبر Gramix (#${order.id})*\n` +
+              '━━━━━━━━━━━━━━━━━━\n' +
+              `🆔 *معرف Gramix:* \`${outcome.externalOrderId || '-'}\`\n` +
+              `🎯 *المستلم:* \`${order.target_link || '-'}\``,
+            undefined,
+            'Markdown'
+          );
+        } else if (outcome.status === 'processing' && outcome.attempted) {
+          await this.editMessage(
+            chatId,
+            msgId,
+            `⏳ *تم إرسال الطلب إلى Gramix وهو قيد التنفيذ (#${order.id})*\n` +
+              '━━━━━━━━━━━━━━━━━━\n' +
+              `🆔 *معرف Gramix:* \`${outcome.externalOrderId || '-'}\`\n` +
+              `🎯 *المستلم:* \`${order.target_link || '-'}\``,
+            [
+              [
+                {
+                  text: '🔄 فحص الحالة',
+                  callback_data: `adm_gramix_check_${order.id}`,
+                  style: 'primary',
+                },
+              ],
+              [
+                { text: '✅ تم تسليم النجوم', callback_data: `adm_ord_done_${order.id}`, style: 'success' },
+                { text: '❌ إلغاء واسترداد', callback_data: `adm_ord_ref_${order.id}`, style: 'danger' },
+              ],
+            ],
+            'Markdown'
+          );
+        } else {
+          await this.editMessage(
+            chatId,
+            msgId,
+            `⚠️ *تعذر الإرسال عبر Gramix للطلب #${order.id}*\n` +
+              '━━━━━━━━━━━━━━━━━━\n' +
+              `❗ *السبب:* ${outcome.error || 'خطأ غير محدد'}`,
+            [
+              [
+                {
+                  text: '🔁 إعادة المحاولة عبر Gramix',
+                  callback_data: `adm_gramix_retry_${order.id}`,
+                  style: 'primary',
+                },
+              ],
+              [
+                { text: '✅ تم تسليم النجوم', callback_data: `adm_ord_done_${order.id}`, style: 'success' },
+                { text: '❌ إلغاء واسترداد', callback_data: `adm_ord_ref_${order.id}`, style: 'danger' },
+              ],
+            ],
+            'Markdown'
+          );
+        }
+      } else {
+        if (!order.external_order_id) {
+          await this.answerCallback(cq.id, '⚠️ لا يوجد معرف خارجي لهذا الطلب بعد.', true);
+          return;
+        }
+        const statusRes = await gramixClient.getOrder(order.external_order_id);
+        if (!statusRes.ok) {
+          await this.answerCallback(cq.id, `⚠️ ${statusRes.error.slice(0, 120)}`, true);
+          return;
+        }
+        if (statusRes.status === 'completed') {
+          const completed = db.completeManualOrder(order.id);
+          await this.answerCallback(cq.id, '✅ تم تأكيد اكتمال الطلب من Gramix!');
+          await this.editMessage(
+            chatId,
+            msgId,
+            `✅ *اكتمل تسليم النجوم بنجاح (#${order.id})*\n` +
+              '━━━━━━━━━━━━━━━━━━\n' +
+              `🆔 *معرف Gramix:* \`${statusRes.orderId}\`\n` +
+              `🎯 *المستلم:* \`${order.target_link || '-'}\``,
+            undefined,
+            'Markdown'
+          );
+          if (completed) {
+            await this.sendMessage(
+              completed.user_id,
+              `🎉 *تم شحن طلبك بنجاح (#${completed.id})!*\n` +
+                '━━━━━━━━━━━━━━━━━━\n' +
+                `⭐ *الباقة:* ${completed.service_name || 'نجوم تيليجرام'}\n` +
+                `🎯 *الحساب المستلم:* \`${completed.target_link || '-'}\`\n` +
+                'شكراً لاختيارك متجرنا! 💙',
+              [[{ text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' }]],
+              'Markdown'
+            );
+          }
+        } else if (statusRes.status === 'failed') {
+          await this.answerCallback(cq.id, `❌ حالة Gramix: ${statusRes.rawStatus}`, true);
+        } else {
+          await this.answerCallback(cq.id, `⏳ حالة الطلب الآن: ${statusRes.rawStatus}`, true);
+        }
+      }
+      return;
+    }
+
+    if (data.startsWith('adm_krab_retry_') || data.startsWith('adm_krab_check_')) {
+      if (from.id !== ADMIN_ID) {
+        await this.answerCallback(cq.id, '⛔ هذا الإجراء متاح للمشرف العام فقط.', true);
+        return;
+      }
+      const isRetry = data.startsWith('adm_krab_retry_');
+      const orderId = Number.parseInt(
+        data.replace(isRetry ? 'adm_krab_retry_' : 'adm_krab_check_', ''),
+        10
+      );
+      if (!Number.isInteger(orderId) || orderId <= 0) {
+        await this.answerCallback(cq.id, '⚠️ رقم طلب غير صالح.', true);
+        return;
+      }
+      const order = db.getOrderById(orderId);
+      if (!order || order.status === 'cancelled' || order.status === 'completed') {
+        await this.answerCallback(cq.id, '⚠️ تم تنفيذ هذا الطلب أو إلغاؤه مسبقاً.', true);
+        return;
+      }
+
+      if (isRetry) {
+        await this.answerCallback(cq.id, '⏳ جاري إعادة إرسال الطلب عبر KRAB.GG...');
+        const outcome = await this.dispatchStarsOrderFulfillment(order, {
+          notifyAdminOnResult: false,
+          forceSupplier: 'krab',
+        });
+        if (outcome.status === 'completed') {
+          await this.editMessage(
+            chatId,
+            msgId,
+            `✅ *تم تنفيذ الطلب تلقائياً عبر KRAB.GG (#${order.id})*\n` +
+              '━━━━━━━━━━━━━━━━━━\n' +
+              `🆔 *معرف KRAB.GG:* \`${outcome.externalOrderId || '-'}\`\n` +
+              `🎯 *المستلم:* \`${order.target_link || '-'}\``,
+            undefined,
+            'Markdown'
+          );
+        } else if (outcome.status === 'processing' && outcome.attempted) {
+          await this.editMessage(
+            chatId,
+            msgId,
+            `⏳ *تم إرسال الطلب إلى KRAB.GG وهو قيد التنفيذ (#${order.id})*\n` +
+              '━━━━━━━━━━━━━━━━━━\n' +
+              `🆔 *معرف KRAB.GG:* \`${outcome.externalOrderId || '-'}\`\n` +
+              `🎯 *المستلم:* \`${order.target_link || '-'}\``,
+            [
+              [
+                {
+                  text: '🔄 فحص الحالة',
+                  callback_data: `adm_krab_check_${order.id}`,
+                  style: 'primary',
+                },
+              ],
+              [
+                { text: '✅ تم تسليم النجوم', callback_data: `adm_ord_done_${order.id}`, style: 'success' },
+                { text: '❌ إلغاء واسترداد', callback_data: `adm_ord_ref_${order.id}`, style: 'danger' },
+              ],
+            ],
+            'Markdown'
+          );
+        } else {
+          await this.editMessage(
+            chatId,
+            msgId,
+            `⚠️ *تعذر الإرسال عبر KRAB.GG للطلب #${order.id}*\n` +
+              '━━━━━━━━━━━━━━━━━━\n' +
+              `❗ *السبب:* ${outcome.error || 'خطأ غير محدد'}`,
+            [
+              [
+                {
+                  text: '🔁 إعادة المحاولة عبر KRAB.GG',
+                  callback_data: `adm_krab_retry_${order.id}`,
+                  style: 'primary',
+                },
+              ],
+              [
+                { text: '✅ تم تسليم النجوم', callback_data: `adm_ord_done_${order.id}`, style: 'success' },
+                { text: '❌ إلغاء واسترداد', callback_data: `adm_ord_ref_${order.id}`, style: 'danger' },
+              ],
+            ],
+            'Markdown'
+          );
+        }
+      } else {
+        if (!order.external_order_id) {
+          await this.answerCallback(cq.id, '⚠️ لا يوجد معرف خارجي لهذا الطلب بعد.', true);
+          return;
+        }
+        const statusRes = await krabClient.getOrder(order.external_order_id);
+        if (!statusRes.ok) {
+          await this.answerCallback(cq.id, `⚠️ ${statusRes.error.slice(0, 120)}`, true);
+          return;
+        }
+        if (statusRes.status === 'completed') {
+          const completed = db.completeManualOrder(order.id);
+          await this.answerCallback(cq.id, '✅ تم تأكيد اكتمال الطلب من KRAB.GG!');
+          await this.editMessage(
+            chatId,
+            msgId,
+            `✅ *اكتمل تسليم النجوم بنجاح (#${order.id})*\n` +
+              '━━━━━━━━━━━━━━━━━━\n' +
+              `🆔 *معرف KRAB.GG:* \`${statusRes.orderId}\`\n` +
+              `🎯 *المستلم:* \`${order.target_link || '-'}\``,
+            undefined,
+            'Markdown'
+          );
+          if (completed) {
+            await this.sendMessage(
+              completed.user_id,
+              `🎉 *تم شحن طلبك بنجاح (#${completed.id})!*\n` +
+                '━━━━━━━━━━━━━━━━━━\n' +
+                `⭐ *الباقة:* ${completed.service_name || 'نجوم تيليجرام'}\n` +
+                `🎯 *الحساب المستلم:* \`${completed.target_link || '-'}\`\n` +
+                'شكراً لاختيارك متجرنا! 💙',
+              [[{ text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' }]],
+              'Markdown'
+            );
+          }
+        } else if (statusRes.status === 'failed') {
+          await this.answerCallback(cq.id, `❌ حالة KRAB.GG: ${statusRes.rawStatus}`, true);
+        } else {
+          await this.answerCallback(cq.id, `⏳ حالة الطلب الآن: ${statusRes.rawStatus}`, true);
+        }
+      }
+      return;
+    }
+
     // ---- Deposit Menu, Currency & Methods ----
     if (data === 'deposit_menu') {
       await this.answerCallback(cq.id);
       await this.renderDepositMenuScreen(chatId, msgId, user);
+      return;
+    }
+
+    // ---- Official Telegram Stars (XTR) Wallet Top-Up ----
+    if (data === 'stars_pay_menu') {
+      await this.answerCallback(cq.id);
+      this.conversations.delete(from.id);
+      await this.renderStarsTopupMenu(chatId, msgId, user);
+      return;
+    }
+
+    if (data.startsWith('stars_pay_amt_')) {
+      const stars = Number.parseInt(data.replace('stars_pay_amt_', ''), 10);
+      if (
+        !Number.isInteger(stars) ||
+        stars < MIN_STARS_TOPUP_AMOUNT ||
+        stars > MAX_STARS_TOPUP_AMOUNT
+      ) {
+        await this.answerCallback(cq.id, '⚠️ كمية النجوم غير صالحة.', true);
+        return;
+      }
+      await this.answerCallback(cq.id, '⏳ جاري تجهيز فاتورة النجوم الرسمية...');
+      await this.sendStarsTopupInvoice(chatId, user, stars);
+      return;
+    }
+
+    if (data === 'stars_pay_custom') {
+      if (!this.isStarsTopupEnabled()) {
+        await this.answerCallback(cq.id, '⚠️ الدفع عبر نجوم تيليجرام معطّل حالياً.', true);
+        return;
+      }
+      await this.answerCallback(cq.id);
+      this.conversations.set(from.id, { type: 'stars_pay_custom' });
+      const rate = this.getStarsTopupUsdPerStar();
+      await this.sendOrEdit(
+        chatId,
+        msgId,
+        '⭐ *شحن مبلغ مخصص عبر نجوم تيليجرام (XTR)*\n' +
+          '━━━━━━━━━━━━━━━━━━\n' +
+          `💱 *سعر الصرف الحالي:* \`100 ⭐ = $${computeUsdForStars(100, rate).toFixed(2)}\`\n\n` +
+          `أرسل الآن عدد النجوم التي تريد الدفع بها (من \`${MIN_STARS_TOPUP_AMOUNT}\` إلى \`${MAX_STARS_TOPUP_AMOUNT.toLocaleString('en-US')}\`):`,
+        [[{ text: '❌ إلغاء والرجوع', callback_data: 'stars_pay_menu', style: 'danger' }]],
+        'Markdown'
+      );
       return;
     }
 
@@ -5858,6 +6372,55 @@ class TelegramBotBridge {
       return;
     }
 
+    if (state.type === 'stars_username') {
+      const check = normalizeTelegramStarsUsername(text);
+      if (!check.ok) {
+        await this.sendMessage(
+          chatId,
+          `⚠️ ${check.error}`,
+          [[{ text: '❌ إلغاء والرجوع لباقات النجوم', callback_data: 'stars_menu', style: 'danger' }]]
+        );
+        return;
+      }
+      const user = db.getOrCreateUser(from.id, from.username || '', from.first_name || 'مستخدم');
+      this.conversations.delete(from.id);
+      await this.renderTelegramStarsConfirmScreen(
+        chatId,
+        undefined,
+        user,
+        state.serviceId,
+        check.username,
+        check.display
+      );
+      return;
+    }
+
+    if (state.type === 'stars_pay_custom') {
+      if (!this.isStarsTopupEnabled()) {
+        this.conversations.delete(from.id);
+        await this.sendMessage(chatId, '⚠️ الدفع عبر نجوم تيليجرام معطّل حالياً.');
+        return;
+      }
+      const cleaned = text.replace(/[,،\s]/g, '');
+      const stars = /^\d+$/.test(cleaned) ? Number.parseInt(cleaned, 10) : NaN;
+      if (
+        !Number.isInteger(stars) ||
+        stars < MIN_STARS_TOPUP_AMOUNT ||
+        stars > MAX_STARS_TOPUP_AMOUNT
+      ) {
+        await this.sendMessage(
+          chatId,
+          `⚠️ يرجى إدخال رقم صحيح بين ${MIN_STARS_TOPUP_AMOUNT} و ${MAX_STARS_TOPUP_AMOUNT.toLocaleString('en-US')} نجمة فقط.`,
+          [[{ text: '❌ إلغاء والرجوع', callback_data: 'stars_pay_menu', style: 'danger' }]]
+        );
+        return;
+      }
+      const user = db.getOrCreateUser(from.id, from.username || '', from.first_name || 'مستخدم');
+      this.conversations.delete(from.id);
+      await this.sendStarsTopupInvoice(chatId, user, stars);
+      return;
+    }
+
     if (state.type === 'order_link') {
       if (!text) {
         await this.sendMessage(chatId, 'يرجى إرسال الرابط أو المعرف المطلوب.', [
@@ -8312,6 +8875,757 @@ class TelegramBotBridge {
       await this.sendMessage(ADMIN_ID, msg, undefined, 'Markdown');
     } catch {
       // Never throw from background admin alert
+    }
+  }
+
+  // ==================== Telegram Stars Storefront & Admin Actions ====================
+  private getActiveTelegramStarsServices() {
+    return db
+      .getAllServicesAdmin(true)
+      .filter((s) => s.is_active && isTelegramStarsService(s))
+      .sort((a, b) => {
+        const ca = parseStarsCountFromApiServiceId(a.api_service_id) ?? Number.MAX_SAFE_INTEGER;
+        const cb = parseStarsCountFromApiServiceId(b.api_service_id) ?? Number.MAX_SAFE_INTEGER;
+        return ca - cb || a.price - b.price || a.id - b.id;
+      });
+  }
+
+  private async renderTelegramStarsMenu(
+    chatId: number,
+    msgId: number | undefined,
+    user: UserRecord
+  ): Promise<void> {
+    const packages = this.getActiveTelegramStarsServices();
+    const bal = this.fmtMoney(user.balance, user);
+    const parentOrigin = this.recordNavHub(chatId, 'stars_menu', '⭐ نجوم تيليجرام');
+
+    if (packages.length === 0) {
+      await this.sendOrEdit(
+        chatId,
+        msgId,
+        '⭐ *نجوم تيليجرام (Telegram Stars)*\n' +
+          '━━━━━━━━━━━━━━━━━━\n' +
+          '⚠️ لا توجد باقات نجوم مفعّلة حالياً. يرجى المحاولة لاحقاً.',
+        this.getContextualBackRows(chatId, parentOrigin),
+        'Markdown'
+      );
+      return;
+    }
+
+    const kb: InlineKeyboard = [];
+    for (let i = 0; i < packages.length; i += 2) {
+      const row: InlineKeyboardButton[] = [];
+      for (const svc of packages.slice(i, i + 2)) {
+        const stars = parseStarsCountFromApiServiceId(svc.api_service_id);
+        const label = stars
+          ? `⭐ ${stars.toLocaleString('en-US')} — ${this.fmtMoney(svc.price, user)}`
+          : `⭐ ${svc.name} — ${this.fmtMoney(svc.price, user)}`;
+        row.push({
+          text: label,
+          callback_data: `stars_pkg_${svc.id}`,
+          style: 'primary',
+        });
+      }
+      kb.push(row);
+    }
+
+    kb.push([{ text: '💳 شحن الرصيد', callback_data: 'deposit_menu', style: 'success' }]);
+    kb.push(...this.getContextualBackRows(chatId, parentOrigin));
+
+    const text =
+      '⭐ *نجوم تيليجرام (Telegram Stars)*\n' +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      `💳 *رصيدك الحالي:* \`${bal}\`\n` +
+      '⚡ شحن رسمي وآمن مباشرة إلى معرف الحساب (`@username`)\n' +
+      '🔒 لا نطلب كلمة المرور أو أي صلاحيات دخول\n' +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      '👇 اختر باقة النجوم المطلوبة:';
+
+    await this.sendOrEdit(chatId, msgId, text, kb, 'Markdown');
+  }
+
+  private async startTelegramStarsPackageStep(
+    chatId: number,
+    msgId: number | undefined,
+    user: UserRecord,
+    serviceId: number
+  ): Promise<void> {
+    const svc = db.getServiceById(serviceId);
+    if (!svc || !svc.is_active || !isTelegramStarsService(svc)) {
+      await this.sendOrEdit(
+        chatId,
+        msgId,
+        '⚠️ باقة النجوم غير متوفرة حالياً.',
+        [[{ text: '⭐ العودة لباقات النجوم', callback_data: 'stars_menu', style: 'primary' }]]
+      );
+      return;
+    }
+
+    if (user.balance < svc.price) {
+      await this.sendOrEdit(
+        chatId,
+        msgId,
+        `⭐ *${svc.name}*\n` +
+          '━━━━━━━━━━━━━━━━━━\n' +
+          `💰 *السعر:* \`${this.fmtMoney(svc.price, user)}\`\n` +
+          `💳 *رصيدك الحالي:* \`${this.fmtMoney(user.balance, user)}\`\n\n` +
+          '⚠️ رصيدك غير كافٍ لشراء هذه الباقة. يرجى شحن محفظتك أولاً.',
+        [
+          [{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu', style: 'success' }],
+          [{ text: '🔙 العودة لباقات النجوم', callback_data: 'stars_menu', style: 'danger' }],
+        ],
+        'Markdown'
+      );
+      return;
+    }
+
+    this.conversations.set(user.telegram_id, { type: 'stars_username', serviceId: svc.id });
+    const kb: InlineKeyboard = [];
+    const selfCheck = normalizeTelegramStarsUsername(user.username || '');
+    if (selfCheck.ok) {
+      kb.push([
+        {
+          text: `👤 إرسال إلى حسابي (${selfCheck.display})`,
+          callback_data: `stars_self_${svc.id}`,
+          style: 'success',
+        },
+      ]);
+    }
+    kb.push([{ text: '❌ إلغاء والرجوع للباقات', callback_data: 'stars_menu', style: 'danger' }]);
+
+    await this.sendOrEdit(
+      chatId,
+      msgId,
+      `⭐ *طلب باقة: ${svc.name}*\n` +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        `💰 *السعر:* \`${this.fmtMoney(svc.price, user)}\`\n` +
+        `💳 *رصيدك:* \`${this.fmtMoney(user.balance, user)}\`\n\n` +
+        '👤 *أرسل الآن معرف تيليجرام المستلم (Username):*\n' +
+        'مثال: `@ahmed_store` أو رابط `https://t.me/ahmed_store`',
+      kb,
+      'Markdown'
+    );
+  }
+
+  private async renderTelegramStarsConfirmScreen(
+    chatId: number,
+    msgId: number | undefined,
+    user: UserRecord,
+    serviceId: number,
+    username: string,
+    display: string
+  ): Promise<void> {
+    const svc = db.getServiceById(serviceId);
+    if (!svc || !svc.is_active || !isTelegramStarsService(svc)) {
+      this.pendingStarsOrders.delete(user.telegram_id);
+      await this.sendOrEdit(
+        chatId,
+        msgId,
+        '⚠️ باقة النجوم غير متوفرة حالياً.',
+        [[{ text: '⭐ العودة لباقات النجوم', callback_data: 'stars_menu', style: 'primary' }]]
+      );
+      return;
+    }
+
+    const stars = parseStarsCountFromApiServiceId(svc.api_service_id);
+    const hasBalance = user.balance >= svc.price;
+    const remaining = Math.max(0, user.balance - svc.price);
+    this.pendingStarsOrders.set(user.telegram_id, { serviceId: svc.id, username, display });
+
+    const kb: InlineKeyboard = hasBalance
+      ? [
+          [{ text: '✅ تأكيد وشراء النجوم الآن', callback_data: `stars_confirm_${svc.id}`, style: 'success' }],
+          [
+            { text: '✏️ تغيير المعرف', callback_data: `stars_pkg_${svc.id}`, style: 'primary' },
+            { text: '❌ إلغاء', callback_data: 'stars_menu', style: 'danger' },
+          ],
+        ]
+      : [
+          [{ text: '💳 شحن الرصيد الآن', callback_data: 'deposit_menu', style: 'success' }],
+          [{ text: '🔙 العودة لباقات النجوم', callback_data: 'stars_menu', style: 'danger' }],
+        ];
+
+    await this.sendOrEdit(
+      chatId,
+      msgId,
+      '🧾 *تأكيد طلب نجوم تيليجرام*\n' +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        `⭐ *الباقة:* ${svc.name}${stars ? ` (\`${stars.toLocaleString('en-US')}\` نجمة)` : ''}\n` +
+        `🎯 *المستلم:* \`${display}\`\n` +
+        `💰 *السعر:* \`${this.fmtMoney(svc.price, user)}\`\n` +
+        `💳 *رصيدك الحالي:* \`${this.fmtMoney(user.balance, user)}\`\n` +
+        (hasBalance
+          ? `💵 *الرصيد بعد الشراء:* \`${this.fmtMoney(remaining, user)}\`\n\nتحقق من المعرف بدقة قبل التأكيد.`
+          : '\n⚠️ رصيدك غير كافٍ لإتمام هذا الطلب.'),
+      kb,
+      'Markdown'
+    );
+  }
+
+  private async executeTelegramStarsOrder(
+    callbackId: string,
+    chatId: number,
+    msgId: number | undefined,
+    from: TelegramUser,
+    serviceId: number
+  ): Promise<void> {
+    const draft = this.pendingStarsOrders.get(from.id);
+    if (!draft || draft.serviceId !== serviceId) {
+      await this.answerCallback(callbackId, '⚠️ انتهت جلسة التأكيد. يرجى اختيار الباقة مجدداً.', true);
+      return;
+    }
+    const svc = db.getServiceById(serviceId);
+    if (!svc || !svc.is_active || !isTelegramStarsService(svc)) {
+      this.pendingStarsOrders.delete(from.id);
+      await this.answerCallback(callbackId, '⚠️ هذه الباقة غير متاحة حالياً.', true);
+      return;
+    }
+    const user = db.getOrCreateUser(from.id, from.username || '', from.first_name || 'مستخدم');
+    if (user.balance < svc.price) {
+      await this.answerCallback(callbackId, '⚠️ رصيدك غير كافٍ لشراء هذه الباقة.', true);
+      return;
+    }
+
+    const order = db.createOrder({
+      userId: user.telegram_id,
+      serviceId: svc.id,
+      targetLink: draft.display,
+      quantity: 1,
+      cost: svc.price,
+      providerName: TELEGRAM_STARS_PROVIDER_NAME,
+    });
+    if (!order) {
+      await this.answerCallback(callbackId, '⚠️ تعذر تنفيذ الطلب بسبب عدم كفاية الرصيد.', true);
+      return;
+    }
+    this.pendingStarsOrders.delete(from.id);
+    await this.answerCallback(callbackId, '✅ تم تسجيل طلب النجوم بنجاح!');
+    const remBal = db.getUser(user.telegram_id)?.balance ?? 0;
+
+    await this.sendOrEdit(
+      chatId,
+      msgId,
+      '✅ *تم استلام طلب نجوم تيليجرام بنجاح!*\n' +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
+        `⭐ *الباقة:* ${svc.name}\n` +
+        `🎯 *الحساب المستلم:* \`${draft.display}\`\n` +
+        `💰 *المخصوم:* \`${this.fmtMoney(svc.price, user)}\`\n` +
+        `💵 *الرصيد المتبقي:* \`${this.fmtMoney(remBal, user)}\`\n` +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        '⏳ جاري تنفيذ وشحن النجوم لحسابك — سيصلك إشعار فوري فور التسليم.',
+      [
+        [{ text: '📦 متابعة طلباتي', callback_data: 'my_orders', style: 'success' }],
+        [{ text: '🏠 القائمة الرئيسية', callback_data: 'main_menu', style: 'primary' }],
+      ],
+      'Markdown'
+    );
+
+    await this.dispatchStarsOrderFulfillment(order, {
+      notifyAdminOnResult: true,
+      skipCustomerCompletedMessage: false,
+    });
+    await this.notifyPublicChannelOfPurchase(order);
+  }
+
+  public resolveActiveStarsSupplier(): 'krab' | 'gramix' | 'manual' {
+    const pref = (
+      db.getSetting(STARS_SUPPLIER_SETTING_KEY, '') ||
+      process.env.STARS_FULFILLMENT_PROVIDER ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
+    if (pref === 'manual') return 'manual';
+    if (pref === 'krab') return krabClient.isAutoFulfillEnabled() ? 'krab' : 'manual';
+    if (pref === 'gramix') return gramixClient.isAutoFulfillEnabled() ? 'gramix' : 'manual';
+    if (krabClient.isAutoFulfillEnabled()) return 'krab';
+    if (gramixClient.isAutoFulfillEnabled()) return 'gramix';
+    return 'manual';
+  }
+
+  /**
+   * Attempts automated fulfillment via the active Telegram Stars supplier API
+   * (`KRAB.GG` or `Gramix.io`). Falls back cleanly to manual admin Telegram alert otherwise.
+   */
+  public async dispatchStarsOrderFulfillment(
+    order: OrderRecord,
+    opts?: {
+      notifyAdminOnResult?: boolean;
+      skipCustomerCompletedMessage?: boolean;
+      forceSupplier?: 'krab' | 'gramix';
+    }
+  ): Promise<{
+    attempted: boolean;
+    status: 'completed' | 'processing' | 'failed';
+    externalOrderId?: string;
+    error?: string;
+    supplier?: 'krab' | 'gramix' | 'manual';
+  }> {
+    const svc = db.getServiceById(order.service_id);
+    const stars = parseStarsCountFromApiServiceId(svc?.api_service_id);
+    const shouldNotify = opts?.notifyAdminOnResult !== false;
+    const supplier = opts?.forceSupplier ?? this.resolveActiveStarsSupplier();
+
+    if (supplier === 'manual' || !stars || stars < 50) {
+      if (shouldNotify) {
+        await this.notifyAdminNewStarsOrder(order);
+      }
+      return { attempted: false, status: 'processing', supplier: 'manual' };
+    }
+
+    const isKrab = supplier === 'krab';
+    const providerId = isKrab ? KRAB_PROVIDER_ID : GRAMIX_PROVIDER_ID;
+    const providerLabel = isKrab ? KRAB_PROVIDER_NAME : GRAMIX_PROVIDER_NAME;
+    const retryCb = isKrab ? `adm_krab_retry_${order.id}` : `adm_gramix_retry_${order.id}`;
+    const checkCb = isKrab ? `adm_krab_check_${order.id}` : `adm_gramix_check_${order.id}`;
+
+    const res = isKrab
+      ? await krabClient.purchaseStars({
+          username: order.target_link || '',
+          stars,
+          orderId: `order-${order.id}-stars-${stars}`,
+        })
+      : await gramixClient.purchaseStars({
+          recipientUsername: order.target_link || '',
+          stars,
+          idempotencyKey: `order-${order.id}-stars-${stars}`,
+        });
+
+    if (!res.ok) {
+      if (shouldNotify && ADMIN_ID && (this.isTokenConfigured() || this.customTransport)) {
+        try {
+          const safeName = (order.user_name || `مستخدم #${order.user_id}`).replace(
+            /[`*_[\]()]/g,
+            ''
+          );
+          await this.sendMessage(
+            ADMIN_ID,
+            `⚠️ *فشل التسليم التلقائي لنجوم تيليجرام عبر ${providerLabel}*\n` +
+              '━━━━━━━━━━━━━━━━━━\n' +
+              `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
+              `👤 *العميل:* ${safeName} (\`${order.user_id}\`)\n` +
+              `⭐ *الباقة:* ${order.service_name || `${stars} نجمة`}\n` +
+              `🎯 *المستلم:* \`${order.target_link || '-'}\`\n` +
+              `💰 *المدفوع:* \`$${order.cost.toFixed(2)}\`\n` +
+              `❗ *سبب الفشل:* ${res.error}\n` +
+              '━━━━━━━━━━━━━━━━━━\n' +
+              'تم إبقاء الطلب قيد المعالجة دون خسارة رصيد العميل:',
+            [
+              [{ text: `🔁 إعادة المحاولة عبر ${providerLabel}`, callback_data: retryCb, style: 'primary' }],
+              [
+                { text: '✅ تم تسليم النجوم', callback_data: `adm_ord_done_${order.id}`, style: 'success' },
+                { text: '❌ إلغاء واسترداد', callback_data: `adm_ord_ref_${order.id}`, style: 'danger' },
+              ],
+            ],
+            'Markdown'
+          );
+        } catch {
+          // Never throw from admin alert
+        }
+      }
+      return { attempted: true, status: 'failed', error: res.error, supplier };
+    }
+
+    db.setOrderExternalRef(order.id, {
+      externalOrderId: res.orderId,
+      providerId,
+      providerName: providerLabel,
+    });
+
+    if (res.status === 'completed') {
+      db.completeManualOrder(order.id);
+      if (!opts?.skipCustomerCompletedMessage) {
+        await this.sendMessage(
+          order.user_id,
+          `🎉 *تم شحن طلبك بنجاح (#${order.id})!*\n` +
+            '━━━━━━━━━━━━━━━━━━\n' +
+            `⭐ *الباقة:* ${order.service_name || 'نجوم تيليجرام'}\n` +
+            `🎯 *الحساب المستلم:* \`${order.target_link || '-'}\`\n` +
+            'شكراً لاختيارك متجرنا! 💙',
+          [[{ text: '📦 طلباتي', callback_data: 'my_orders', style: 'success' }]],
+          'Markdown'
+        );
+      }
+      if (shouldNotify && ADMIN_ID && (this.isTokenConfigured() || this.customTransport)) {
+        try {
+          await this.sendMessage(
+            ADMIN_ID,
+            `✅ *تم تسليم نجوم تيليجرام تلقائياً عبر ${providerLabel}*\n` +
+              '━━━━━━━━━━━━━━━━━━\n' +
+              `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
+              `🆔 *معرف ${providerLabel}:* \`${res.orderId}\`\n` +
+              `⭐ *الكمية:* \`${stars.toLocaleString('en-US')} ⭐\`\n` +
+              `🎯 *المستلم:* \`${order.target_link || '-'}\`\n` +
+              `💰 *المبلغ:* \`$${order.cost.toFixed(2)}\``,
+            undefined,
+            'Markdown'
+          );
+        } catch {
+          // Never throw from admin alert
+        }
+      }
+      return { attempted: true, status: 'completed', externalOrderId: res.orderId, supplier };
+    }
+
+    if (res.status === 'failed') {
+      if (shouldNotify && ADMIN_ID && (this.isTokenConfigured() || this.customTransport)) {
+        try {
+          await this.sendMessage(
+            ADMIN_ID,
+            `⚠️ *طلب نجوم تيليجرام مرفوض من ${providerLabel}*\n` +
+              '━━━━━━━━━━━━━━━━━━\n' +
+              `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
+              `🆔 *معرف ${providerLabel}:* \`${res.orderId}\`\n` +
+              `🎯 *المستلم:* \`${order.target_link || '-'}\`\n` +
+              `📌 *الحالة:* \`${res.rawStatus}\``,
+            [
+              [{ text: `🔁 إعادة المحاولة عبر ${providerLabel}`, callback_data: retryCb, style: 'primary' }],
+              [
+                { text: '✅ تم تسليم النجوم', callback_data: `adm_ord_done_${order.id}`, style: 'success' },
+                { text: '❌ إلغاء واسترداد', callback_data: `adm_ord_ref_${order.id}`, style: 'danger' },
+              ],
+            ],
+            'Markdown'
+          );
+        } catch {
+          // Never throw from admin alert
+        }
+      }
+      return {
+        attempted: true,
+        status: 'failed',
+        externalOrderId: res.orderId,
+        error: res.rawStatus,
+        supplier,
+      };
+    }
+
+    if (shouldNotify && ADMIN_ID && (this.isTokenConfigured() || this.customTransport)) {
+      try {
+        await this.sendMessage(
+          ADMIN_ID,
+          `⏳ *تم إرسال طلب النجوم إلى ${providerLabel} (قيد التنفيذ)*\n` +
+            '━━━━━━━━━━━━━━━━━━\n' +
+            `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
+            `🆔 *معرف ${providerLabel}:* \`${res.orderId}\`\n` +
+            `⭐ *الكمية:* \`${stars.toLocaleString('en-US')} ⭐\`\n` +
+            `🎯 *المستلم:* \`${order.target_link || '-'}\`\n` +
+            `💰 *المبلغ:* \`$${order.cost.toFixed(2)}\``,
+          [
+            [{ text: '🔄 فحص الحالة الآن', callback_data: checkCb, style: 'primary' }],
+            [
+              { text: '✅ تم تسليم النجوم', callback_data: `adm_ord_done_${order.id}`, style: 'success' },
+              { text: '❌ إلغاء واسترداد', callback_data: `adm_ord_ref_${order.id}`, style: 'danger' },
+            ],
+          ],
+          'Markdown'
+        );
+      } catch {
+        // Never throw from admin alert
+      }
+    }
+    return { attempted: true, status: 'processing', externalOrderId: res.orderId, supplier };
+  }
+
+  public async sendAdminPreviewCard(
+    text: string,
+    buttons: Array<Array<{ text: string; style?: 'primary' | 'success' | 'danger' }>>
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!ADMIN_ID) {
+      return { ok: false, error: 'معرف المشرف ADMIN_ID غير مضبوط.' };
+    }
+    if (!this.isTokenConfigured() && !this.customTransport) {
+      return { ok: false, error: 'BOT_TOKEN غير مضبوط في متغيرات البيئة.' };
+    }
+    try {
+      const kb: InlineKeyboard = buttons.map((row, ri) =>
+        row.map((btn, bi) => ({
+          text: btn.text,
+          callback_data: `stars_preview_${ri}_${bi}`,
+          ...(btn.style ? { style: btn.style } : {}),
+        }))
+      );
+      await this.sendMessage(ADMIN_ID, text, kb.length > 0 ? kb : undefined);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          db.redactProviderSensitiveText(err instanceof Error ? err.message : String(err)) ??
+          'تعذر إرسال المعاينة إلى تيليجرام.',
+      };
+    }
+  }
+
+  public async notifyAdminNewStarsOrder(order: OrderRecord): Promise<void> {
+    if (!ADMIN_ID) return;
+    if (!this.isTokenConfigured() && !this.customTransport) return;
+
+    try {
+      const user = db.getUser(order.user_id);
+      const userDisplay = (user?.first_name || order.user_name || `مستخدم #${order.user_id}`)
+        .replace(/[`*_[\]()]/g, '');
+      const text =
+        '⭐ *طلب جديد: نجوم تيليجرام (Telegram Stars)*\n' +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        `🔢 *رقم الطلب:* \`#${order.id}\`\n` +
+        `👤 *العميل:* ${userDisplay} (\`${order.user_id}\`)\n` +
+        `⭐ *الباقة:* ${order.service_name || 'نجوم تيليجرام'}\n` +
+        `🎯 *المستلم:* \`${order.target_link || '-'}\`\n` +
+        `💰 *المبلغ المدفوع:* \`$${order.cost.toFixed(2)}\`\n` +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        'بعد إرسال النجوم عبر Fragment / المزوّد اضغط «تم التسليم»:';
+
+      await this.sendMessage(
+        ADMIN_ID,
+        text,
+        [
+          [
+            {
+              text: '✅ تم تسليم النجوم',
+              callback_data: `adm_ord_done_${order.id}`,
+              style: 'success',
+            },
+            {
+              text: '❌ إلغاء واسترداد',
+              callback_data: `adm_ord_ref_${order.id}`,
+              style: 'danger',
+            },
+          ],
+        ],
+        'Markdown'
+      );
+    } catch {
+      // Never throw from admin order alert
+    }
+  }
+
+  // ==================== Official Telegram Stars (XTR) Wallet Top-Up ====================
+  private isStarsTopupEnabled(): boolean {
+    return db.getSetting(TELEGRAM_STARS_TOPUP_ENABLED_KEY, '1') !== '0';
+  }
+
+  private getStarsTopupUsdPerStar(): number {
+    return resolveStarsTopupUsdPerStar(db.getSetting(TELEGRAM_STARS_TOPUP_RATE_KEY, ''));
+  }
+
+  private async renderStarsTopupMenu(
+    chatId: number,
+    msgId: number | undefined,
+    user: UserRecord
+  ): Promise<void> {
+    if (!this.isStarsTopupEnabled()) {
+      await this.sendOrEdit(
+        chatId,
+        msgId,
+        '⭐ *شحن الرصيد عبر نجوم تيليجرام (XTR)*\n' +
+          '━━━━━━━━━━━━━━━━━━\n' +
+          '⚠️ هذه الوسيلة معطّلة مؤقتاً من قبل الإدارة. يرجى استخدام طرق الدفع الأخرى.',
+        [[{ text: '🔙 العودة لبوابة الشحن', callback_data: 'deposit_menu', style: 'primary' }]],
+        'Markdown'
+      );
+      return;
+    }
+
+    const rate = this.getStarsTopupUsdPerStar();
+    const bal = this.fmtMoney(user.balance, user);
+    const kb: InlineKeyboard = [];
+    for (let i = 0; i < DEFAULT_TELEGRAM_STARS_TOPUP_AMOUNTS.length; i += 2) {
+      const row: InlineKeyboardButton[] = [];
+      for (const stars of DEFAULT_TELEGRAM_STARS_TOPUP_AMOUNTS.slice(i, i + 2)) {
+        const creditUsd = computeUsdForStars(stars, rate);
+        row.push({
+          text: `⭐ ${stars.toLocaleString('en-US')} = $${creditUsd.toFixed(2)}`,
+          callback_data: `stars_pay_amt_${stars}`,
+          style: 'success',
+        });
+      }
+      kb.push(row);
+    }
+    kb.push([{ text: '✏️ إدخال عدد نجوم مخصص', callback_data: 'stars_pay_custom', style: 'primary' }]);
+    kb.push([{ text: '🔙 طرق الدفع الأخرى', callback_data: 'deposit_menu', style: 'danger' }]);
+
+    await this.sendOrEdit(
+      chatId,
+      msgId,
+      '⭐ *الشحن الفوري عبر نجوم تيليجرام (XTR)*\n' +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        `💳 *رصيدك الحالي:* \`${bal}\`\n` +
+        `💱 *سعر الصرف:* \`100 ⭐ = $${computeUsdForStars(100, rate).toFixed(2)}\`\n` +
+        '⚡ تُضاف القيمة إلى محفظتك *تلقائياً وفورياً* بعد تأكيد الدفع داخل تيليجرام.\n' +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        '👇 اختر باقة الشحن المطلوبة:',
+      kb,
+      'Markdown'
+    );
+  }
+
+  private async sendStarsTopupInvoice(
+    chatId: number,
+    user: UserRecord,
+    stars: number
+  ): Promise<boolean> {
+    if (!this.isStarsTopupEnabled()) {
+      await this.sendMessage(chatId, '⚠️ الدفع عبر نجوم تيليجرام معطّل حالياً.');
+      return false;
+    }
+    if (!this.isTokenConfigured() && !this.customTransport) {
+      await this.sendMessage(chatId, '⚠️ تعذر إرسال فاتورة النجوم حالياً.');
+      return false;
+    }
+
+    const rate = this.getStarsTopupUsdPerStar();
+    const creditUsd = computeUsdForStars(stars, rate);
+    const nonce = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const payload = buildStarsTopupPayload(user.telegram_id, stars, nonce);
+
+    this.pendingStarsInvoices.set(payload, {
+      userId: user.telegram_id,
+      stars,
+      creditUsd,
+      rate,
+    });
+    if (this.pendingStarsInvoices.size > 2000) {
+      const oldestKey = this.pendingStarsInvoices.keys().next().value;
+      if (oldestKey) this.pendingStarsInvoices.delete(oldestKey);
+    }
+
+    const res = await this.apiCall('sendInvoice', {
+      chat_id: chatId,
+      title: 'شحن رصيد المحفظة بالنجوم',
+      description: `إضافة $${creditUsd.toFixed(2)} إلى رصيد محفظتك مقابل ${stars.toLocaleString('en-US')} نجمة تيليجرام. يُضاف الرصيد تلقائياً فور إتمام الدفع.`,
+      payload,
+      provider_token: '',
+      currency: TELEGRAM_STARS_PAY_CURRENCY,
+      prices: [
+        {
+          label: `${stars.toLocaleString('en-US')} نجمة تيليجرام`,
+          amount: stars,
+        },
+      ],
+    });
+
+    if (!res?.ok) {
+      this.pendingStarsInvoices.delete(payload);
+      await this.sendMessage(
+        chatId,
+        '⚠️ تعذر إنشاء فاتورة نجوم تيليجرام حالياً. يرجى المحاولة بعد قليل.',
+        [[{ text: '🔙 العودة لبوابة الشحن', callback_data: 'deposit_menu', style: 'primary' }]]
+      );
+      return false;
+    }
+    return true;
+  }
+
+  private async handlePreCheckoutQuery(query: TelegramPreCheckoutQuery): Promise<void> {
+    const parsed = parseStarsTopupPayload(query.invoice_payload);
+    const user = db.getUser(query.from.id);
+
+    let ok = true;
+    let errorMessage = '';
+
+    if (!this.isStarsTopupEnabled()) {
+      ok = false;
+      errorMessage = 'الدفع عبر نجوم تيليجرام معطّل مؤقتاً من الإدارة.';
+    } else if (this.isMaintenanceActiveForUser(query.from.id)) {
+      ok = false;
+      errorMessage = 'البوت في وضع الصيانة حالياً. يرجى المحاولة لاحقاً.';
+    } else if (user?.is_banned && query.from.id !== ADMIN_ID) {
+      ok = false;
+      errorMessage = 'عذراً، حسابك محظور من استخدام البوت.';
+    } else if (query.currency !== TELEGRAM_STARS_PAY_CURRENCY) {
+      ok = false;
+      errorMessage = 'عملة الفاتورة غير مدعومة.';
+    } else if (!parsed || parsed.userId !== query.from.id || parsed.stars !== query.total_amount) {
+      ok = false;
+      errorMessage = 'بيانات الفاتورة غير مطابقة أو منتهية. يرجى إنشاء فاتورة جديدة.';
+    }
+
+    await this.apiCall('answerPreCheckoutQuery', {
+      pre_checkout_query_id: query.id,
+      ok,
+      ...(ok ? {} : { error_message: errorMessage }),
+    });
+  }
+
+  private async handleSuccessfulStarsPayment(
+    msg: TelegramMessage,
+    sp: TelegramSuccessfulPayment
+  ): Promise<void> {
+    const from = msg.from;
+    if (!from) return;
+    const chatId = msg.chat.id;
+
+    if (sp.currency !== TELEGRAM_STARS_PAY_CURRENCY) return;
+    const chargeId = (sp.telegram_payment_charge_id || '').trim();
+    if (!chargeId) return;
+
+    const parsed = parseStarsTopupPayload(sp.invoice_payload);
+    if (!parsed || parsed.userId !== from.id || parsed.stars !== sp.total_amount) {
+      console.error('[TelegramBot] Rejected mismatched XTR successful_payment payload');
+      return;
+    }
+
+    const quoted = this.pendingStarsInvoices.get(sp.invoice_payload);
+    const rate = quoted?.rate ?? this.getStarsTopupUsdPerStar();
+    const creditUsd =
+      quoted && quoted.stars === parsed.stars && quoted.userId === from.id
+        ? quoted.creditUsd
+        : computeUsdForStars(parsed.stars, rate);
+    this.pendingStarsInvoices.delete(sp.invoice_payload);
+
+    const result = db.recordApprovedStarsTopup({
+      userId: from.id,
+      stars: parsed.stars,
+      amountUsd: creditUsd,
+      chargeId,
+      invoicePayload: sp.invoice_payload,
+      username: from.username || '',
+      firstName: from.first_name || 'مستخدم',
+    });
+
+    if (result.alreadyProcessed) {
+      return;
+    }
+
+    await this.sendMessage(
+      chatId,
+      '✅ *تم شحن محفظتك بنجاح عبر نجوم تيليجرام!*\n' +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        `⭐ *النجوم المدفوعة:* \`${parsed.stars.toLocaleString('en-US')} ⭐\`\n` +
+        `💰 *المبلغ المضاف:* \`$${result.deposit.amount.toFixed(2)}\`\n` +
+        `💳 *رصيدك الجديد:* \`${this.fmtMoney(result.user.balance, result.user)}\`\n` +
+        `🧾 *رقم العملية:* \`#${result.deposit.id}\`\n` +
+        `🔑 *مرجع تيليجرام:* \`${chargeId}\``,
+      [
+        [{ text: '🛒 تصفح الخدمات الآن', callback_data: 'main_menu', style: 'success' }],
+        [{ text: '👤 ملفي الشخصي', callback_data: 'my_profile', style: 'primary' }],
+      ],
+      'Markdown'
+    );
+
+    if (ADMIN_ID && (this.isTokenConfigured() || this.customTransport)) {
+      try {
+        const safeName = (result.user.first_name || `مستخدم #${from.id}`).replace(
+          /[`*_[\]()]/g,
+          ''
+        );
+        await this.sendMessage(
+          ADMIN_ID,
+          '⭐ *إيداع تلقائي جديد عبر نجوم تيليجرام (XTR)*\n' +
+            '━━━━━━━━━━━━━━━━━━\n' +
+            `🧾 *رقم الإيداع:* \`#${result.deposit.id}\`\n` +
+            `👤 *العميل:* ${safeName} (\`${from.id}\`)\n` +
+            `⭐ *المدفوع:* \`${parsed.stars.toLocaleString('en-US')} ⭐\`\n` +
+            `💰 *المضاف للمحفظة:* \`$${result.deposit.amount.toFixed(2)}\`\n` +
+            `🔑 *مرجع الدفع:* \`${chargeId}\``,
+          undefined,
+          'Markdown'
+        );
+      } catch {
+        // Never throw from admin alert
+      }
     }
   }
 }

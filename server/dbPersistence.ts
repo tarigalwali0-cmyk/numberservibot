@@ -88,6 +88,8 @@ const SENSITIVE_SETTING_KEYS = new Set([
   'admin_session_epoch',
   'herosms_api_key',
   'jap_api_key',
+  'gramix_api_key',
+  'krab_api_key',
 ]);
 
 export function isSensitiveSettingKey(key: string): boolean {

@@ -871,6 +871,17 @@ export default function StorefrontView({ data, onRefresh, onSwitchUser, onNotify
                         setSection('herosms');
                       } else if (btn.target_value === 'jap_cats_p_0') {
                         setSection('jap');
+                      } else if (btn.target_value === 'stars_menu') {
+                        const starsCat = data.categories.find((c) =>
+                          c.name.toLowerCase().includes('stars') || c.name.includes('نجوم')
+                        );
+                        setSection('catalog');
+                        if (starsCat) {
+                          setSelectedCategoryId(starsCat.id);
+                        } else {
+                          setSelectedCategoryId('all');
+                          setCatalogQuery('نجوم');
+                        }
                       } else if (btn.reply_message) {
                         onNotify(btn.reply_message, 'info', { title: btn.label, duration: 6000 });
                       }

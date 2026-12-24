@@ -694,6 +694,131 @@ export const api = {
       body: JSON.stringify(updates),
     }),
 
+  getStarsDiagnostics: () =>
+    request<{
+      activeSupplier: 'krab' | 'gramix' | 'manual';
+      preferredSupplier: 'auto' | 'krab' | 'gramix' | 'manual';
+      bot: { tokenConfigured: boolean; adminIdConfigured: boolean };
+      krab: {
+        configured: boolean;
+        testMode: boolean;
+        keyValid?: boolean;
+        autoFulfill: boolean;
+        balance: { balance: number; currency: string } | null;
+        quote50?: { price: number; currency: string } | null;
+        error: string | null;
+      };
+      gramix: {
+        configured: boolean;
+        autoFulfill: boolean;
+        paymentCurrency: string;
+        balance: { usdt: string; gram: string } | null;
+        error: string | null;
+      };
+      xtrTopup: {
+        enabled: boolean;
+        usdPerStar: number;
+        preview100: number;
+        preview1000: number;
+      };
+      packages: Array<{
+        id: number;
+        name: string;
+        stars: number | null;
+        priceUsd: number;
+        isActive: boolean;
+      }>;
+      recentOrders: Array<{
+        id: number;
+        targetLink: string;
+        serviceName: string;
+        cost: number;
+        status: string;
+        providerId: string | null;
+        providerName: string | null;
+        externalOrderId: string | null;
+        createdAt: string;
+      }>;
+    }>('/api/admin/stars/diagnostics'),
+
+  checkStarsRecipient: (payload: { username: string; stars?: number }) =>
+    request<{
+      ok: boolean;
+      syntaxValid?: boolean;
+      normalizedUsername?: string;
+      display?: string;
+      liveChecked?: boolean;
+      accountValid?: boolean | null;
+      accountName?: string | null;
+      wholesalePrice?: number | null;
+      wholesaleCurrency?: string | null;
+      storePrice?: number | null;
+      estimatedProfit?: number | null;
+      note?: string;
+      error?: string | null;
+    }>('/api/admin/stars/check-recipient', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  runStarsTestOrder: (payload: {
+    username: string;
+    stars: number;
+    supplier: 'krab' | 'gramix';
+    confirmLiveSpend?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      supplier?: 'krab' | 'gramix';
+      testMode?: boolean;
+      latencyMs?: number;
+      orderId?: string;
+      status?: 'completed' | 'processing' | 'failed';
+      rawStatus?: string;
+      price?: number | string | null;
+      requiresConfirmation?: boolean;
+      error?: string;
+    }>('/api/admin/stars/test-order', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  checkStarsExternalOrderStatus: (payload: { orderId: string; supplier: 'krab' | 'gramix' }) =>
+    request<{
+      ok: boolean;
+      orderId?: string;
+      status?: 'completed' | 'processing' | 'failed';
+      rawStatus?: string;
+      error?: string;
+    }>('/api/admin/stars/check-order-status', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  previewStarsBotResponses: (payload: {
+    scenario: 'stars_menu' | 'stars_confirm' | 'stars_delivered' | 'stars_failed' | 'xtr_invoice' | 'xtr_paid';
+    username?: string;
+    stars?: number;
+    sendToAdminTelegram?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      scenario: string;
+      customer: {
+        text: string;
+        buttons: Array<Array<{ text: string; style: 'primary' | 'success' | 'danger' }>>;
+      };
+      admin: {
+        text: string;
+        buttons: Array<Array<{ text: string; style: 'primary' | 'success' | 'danger' }>>;
+      };
+      sentToTelegram: boolean;
+      sendError: string | null;
+    }>('/api/admin/stars/preview-bot-responses', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   getCurrencies: () =>
     request<{ ok: boolean; currencies: CurrencyConfig[]; defaultCurrency: CurrencyConfig }>(
       '/api/admin/currencies'
